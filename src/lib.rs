@@ -41,7 +41,8 @@ pub enum EgressMode {
     /// Compatible with all interface types (VPNs, tunnels, etc.).
     #[default]
     Republish,
-    /// Preserve original IP packet (header + payload) via IP_HDRINCL.
+    /// Preserve original IP packet (header + payload) via AF_PACKET L2 egress.
+    /// Bypasses XFRM and nftables by constructing a raw Ethernet frame.
     /// Used for transit relay (source IP preservation) and non-UDP protocols (ESP).
     Forward,
 }
@@ -238,6 +239,12 @@ pub struct OutputDestination {
     /// Use this when forwarding to unnumbered interfaces (e.g., veths without IP addresses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ip: Option<Ipv4Addr>,
+    /// Explicit destination MAC for Forward mode egress.
+    /// When present, used directly instead of deriving from the group IP.
+    /// Required for unicast ESP delivery to a known next hop, where RFC 1112
+    /// multicast MAC derivation doesn't apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_mac: Option<[u8; 6]>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -1054,6 +1061,7 @@ mod tests {
                 interface: "127.0.0.1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1141,6 +1149,7 @@ mod tests {
                 interface: "127.0.0.1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1167,6 +1176,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1429,6 +1439,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1577,6 +1588,7 @@ mod tests {
                 interface: "vr-link2".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Forward,
             ttl_policy: TtlPolicy::Decrement,

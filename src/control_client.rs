@@ -327,6 +327,7 @@ fn parse_output_destination(s: &str) -> Result<OutputDestination, String> {
         interface,
         ttl: None,
         source_ip: None,
+        dst_mac: None,
     })
 }
 
@@ -861,6 +862,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             input_source: None,
             egress: "republish".to_string(),

@@ -365,6 +365,7 @@ async fn test_worker_spawns_when_interface_appears() -> Result<()> {
             interface: Arc::from("lo"),
             ttl: None,
             source_ip: None,
+            dst_mac: None,
         }],
         egress: multicast_relay::EgressMode::Republish,
         ttl_policy: multicast_relay::TtlPolicy::Decrement,

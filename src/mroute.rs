@@ -87,6 +87,7 @@ impl StarGRoute {
                 interface: Arc::from(iface.as_str()),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             })
             .collect();
 
@@ -193,6 +194,7 @@ impl SGRoute {
                 interface: Arc::from(iface.as_str()),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             })
             .collect();
 
@@ -437,6 +439,7 @@ impl MulticastRib {
                             interface: Arc::from(igmp_iface.as_str()),
                             ttl: None,
                             source_ip: None,
+                            dst_mac: None,
                         });
                     }
                 }
@@ -464,6 +467,7 @@ impl MulticastRib {
                             interface: Arc::from(downstream_iface.as_str()),
                             ttl: None,
                             source_ip: None,
+                            dst_mac: None,
                         });
                     }
                 }
@@ -718,6 +722,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,

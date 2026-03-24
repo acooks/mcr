@@ -473,6 +473,7 @@ impl ConfigRule {
                     interface: Arc::from(o.interface.as_str()),
                     ttl: o.ttl,
                     source_ip: None, // Static config rules don't specify source_ip
+                    dst_mac: None,
                 })
                 .collect(),
             egress: self.egress,
@@ -2426,6 +2427,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,

@@ -431,6 +431,7 @@ async fn test_dynamic_spawn_for_new_interface() -> Result<()> {
                 interface: "veth1b".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
         )
         .await?;

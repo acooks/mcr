@@ -145,6 +145,7 @@ async fn test_get_stats_e2e() -> Result<()> {
             interface: veth_a.clone().into(), // Different from input interface to pass validation
             ttl: None,
             source_ip: None,
+            dst_mac: None,
         }],
         egress: multicast_relay::EgressMode::Republish,
         ttl_policy: multicast_relay::TtlPolicy::Decrement,
