@@ -102,8 +102,20 @@ fn main() -> Result<()> {
             // Create oneshot channel for graceful shutdown
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-            // The supervisor runs in a standard tokio runtime.
-            let runtime = tokio::runtime::Runtime::new()?;
+            // The supervisor runs in a tuned tokio runtime: the
+            // blocking pool is capped (the 512-thread default x 2 MiB
+            // stacks reserves ~1 GiB of address space), and glibc is
+            // held to 2 malloc arenas: one arena per thread reserved
+            // hundreds of MiB for a working set of a few MiB.
+            // SAFETY: mallopt is not async-signal-safe; called once on
+            // the main thread before the runtime spawns any threads.
+            unsafe {
+                libc::mallopt(libc::M_ARENA_MAX, 2);
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .max_blocking_threads(32)
+                .build()?;
             runtime.block_on(async {
                 // Set up SIGTERM handler for graceful shutdown
                 let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
