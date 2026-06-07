@@ -47,6 +47,13 @@ pub enum ParseError {
     IpHeaderTooSmall(u8),
 }
 
+/// Ethernet L2 header length. `ARPHRD_ETHER` interfaces prefix every captured
+/// frame with this many bytes (dst MAC, src MAC, EtherType) before the IP
+/// header. Layerless interfaces (`ARPHRD_NONE`, e.g. a WireGuard `wg-*` interface
+/// presented to the routing namespace) carry no L2 header — the IP header
+/// starts at byte 0.
+pub const ETH_HLEN: usize = 14;
+
 /// Parsed Ethernet header
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EthernetHeader {
@@ -403,16 +410,42 @@ pub fn parse_packet(data: &[u8], validate_checksums: bool) -> Result<PacketHeade
 /// # Returns
 /// Parsed packet variant, or an error if parsing fails
 pub fn parse_packet_any(data: &[u8], validate_checksums: bool) -> Result<ParsedPacket, ParseError> {
-    // Parse Ethernet header (14 bytes minimum)
-    let ethernet = parse_ethernet(data)?;
+    parse_packet_any_l2(data, validate_checksums, ETH_HLEN)
+}
 
-    // Verify it's IPv4
-    if ethernet.ether_type != 0x0800 {
-        return Err(ParseError::InvalidEtherType(ethernet.ether_type));
-    }
+/// Parse an IPv4 packet whose IP header begins `l2_header_len` bytes into
+/// `data`. Pass [`ETH_HLEN`] for an Ethernet interface (the captured frame carries
+/// a 14-byte L2 header); pass `0` for a layerless interface (`ARPHRD_NONE`, e.g. a
+/// WireGuard `wg-*` interface presented to the routing namespace), where
+/// AF_PACKET `SOCK_RAW` delivers the packet starting at the IP header.
+///
+/// On the layerless path there is no L2 header to parse, so a placeholder
+/// `EthernetHeader` is synthesized to keep the parsed structs' shape. No
+/// consumer reads the captured L2 MAC — Forward-mode egress builds its own L2
+/// header from the rule's `dst_mac` plus the output interface's MAC.
+pub fn parse_packet_any_l2(
+    data: &[u8],
+    validate_checksums: bool,
+    l2_header_len: usize,
+) -> Result<ParsedPacket, ParseError> {
+    let ethernet = if l2_header_len == 0 {
+        // Layerless interface: no Ethernet header; IP starts at byte 0.
+        EthernetHeader {
+            dst_mac: [0u8; 6],
+            src_mac: [0u8; 6],
+            ether_type: 0x0800,
+        }
+    } else {
+        // Parse the Ethernet header (14 bytes minimum) and verify it's IPv4.
+        let ethernet = parse_ethernet(data)?;
+        if ethernet.ether_type != 0x0800 {
+            return Err(ParseError::InvalidEtherType(ethernet.ether_type));
+        }
+        ethernet
+    };
 
-    // Parse IPv4 header (starts at byte 14)
-    let ip_offset = 14;
+    // IP header starts after the L2 header (byte 0 on a layerless interface).
+    let ip_offset = l2_header_len;
     let ipv4 = parse_ipv4(&data[ip_offset..], validate_checksums)?;
 
     // Check for fragmentation (D30: reject fragments)
@@ -1541,6 +1574,50 @@ mod tests {
         assert_eq!(parsed.protocol(), 50);
         assert_eq!(parsed.src_ip(), Ipv4Addr::new(10, 1, 0, 1));
         assert_eq!(parsed.dst_ip(), Ipv4Addr::new(239, 255, 0, 100));
+    }
+
+    #[test]
+    fn test_parse_esp_packet_layerless() {
+        // Same ESP packet as `test_parse_esp_packet` but with the 14-byte
+        // Ethernet header stripped — exactly how AF_PACKET SOCK_RAW delivers it
+        // on a layerless (ARPHRD_NONE) interface such as a WireGuard `wg-*`
+        // interface, where the IP header is at byte 0. (Regression for the bug
+        // where mcrd relayed 0 inbound ESP on `wg0` because the parser
+        // assumed a 14-byte Ethernet header that the layerless interface omits.)
+        let eth_framed = create_esp_packet();
+        let layerless = &eth_framed[ETH_HLEN..];
+
+        let parsed = parse_packet_any_l2(layerless, false, 0)
+            .expect("layerless ESP packet must parse at L2 offset 0");
+        match &parsed {
+            ParsedPacket::Esp {
+                ipv4,
+                esp,
+                payload_offset,
+                payload_len,
+                ..
+            } => {
+                assert_eq!(ipv4.protocol, 50);
+                assert_eq!(ipv4.src_ip, Ipv4Addr::new(10, 1, 0, 1));
+                assert_eq!(ipv4.dst_ip, Ipv4Addr::new(239, 255, 0, 100));
+                assert_eq!(esp.spi, 256);
+                assert_eq!(esp.seq_no, 1);
+                // ESP header starts at the IP-header end: 0 (no L2) + 20 (IP).
+                assert_eq!(*payload_offset, 20);
+                assert_eq!(*payload_len, 32);
+            }
+            _ => panic!("Expected ESP packet, got {:?}", parsed),
+        }
+
+        // The Ethernet path is unchanged: same bytes WITH the L2 header parse to
+        // the same payload, just shifted by ETH_HLEN.
+        let eth_parsed = parse_packet_any_l2(&eth_framed, false, ETH_HLEN)
+            .expect("ethernet ESP packet must still parse");
+        if let ParsedPacket::Esp { payload_offset, .. } = &eth_parsed {
+            assert_eq!(*payload_offset, ETH_HLEN + 20);
+        } else {
+            panic!("Expected ESP packet on the ethernet path");
+        }
     }
 
     #[test]

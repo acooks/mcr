@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! **Layerless (ARPHRD_NONE) ingress capture tests**
+//!
+//! A TUN device opened with `IFF_TUN` is ARPHRD_NONE — a faithful,
+//! dependency-free stand-in for the `wg0` interface. Writing an L3 IP packet
+//! to the TUN fd injects it as an *inbound* packet on the interface (RX), which
+//! an AF_PACKET tap then captures. This reproduces, in a controllable harness,
+//! the exact ingress condition a WireGuard interface gives. Both tests run in a
+//! fresh netns while keeping the host mount namespace — so sysfs is *not*
+//! remounted for the netns, mirroring how mcrd actually runs (entered via
+//! `setns(CLONE_NEWNET)`), which is what defeats a `/sys/class/net/<if>/type`
+//! detection read.
+//!
+//! - [`af_packet_captures_layerless_ingress_at_offset_zero`] is the socket-level
+//!   experiment: does AF_PACKET `SOCK_RAW`/`ETH_P_ALL` capture inbound on an
+//!   ARPHRD_NONE device, at what offset, and does the socket-based detection
+//!   (`getsockname` → `sll_hatype`) report ARPHRD_NONE while sysfs is unreadable?
+//! - [`mcrd_relays_esp_captured_on_layerless_bearer`] drives the real `mcrd`
+//!   binary end-to-end and asserts it *matches* an ESP packet captured on the
+//!   layerless interface — the regression guard for the whole fix.
+//!
+//! Requires root (CAP_NET_ADMIN to create the netns + TUN, CAP_NET_RAW for the
+//! AF_PACKET socket); `require_root!` enforces it.
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use multicast_relay::worker::packet_parser::{parse_packet_any_l2, ParsedPacket};
+
+use crate::common::{ControlClient, McrInstance, NetworkNamespace, VethPair};
+
+const ARPHRD_NONE: u32 = 0xFFFE; // 65534
+const IFF_TUN: i16 = 0x0001;
+const IFF_NO_PI: i16 = 0x1000;
+// _IOW('T', 202, int) — TUNSETIFF
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+// SIOCGIFHWADDR — get interface hardware address; ifr_hwaddr.sa_family is the
+// ARPHRD_* type. Unlike /sys/class/net/<if>/type, this ioctl queries the
+// socket's network namespace directly, so it is correct even when sysfs has
+// not been remounted for the current netns.
+const SIOCGIFHWADDR: libc::c_ulong = 0x8927;
+
+/// ARPHRD_* type of `ifname` via `SIOCGIFHWADDR` (netns-correct; no sysfs).
+fn arphrd_type(ifname: &str) -> std::io::Result<u32> {
+    #[repr(C)]
+    struct IfreqHw {
+        name: [libc::c_char; 16],
+        sa_family: u16,
+        sa_data: [u8; 14],
+        _pad: [u8; 8],
+    }
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fresh valid socket fd we own for the duration of this call.
+    let owned = unsafe { OwnedFd::from_raw_fd(sock) };
+    // SAFETY: all-zero is a valid IfreqHw.
+    let mut ifr: IfreqHw = unsafe { std::mem::zeroed() };
+    for (slot, &b) in ifr.name.iter_mut().zip(ifname.as_bytes()) {
+        *slot = b as libc::c_char;
+    }
+    // SAFETY: owned fd valid; ifr correctly sized for SIOCGIFHWADDR.
+    let r = unsafe { libc::ioctl(owned.as_raw_fd(), SIOCGIFHWADDR, &mut ifr as *mut _) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(ifr.sa_family as u32)
+}
+
+/// Open `/dev/net/tun` and create a TUN (ARPHRD_NONE, L3) interface `name`.
+///
+/// Returns the owned fd. The interface exists for as long as the fd is open;
+/// writing a raw IP packet to it injects an *inbound* packet on the link.
+fn create_tun(name: &str) -> std::io::Result<OwnedFd> {
+    assert!(name.len() < 16, "interface name too long");
+
+    let path = std::ffi::CString::new("/dev/net/tun").unwrap();
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a freshly-opened, valid file descriptor we now own.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    #[repr(C)]
+    struct Ifreq {
+        name: [libc::c_char; 16],
+        flags: i16,
+        _pad: [u8; 22],
+    }
+    // SAFETY: all-zero is a valid Ifreq.
+    let mut ifr: Ifreq = unsafe { std::mem::zeroed() };
+    for (slot, &b) in ifr.name.iter_mut().zip(name.as_bytes()) {
+        *slot = b as libc::c_char;
+    }
+    ifr.flags = IFF_TUN | IFF_NO_PI;
+
+    // SAFETY: owned fd is valid; ifr is a correctly-sized ifreq for TUNSETIFF.
+    let r = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETIFF, &mut ifr as *mut _) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+/// Create an AF_PACKET `SOCK_RAW` / `ETH_P_ALL` socket bound to `ifindex`, with
+/// a 2-second receive timeout so the test can never hang.
+///
+/// This mirrors the capture-relevant configuration of the production
+/// `create_af_packet_socket` (domain/type/protocol + `sockaddr_ll` bind). The
+/// production extras omitted here — a 16 MB rcvbuf, PACKET_FANOUT, and the
+/// outgoing-packet BPF filter — do not affect *where* a single inbound packet
+/// is delivered: the BPF filter keys only on `skb->pkt_type` (an SKF_AD aux
+/// load, not packet bytes) and our injected packet is PACKET_HOST, not
+/// PACKET_OUTGOING.
+fn create_af_packet(ifindex: i32) -> std::io::Result<OwnedFd> {
+    let eth_p_all = (libc::ETH_P_ALL as u16).to_be() as i32;
+    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, eth_p_all) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a freshly-created, valid socket we now own.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    // SAFETY: all-zero is a valid sockaddr_ll; we set the fields AF_PACKET bind needs.
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+    addr.sll_ifindex = ifindex;
+    let r = unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            &addr as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
+    // SAFETY: SO_RCVTIMEO takes a timeval of the size we pass.
+    let r = unsafe {
+        libc::setsockopt(
+            owned.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+/// One's-complement IPv4 header checksum over `hdr`.
+fn ipv4_checksum(hdr: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < hdr.len() {
+        sum += u16::from_be_bytes([hdr[i], hdr[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < hdr.len() {
+        sum += (hdr[i] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Build a bare L3 IPv4/ESP packet (no Ethernet header), as it appears on the
+/// wire of a layerless WireGuard interface. SPI is a recognizable marker.
+fn build_ipv4_esp(spi: u32) -> Vec<u8> {
+    let esp_payload: [u8; 16] = [0xAB; 16];
+    let esp_len = 4 /* SPI */ + 4 /* seq */ + esp_payload.len();
+    let total_len = 20 + esp_len;
+
+    let mut pkt = vec![0u8; 20];
+    pkt[0] = 0x45; // IPv4, IHL=5
+    pkt[1] = 0x00; // DSCP/ECN
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&0u16.to_be_bytes()); // id
+    pkt[6..8].copy_from_slice(&0u16.to_be_bytes()); // flags/frag = 0 (not fragmented)
+    pkt[8] = 64; // TTL
+    pkt[9] = 50; // protocol = ESP
+    pkt[10..12].copy_from_slice(&0u16.to_be_bytes()); // checksum placeholder
+    pkt[12..16].copy_from_slice(&[10, 0, 0, 1]); // src 10.0.0.1
+    pkt[16..20].copy_from_slice(&[10, 0, 0, 2]); // dst 10.0.0.2
+    let csum = ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+
+    pkt.extend_from_slice(&spi.to_be_bytes());
+    pkt.extend_from_slice(&1u32.to_be_bytes()); // ESP sequence number
+    pkt.extend_from_slice(&esp_payload);
+    pkt
+}
+
+fn run_cmd(args: &[&str]) {
+    let out = Command::new("ip")
+        .args(args)
+        .output()
+        .expect("failed to exec ip");
+    assert!(
+        out.status.success(),
+        "ip {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Inject a raw L3 packet as inbound on a TUN fd (a write to a TUN fd is
+/// delivered as a packet *received* from the link).
+fn inject(tun_fd: RawFd, pkt: &[u8]) {
+    // SAFETY: tun_fd is a valid TUN fd owned by the caller; write does not take
+    // ownership.
+    let n = unsafe { libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) };
+    assert_eq!(
+        n,
+        pkt.len() as isize,
+        "short write injecting packet into TUN"
+    );
+}
+
+/// **Core experiment.** Bind the production-style AF_PACKET capture socket to a
+/// real ARPHRD_NONE TUN device, inject an L3 IPv4/ESP packet as inbound, and
+/// observe: (a) that it is captured at all, and (b) the byte offset at which
+/// the IPv4 header lands. Asserts offset 0 — the premise of the layerless fix.
+#[tokio::test]
+async fn af_packet_captures_layerless_ingress_at_offset_zero() {
+    require_root!();
+
+    let _ns = NetworkNamespace::enter().expect("enter netns");
+    run_cmd(&["link", "set", "lo", "up"]);
+
+    let ifname = "mcrtun0";
+    let _tun = create_tun(ifname).expect("create TUN");
+    run_cmd(&["link", "set", ifname, "up"]);
+
+    // The TUN must be ARPHRD_NONE for it to be a faithful wg0 stand-in.
+    // Queried via SIOCGIFHWADDR (netns-correct), not sysfs: after
+    // unshare(CLONE_NEWNET) without a sysfs remount, /sys/class/net/<if>/type
+    // does NOT exist for an interface in the new netns — the same staleness
+    // that can defeat the production detection helper when mcrd runs in a
+    // namespace whose sysfs was not remounted.
+    let arphrd = arphrd_type(ifname).expect("SIOCGIFHWADDR");
+    assert_eq!(
+        arphrd, ARPHRD_NONE,
+        "TUN must be ARPHRD_NONE to stand in for a WireGuard interface"
+    );
+
+    // Document the sysfs-staleness hazard explicitly: in this netns the
+    // production helper's read path is unavailable.
+    let sysfs_ok = std::fs::read_to_string(format!("/sys/class/net/{ifname}/type")).is_ok();
+    eprintln!(
+        "sysfs /sys/class/net/{ifname}/type readable in this netns: {sysfs_ok} \
+         (SIOCGIFHWADDR ARPHRD={arphrd})"
+    );
+
+    let ifindex = unsafe {
+        let cname = std::ffi::CString::new(ifname).unwrap();
+        libc::if_nametoindex(cname.as_ptr()) as i32
+    };
+    assert!(ifindex > 0, "if_nametoindex({ifname})");
+
+    let sock = create_af_packet(ifindex).expect("create AF_PACKET socket");
+
+    // Validate the *production* detection mechanism in this exact condition:
+    // the bound AF_PACKET socket reports ARPHRD_NONE via getsockname's
+    // sll_hatype even though sysfs is unreadable here. This mirrors
+    // `unified_loop::arphrd_of_bound_socket`, which the fix uses precisely
+    // because sysfs is stale in a setns'd worker's mount namespace.
+    let hatype = sll_hatype(sock.as_raw_fd()).expect("getsockname sll_hatype");
+    assert_eq!(
+        hatype, ARPHRD_NONE,
+        "bound AF_PACKET socket must report ARPHRD_NONE via sll_hatype (sysfs-free detection)"
+    );
+
+    // Inject the ESP packet as inbound on the TUN (write == RX from the link).
+    const SPI: u32 = 0xDEAD_BEEF;
+    let pkt = build_ipv4_esp(SPI);
+    inject(_tun.as_raw_fd(), &pkt);
+
+    // Capture, skipping unrelated traffic (e.g. IPv6 ND on the fresh link).
+    // We locate our packet by its ESP SPI marker, trying both candidate L2
+    // offsets so the *measured* offset is reported rather than assumed.
+    let mut buf = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut seen = 0usize;
+    let mut found: Option<(usize, usize)> = None; // (frame_len, ip_offset)
+    let mut first_hex = String::new();
+
+    while Instant::now() < deadline {
+        let n = unsafe {
+            libc::recv(
+                sock.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+            )
+        };
+        if n <= 0 {
+            // timeout or error — stop the loop
+            break;
+        }
+        let n = n as usize;
+        seen += 1;
+        if first_hex.is_empty() {
+            first_hex = hex_prefix(&buf[..n.min(32)]);
+        }
+
+        // ESP marker = SPI bytes; the IPv4 header begins 8 bytes before it.
+        let spi_bytes = SPI.to_be_bytes();
+        if let Some(pos) = find_subslice(&buf[..n], &spi_bytes) {
+            // SPI sits at ip_offset + 20 (after the 20-byte IPv4 header).
+            if pos >= 20 {
+                let ip_offset = pos - 20;
+                if buf[ip_offset] == 0x45 && buf[ip_offset + 9] == 50 {
+                    found = Some((n, ip_offset));
+                    break;
+                }
+            }
+        }
+    }
+
+    let (frame_len, ip_offset) = found.unwrap_or_else(|| {
+        panic!(
+            "ESP packet never captured on ARPHRD_NONE {ifname}: saw {seen} frame(s); \
+             first frame prefix = [{first_hex}]. If 0 frames, AF_PACKET does not tap \
+             this device's RX path; if frames seen but none matched, the offset model \
+             is wrong."
+        )
+    });
+
+    eprintln!(
+        "CAPTURED on ARPHRD_NONE {ifname}: frame_len={frame_len}, IPv4 header at byte offset {ip_offset} \
+         (expected 0 for a layerless interface)"
+    );
+
+    assert_eq!(
+        ip_offset, 0,
+        "layerless ARPHRD_NONE delivers the IPv4 header at offset {ip_offset}, not 0 \
+         — the fix's offset-0 premise is wrong; the correct ingress L2 offset is {ip_offset}"
+    );
+
+    // The production parser, told the measured offset, must yield ESP.
+    let parsed = parse_packet_any_l2(&buf[..frame_len], false, ip_offset)
+        .expect("production parser must parse the captured layerless ESP packet");
+    match parsed {
+        ParsedPacket::Esp {
+            payload_offset,
+            payload_len,
+            esp,
+            ..
+        } => {
+            assert_eq!(esp.spi, SPI, "parsed SPI must match injected SPI");
+            assert_eq!(
+                payload_offset,
+                ip_offset + 20,
+                "ESP payload begins after the 20-byte IPv4 header"
+            );
+            assert_eq!(payload_len, 24, "ESP payload = SPI(4)+seq(4)+data(16)");
+        }
+        other => panic!("expected ParsedPacket::Esp, got {other:?}"),
+    }
+}
+
+fn hex_prefix(b: &[u8]) -> String {
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// ARPHRD type of the interface a bound AF_PACKET socket is on, via
+/// `getsockname` → `sockaddr_ll.sll_hatype`. Mirror of the production
+/// `unified_loop::arphrd_of_bound_socket` (kept private there).
+fn sll_hatype(fd: i32) -> Option<u32> {
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+    let r = unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
+    if r != 0 || addr.sll_family != libc::AF_PACKET as u16 {
+        return None;
+    }
+    Some(addr.sll_hatype as u32)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// **End-to-end relay proof.** Spawn the real `mcrd` binary with an ESP
+/// `Forward` rule whose input interface is a layerless ARPHRD_NONE TUN, inject ESP
+/// as inbound, and confirm the relay *matches* it. This drives the production
+/// `UnifiedDataPlane::new_internal` → `l2_header_len_for_socket` detection on the
+/// real supervisor-passed socket, in the exact runtime condition mcrd hits (net
+/// namespace entered, host mount namespace retained → sysfs stale).
+///
+/// `matched >= 1` is the discriminator: with the fix the captured ESP parses at
+/// offset 0 and matches the rule; pre-fix (sysfs detection → offset 14) the
+/// packet is captured (`recv >= 1`) but never matches (`matched == 0`).
+#[tokio::test]
+async fn mcrd_relays_esp_captured_on_layerless_bearer() {
+    require_root!();
+
+    let _ns = NetworkNamespace::enter().expect("enter netns");
+    run_cmd(&["link", "set", "lo", "up"]);
+
+    // Input interface: layerless TUN (ARPHRD_NONE), standing in for wg0.
+    let in_if = "mcrtun0";
+    let tun = create_tun(in_if).expect("create TUN");
+    run_cmd(&["link", "set", in_if, "up"]);
+    assert_eq!(
+        arphrd_type(in_if).expect("arphrd"),
+        ARPHRD_NONE,
+        "input interface must be layerless"
+    );
+
+    // Output interface: a veth with a real MAC so Forward egress has somewhere to
+    // send. The assertion below is on `matched`, which precedes egress, so the
+    // test holds even if egress itself is lossy.
+    let veth = VethPair::create("mcrout0", "mcrout1")
+        .await
+        .expect("create veth");
+    veth.up().await.expect("veth up");
+
+    // ESP Forward rule. For ESP the relay keys the lookup on the packet's
+    // destination IP, so the input `group` must equal the injected packet's dst
+    // (10.0.0.2). The output group/port are placeholders that Forward egress
+    // does not use (it re-emits the original frame); a non-zero output port is
+    // required only to satisfy config validation.
+    let config = r#"{
+        rules: [
+            {
+                name: "esp-relay",
+                input: { interface: "mcrtun0", group: "10.0.0.2", port: 0, protocol: "esp" },
+                outputs: [{ interface: "mcrout0", group: "239.0.0.2", port: 6000 }],
+                egress: "forward"
+            }
+        ]
+    }"#;
+
+    let mcr = McrInstance::builder()
+        .config_content(config)
+        .num_workers(1)
+        .env("MCR_STATS_INTERVAL_MS", "100")
+        .start_async()
+        .await
+        .expect("start mcrd");
+
+    // Wait for the worker bound to mcrtun0 to come up.
+    let client = ControlClient::new(mcr.control_socket());
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Ok(workers) = client.list_workers().await {
+            if !workers.is_empty() {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "mcrd worker for {in_if} never came up");
+
+    // Inject several ESP packets as inbound on the layerless interface.
+    let pkt = build_ipv4_esp(0xDEAD_BEEF);
+    for _ in 0..5 {
+        inject(tun.as_raw_fd(), &pkt);
+    }
+
+    // Let the worker drain and flush a stats interval (100 ms) several times over.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    let log = std::fs::read_to_string(mcr.log_path()).expect("read mcrd log");
+    let (rx, matched) = last_worker_stats(&log).unwrap_or_else(|| {
+        panic!(
+            "no worker `[STATS] ... rx=N ... matched=N` line in mcrd log; tail:\n{}",
+            log.lines().rev().take(15).collect::<Vec<_>>().join("\n")
+        )
+    });
+    eprintln!("mcrd worker stats: rx={rx} matched={matched}");
+
+    assert!(
+        rx >= 1,
+        "ESP must be captured on the layerless interface (rx={rx})"
+    );
+    assert!(
+        matched >= 1,
+        "captured ESP must parse at offset 0 and match the ESP rule (rx={rx}, \
+         matched={matched}): rx>0 with matched=0 is exactly the pre-fix \
+         sysfs-detection failure — the parser skipped a 14-byte Ethernet header \
+         the layerless interface does not have"
+    );
+}
+
+/// Extract `(rx, matched)` from the last worker `[STATS] … rx=N … matched=N`
+/// line in an mcrd log. `\bmatched` does not match the `matched` inside
+/// `not_matched` (the underscore is a word char, so there is no boundary), so
+/// the capture is the standalone cumulative `matched` counter.
+fn last_worker_stats(log: &str) -> Option<(u64, u64)> {
+    let re = regex::Regex::new(r"\[STATS\].*?\brx=(\d+).*?\bmatched=(\d+)").ok()?;
+    log.lines().rev().find_map(|line| {
+        let c = re.captures(line)?;
+        Some((c[1].parse().ok()?, c[2].parse().ok()?))
+    })
+}

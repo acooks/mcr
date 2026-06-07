@@ -33,6 +33,9 @@ mod test_topologies; // Multi-hop and fanout topology tests (requires root)
 #[path = "integration/multi_interface.rs"]
 mod multi_interface; // Multi-interface architecture tests (requires root)
 
+#[path = "integration/layerless_capture.rs"]
+mod layerless_capture; // ARPHRD_NONE (WireGuard-style) ingress capture/offset tests (requires root)
+
 #[path = "integration/cli_functional.rs"]
 mod cli_functional; // CLI functional tests: mcrctl commands against running supervisor (requires root)
 

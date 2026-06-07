@@ -45,13 +45,13 @@ use io_uring::{opcode, types, IoUring};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use crate::logging::{Facility, Logger};
 use crate::supervisor::socket_helpers;
 use crate::worker::buffer_pool::{BufferPool, BufferSize, ManagedBuffer};
-use crate::worker::packet_parser::{parse_packet_any, ParsedPacket};
+use crate::worker::packet_parser::{parse_packet_any_l2, ParsedPacket, ETH_HLEN};
 use crate::ForwardingRule;
 use std::time::Instant;
 
@@ -196,12 +196,64 @@ struct FlowCounters {
 type EgressSocketKey = (Arc<str>, SocketAddr, u8, Ipv4Addr, u8);
 
 /// Unified single-threaded data plane loop
+/// `ARPHRD_NONE` — a layerless interface with no L2 header (e.g. a WireGuard
+/// `wg-*` interface presented to the routing namespace). On such interfaces
+/// AF_PACKET `SOCK_RAW` delivers captured packets starting at the IP header.
+const ARPHRD_NONE: u32 = 0xFFFE; // 65534
+
+/// L2 header length implied by an interface's ARPHRD type: `0` for a layerless
+/// (`ARPHRD_NONE`) interface, [`ETH_HLEN`] otherwise.
+fn l2_header_len_for_arphrd(arphrd: u32) -> usize {
+    if arphrd == ARPHRD_NONE {
+        0
+    } else {
+        ETH_HLEN
+    }
+}
+
+/// ARPHRD type of the interface an AF_PACKET socket is bound to, read from the
+/// socket itself via `getsockname` (`sockaddr_ll.sll_hatype`). Returns `None`
+/// if the socket is not a bound AF_PACKET socket or the call fails.
+///
+/// This is deliberately *not* a `/sys/class/net/<iface>/type` read: a mcrd
+/// worker enters its interface's network namespace via `setns(CLONE_NEWNET)` while
+/// keeping the host mount namespace, so sysfs still reflects the host netns and
+/// the interface's entry is absent (`ENOENT`). `getsockname` queries the socket's
+/// own netns, so it reports the correct type for the exact device being
+/// captured, independent of the mount namespace.
+fn arphrd_of_bound_socket(fd: RawFd) -> Option<u32> {
+    // SAFETY: an all-zero sockaddr_ll is valid; getsockname fills it and writes
+    // the actual address length back into `len`.
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+    let r = unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
+    if r != 0 || addr.sll_family != libc::AF_PACKET as u16 {
+        return None;
+    }
+    Some(addr.sll_hatype as u32)
+}
+
+/// L2 header length to assume when parsing packets captured on `socket`, a bound
+/// AF_PACKET capture socket. Derived from the socket's ARPHRD type (see
+/// [`arphrd_of_bound_socket`]). Defaults to Ethernet on any error so an
+/// unreadable type never silently mis-parses a normal interface.
+fn l2_header_len_for_socket(socket: &Socket) -> usize {
+    arphrd_of_bound_socket(socket.as_raw_fd())
+        .map(l2_header_len_for_arphrd)
+        .unwrap_or(ETH_HLEN)
+}
+
 pub struct UnifiedDataPlane {
     ring: IoUring,
 
     // Interface this worker is bound to (for diagnostics and logging)
     #[allow(dead_code)] // Reserved for future diagnostic/logging use
     interface_name: String,
+
+    // L2 header length for the bound interface: ETH_HLEN (14) for Ethernet
+    // interfaces, 0 for layerless (ARPHRD_NONE) interfaces such as WireGuard, where
+    // captured packets carry no Ethernet header. Drives the ingress parse offset.
+    l2_header_len: usize,
 
     // Ingress
     recv_socket: Socket,
@@ -367,9 +419,30 @@ impl UnifiedDataPlane {
             None
         };
 
+        // Detect the bound interface's L2 framing once, from the capture socket
+        // itself. A layerless interface (ARPHRD_NONE, e.g. WireGuard) delivers
+        // captured packets with no Ethernet header, so the ingress parser must
+        // read IP from byte 0. The type is read via getsockname on the bound
+        // socket — not sysfs — because the worker's netns (setns'd to the
+        // interface's namespace) is not reflected in the shared host mount
+        // namespace's /sys.
+        let l2_header_len = l2_header_len_for_socket(&recv_socket);
+        logger.info(
+            Facility::DataPlane,
+            &format!(
+                "interface {interface_name}: ingress L2 offset {l2_header_len} ({})",
+                if l2_header_len == 0 {
+                    "layerless / ARPHRD_NONE"
+                } else {
+                    "ethernet"
+                }
+            ),
+        );
+
         let mut unified = Self {
             ring: IoUring::new(config.queue_depth)?,
             interface_name: interface_name.to_string(),
+            l2_header_len,
             recv_socket,
             recv_buffers: Vec::new(),
             in_flight_recvs: HashMap::new(),
@@ -1029,7 +1102,7 @@ impl UnifiedDataPlane {
         self.targets.clear();
 
         // Parse packet headers (Ethernet → IPv4 → UDP/ESP/IGMP/PIM)
-        let parsed = match parse_packet_any(packet_data, false) {
+        let parsed = match parse_packet_any_l2(packet_data, false, self.l2_header_len) {
             Ok(p) => p,
             Err(_) => {
                 // Not a valid packet (could be ARP, IPv6, unsupported protocol, etc.)
@@ -1893,6 +1966,15 @@ fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
 mod tests {
     use super::*;
     use crate::{ForwardingRule, OutputDestination};
+
+    #[test]
+    fn l2_header_len_maps_arphrd_correctly() {
+        // Layerless (ARPHRD_NONE, e.g. WireGuard) → IP at byte 0.
+        assert_eq!(l2_header_len_for_arphrd(ARPHRD_NONE), 0);
+        // Ethernet and other L2 interfaces → 14-byte header.
+        assert_eq!(l2_header_len_for_arphrd(1), ETH_HLEN); // ARPHRD_ETHER
+        assert_eq!(l2_header_len_for_arphrd(772), ETH_HLEN); // ARPHRD_LOOPBACK
+    }
 
     fn create_test_rule(rule_id: &str, input_group: &str, input_port: u16) -> ForwardingRule {
         ForwardingRule {
