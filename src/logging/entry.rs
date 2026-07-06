@@ -234,11 +234,11 @@ fn monotonic_nanos() -> u64 {
 
 /// Get current thread ID (truncated to u32)
 fn current_thread_id() -> u32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         unsafe { libc::gettid() as u32 }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         // Fall back to truncating the Rust thread ID
         std::thread::current().id().as_u64().get() as u32

@@ -109,6 +109,8 @@ fn main() -> Result<()> {
             // hundreds of MiB for a working set of a few MiB.
             // SAFETY: mallopt is not async-signal-safe; called once on
             // the main thread before the runtime spawns any threads.
+            // glibc-only: bionic's allocator has no mallopt / M_ARENA_MAX.
+            #[cfg(target_env = "gnu")]
             unsafe {
                 libc::mallopt(libc::M_ARENA_MAX, 2);
             }

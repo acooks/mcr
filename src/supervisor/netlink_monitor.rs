@@ -126,7 +126,9 @@ fn create_netlink_socket() -> std::io::Result<NetlinkSocket> {
 
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
-    addr.nl_groups = libc::RTMGRP_LINK as u32;
+    // RTMGRP_LINK is absent from bionic's libc; the rtnetlink UAPI value is stable.
+    const RTMGRP_LINK: u32 = 1;
+    addr.nl_groups = RTMGRP_LINK;
 
     let ret = unsafe {
         libc::bind(

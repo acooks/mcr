@@ -14,6 +14,12 @@ use tokio::net::UnixStream;
 
 use crate::logging::{Facility, Logger};
 
+// AF_PACKET fanout / auxdata socket constants. bionic's libc omits these, so
+// define them from the stable linux/if_packet.h UAPI values (identical on glibc).
+const PACKET_FANOUT_CPU: u32 = 2;
+const PACKET_FANOUT: libc::c_int = 18;
+const PACKET_AUXDATA: libc::c_int = 8;
+
 // ============================================================================
 // Interface enumeration using nix::ifaddrs (replaces pnet::datalink)
 // ============================================================================
@@ -324,7 +330,7 @@ pub(crate) fn create_af_packet_socket(
 
     // Configure PACKET_FANOUT if fanout_group_id is non-zero
     if fanout_group_id > 0 {
-        let fanout_arg: u32 = (fanout_group_id as u32) | (libc::PACKET_FANOUT_CPU << 16);
+        let fanout_arg: u32 = (fanout_group_id as u32) | (PACKET_FANOUT_CPU << 16);
 
         // SAFETY: libc::setsockopt is safe when:
         // - The socket fd is valid (guaranteed by socket2::Socket)
@@ -333,7 +339,7 @@ pub(crate) fn create_af_packet_socket(
             if libc::setsockopt(
                 recv_socket.as_raw_fd(),
                 libc::SOL_PACKET,
-                libc::PACKET_FANOUT,
+                PACKET_FANOUT,
                 &fanout_arg as *const _ as *const _,
                 std::mem::size_of::<u32>() as _,
             ) < 0
@@ -942,7 +948,7 @@ pub fn set_packet_auxdata(fd: RawFd) -> Result<()> {
         libc::setsockopt(
             fd,
             libc::SOL_PACKET,
-            libc::PACKET_AUXDATA,
+            PACKET_AUXDATA,
             &enabled as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )

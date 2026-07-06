@@ -1000,13 +1000,11 @@ impl UnifiedDataPlane {
                     ),
                 );
             }
-        } else {
-            if self.config.track_stats {
-                self.stats.packets_sent += 1;
-                // NOTE: Forward counts frame bytes (incl ETH header), Republish counts
-                // payload bytes. These are mixed in the same counter.
-                self.stats.bytes_sent += result as u64;
-            }
+        } else if self.config.track_stats {
+            self.stats.packets_sent += 1;
+            // NOTE: Forward counts frame bytes (incl ETH header), Republish counts
+            // payload bytes. These are mixed in the same counter.
+            self.stats.bytes_sent += result as u64;
         }
 
         self.maybe_push_stats();
@@ -1944,7 +1942,8 @@ fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
             copy_len,
         );
     }
-    let ret = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFHWADDR, &mut ifr) };
+    // ioctl request type differs by libc (c_ulong on glibc, c_int on bionic); `as _` fits both.
+    let ret = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFHWADDR as _, &mut ifr) };
     if ret < 0 {
         return Err(anyhow::anyhow!(
             "SIOCGIFHWADDR({}): {}",
