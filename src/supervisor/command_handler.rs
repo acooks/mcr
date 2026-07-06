@@ -158,6 +158,29 @@ pub fn handle_supervisor_command(
                 }
             }
 
+            // RFC 5771 §4: refuse to relay the 224.0.0.0/24 Local Network Control
+            // Block. Link-local protocols use that block (OSPF 224.0.0.5, PIM
+            // 224.0.0.13, mDNS 224.0.0.251) and it must never leave the local
+            // segment. Enforcing it here — the authoritative rule-accept path, not
+            // the mcrctl client — makes a control-block relay rule unrepresentable.
+            if let Err(e) = validation::validate_forwardable_group(input_group, "input_group") {
+                return (
+                    Response::Error(format!("Rule rejected: {e}")),
+                    CommandAction::None,
+                );
+            }
+            for (i, output) in outputs.iter().enumerate() {
+                if let Err(e) = validation::validate_forwardable_group(
+                    output.group,
+                    &format!("output[{}].group", i),
+                ) {
+                    return (
+                        Response::Error(format!("Rule rejected: {e}")),
+                        CommandAction::None,
+                    );
+                }
+            }
+
             // Generate stable rule ID if not provided
             let rule_id = if rule_id.is_empty() {
                 crate::generate_rule_id(&input_interface, input_group, input_port, input_protocol)
@@ -777,7 +800,8 @@ mod tests {
                 rule_id: "test-rule".to_string(),
                 name: None,
                 input_interface: "lo".to_string(),
-                input_group: "224.0.0.1".parse().unwrap(),
+                // A routable 239.x group — forwardable (not the control block).
+                input_group: "239.1.1.1".parse().unwrap(),
                 input_port: 5000,
                 input_protocol: 17,
                 input_source: None,
@@ -800,6 +824,61 @@ mod tests {
             CommandAction::EnsureWorkersAndBroadcast { .. }
         ));
         assert_eq!(master_rules.lock().unwrap().len(), 1);
+    }
+
+    /// RFC 5771 §4: an AddRule naming a 224.0.0.0/24 control-block group — as
+    /// input or output — is rejected at the accept path and installs nothing.
+    #[test]
+    fn test_handle_add_rule_rejects_control_block() {
+        let run = |input_group: &str, outputs: Vec<crate::OutputDestination>| {
+            let master_rules = Mutex::new(HashMap::new());
+            let worker_map = Mutex::new(HashMap::new());
+            let global_min_level =
+                std::sync::atomic::AtomicU8::new(crate::logging::Severity::Info as u8);
+            let facility_min_levels = std::sync::RwLock::new(HashMap::new());
+            let worker_stats = Mutex::new(HashMap::new());
+            let (response, action) = handle_supervisor_command(
+                crate::SupervisorCommand::AddRule {
+                    rule_id: "cb-rule".to_string(),
+                    name: None,
+                    input_interface: "lo".to_string(),
+                    input_group: input_group.parse().unwrap(),
+                    input_port: 5000,
+                    input_protocol: 17,
+                    input_source: None,
+                    outputs,
+                    egress: crate::EgressMode::Republish,
+                    ttl_policy: crate::TtlPolicy::Decrement,
+                },
+                &master_rules,
+                &worker_map,
+                &global_min_level,
+                &facility_min_levels,
+                &worker_stats,
+                None,
+                None,
+            );
+            assert!(
+                matches!(response, crate::Response::Error(_)),
+                "control-block rule must be rejected"
+            );
+            assert_eq!(action, CommandAction::None);
+            assert_eq!(master_rules.lock().unwrap().len(), 0, "nothing installed");
+        };
+
+        let out = |group: &str| crate::OutputDestination {
+            group: group.parse().unwrap(),
+            port: 5000,
+            interface: "eth1".to_string().into(),
+            source_ip: None,
+            ttl: None,
+            dst_mac: None,
+        };
+
+        // Control block as the input group (OSPF).
+        run("224.0.0.5", vec![out("239.1.1.1")]);
+        // Control block as an output group (PIM) — a legit input.
+        run("239.1.1.1", vec![out("224.0.0.13")]);
     }
 
     #[test]
@@ -1226,12 +1305,12 @@ mod tests {
                 rule_id: "test-rule".to_string(),
                 name: None,
                 input_interface: "eth0".to_string(),
-                input_group: "224.0.0.1".parse().unwrap(),
+                input_group: "239.1.1.1".parse().unwrap(),
                 input_port: 5000,
                 input_protocol: 17,
                 input_source: None,
                 outputs: vec![crate::OutputDestination {
-                    group: "224.0.0.2".parse().unwrap(),
+                    group: "239.2.2.2".parse().unwrap(),
                     port: 5001,
                     interface: "eth0".into(), // Same as input!
                     ttl: None,
@@ -1277,12 +1356,12 @@ mod tests {
                 rule_id: "test-rule".to_string(),
                 name: None,
                 input_interface: "lo".to_string(),
-                input_group: "224.0.0.1".parse().unwrap(),
+                input_group: "239.1.1.1".parse().unwrap(),
                 input_port: 5000,
                 input_protocol: 17,
                 input_source: None,
                 outputs: vec![crate::OutputDestination {
-                    group: "224.0.0.2".parse().unwrap(),
+                    group: "239.2.2.2".parse().unwrap(),
                     port: 5001,
                     interface: "eth0".into(), // Different from input - OK
                     ttl: None,
