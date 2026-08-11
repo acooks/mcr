@@ -1227,9 +1227,12 @@ impl UnifiedDataPlane {
             ),
         );
 
+        // DEBUG, not INFO: one line per flow per interval floods shared log
+        // sinks and pushes older lines out of a small log buffer. The [STATS]/
+        // [STATS:ENCAP] aggregate lines above stay at INFO.
         let flow_stats = self.get_flow_stats();
         for stats in &flow_stats {
-            self.logger.info(
+            self.logger.debug(
                 Facility::DataPlane,
                 &format!(
                     "[FLOW_STATS] {}:{} packets={} bytes={} pps={:.0} bps={:.0}",
