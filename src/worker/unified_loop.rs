@@ -629,7 +629,12 @@ impl UnifiedDataPlane {
         }
     }
 
-    pub fn remove_rule(&mut self, rule_id: &str) -> Result<()> {
+    /// Remove a rule by id. Idempotent: removing an already-absent rule is
+    /// `Ok(false)`, not an error — the supervisor
+    /// broadcasts removes defensively, so every worker after the first that
+    /// drops the rule sees an absent id, and an error arm here put an
+    /// error-level line in the log for each of them. `Ok(true)` = removed now.
+    pub fn remove_rule(&mut self, rule_id: &str) -> Result<bool> {
         // Find the rule by rule_id (either map)
         let key_to_remove = self
             .rules
@@ -639,7 +644,7 @@ impl UnifiedDataPlane {
         if let Some(key) = key_to_remove {
             self.rules.remove(&key);
             self.reconcile_decap_socket();
-            return Ok(());
+            return Ok(true);
         }
         let encap_key = self
             .encap_rules
@@ -649,9 +654,9 @@ impl UnifiedDataPlane {
         match encap_key {
             Some(key) => {
                 self.encap_rules.remove(&key);
-                Ok(())
+                Ok(true)
             }
-            None => Err(anyhow::anyhow!("Rule not found: {}", rule_id)),
+            None => Ok(false),
         }
     }
 
@@ -905,7 +910,7 @@ impl UnifiedDataPlane {
                             .debug(Facility::DataPlane, &format!("Removing rule: {}", rule_id));
 
                         match self.remove_rule(&rule_id) {
-                            Ok(()) => {
+                            Ok(true) => {
                                 self.logger.debug(
                                     Facility::DataPlane,
                                     &format!("Rule removed successfully: {}", rule_id),
@@ -920,6 +925,15 @@ impl UnifiedDataPlane {
                                         ruleset_hash,
                                         self.rules.len()
                                     ),
+                                );
+                            }
+                            // Idempotent remove: absent is the goal state, not a
+                            // failure. Debug so drift
+                            // hunts can still count redundant removes.
+                            Ok(false) => {
+                                self.logger.debug(
+                                    Facility::DataPlane,
+                                    &format!("Rule already absent on remove: {}", rule_id),
                                 );
                             }
                             Err(e) => {
@@ -2573,11 +2587,12 @@ mod tests {
         rules
     }
 
-    // Helper function that mimics the remove_rule logic for testing
+    // Helper function that mimics the remove_rule logic for testing.
+    // Mirrors the DCQK contract: Ok(true) removed, Ok(false) already absent.
     fn remove_rule_from_map(
         rules: &mut HashMap<RuleKey, ForwardingRule>,
         rule_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key_to_remove = rules
             .iter()
             .find(|(_, rule)| rule.rule_id == rule_id)
@@ -2586,9 +2601,9 @@ mod tests {
         match key_to_remove {
             Some(key) => {
                 rules.remove(&key);
-                Ok(())
+                Ok(true)
             }
-            None => Err(anyhow::anyhow!("Rule not found: {}", rule_id)),
+            None => Ok(false),
         }
     }
 
@@ -2601,7 +2616,7 @@ mod tests {
 
         let result = remove_rule_from_map(&mut rules, "rule-2");
 
-        assert!(result.is_ok());
+        assert!(result.unwrap(), "rule-2 was present, remove reports true");
         assert_eq!(rules.len(), 2);
         assert!(!rules.iter().any(|(_, r)| r.rule_id == "rule-2"));
         assert!(rules.iter().any(|(_, r)| r.rule_id == "rule-1"));
@@ -2609,18 +2624,22 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_rule_not_found() {
+    fn test_remove_rule_absent_is_idempotent_success() {
+        // Removing an absent rule is Ok(false), not
+        // an error — the supervisor broadcasts removes defensively, so absent
+        // ids are the routine case at every worker after the first.
         let mut rules = create_test_rules_map();
 
         assert_eq!(rules.len(), 3);
 
         let result = remove_rule_from_map(&mut rules, "nonexistent-rule");
 
-        assert!(result.is_err());
-        assert_eq!(rules.len(), 3);
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("Rule not found"));
-        assert!(err_msg.contains("nonexistent-rule"));
+        assert!(!result.unwrap(), "absent rule reports Ok(false)");
+        assert_eq!(rules.len(), 3, "nothing was removed");
+
+        // And it stays false on repeat — remove twice, second is absent.
+        assert!(remove_rule_from_map(&mut rules, "rule-1").unwrap());
+        assert!(!remove_rule_from_map(&mut rules, "rule-1").unwrap());
     }
 
     #[test]
@@ -2647,7 +2666,10 @@ mod tests {
 
         let result = remove_rule_from_map(&mut rules, "any-rule");
 
-        assert!(result.is_err());
+        assert!(
+            !result.unwrap(),
+            "empty ruleset: absent remove is Ok(false)"
+        );
         assert_eq!(rules.len(), 0);
     }
 
@@ -2658,11 +2680,15 @@ mod tests {
         assert_eq!(rules.len(), 3);
 
         let result1 = remove_rule_from_map(&mut rules, "rule-1");
-        assert!(result1.is_ok());
+        assert!(result1.unwrap(), "first remove reports true");
         assert_eq!(rules.len(), 2);
 
+        // DCQK: the second remove of the same id is idempotent success.
         let result2 = remove_rule_from_map(&mut rules, "rule-1");
-        assert!(result2.is_err());
+        assert!(
+            !result2.unwrap(),
+            "second remove reports Ok(false), not error"
+        );
         assert_eq!(rules.len(), 2);
     }
 
@@ -4464,7 +4490,7 @@ mod tests {
             &[[10, 9, 0, 9]],
         ))
         .unwrap();
-        dp.remove_rule("enc-1").unwrap();
+        assert!(dp.remove_rule("enc-1").unwrap(), "enc-1 was present");
         assert!(dp.encap_rules.is_empty());
 
         dp.sync_rules(vec![

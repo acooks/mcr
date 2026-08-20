@@ -506,18 +506,26 @@ pub fn handle_supervisor_command(
         }
 
         SupervisorCommand::RemoveRule { rule_id } => {
+            // Idempotent remove: the goal state is
+            // "rule absent", and a caller re-requesting an absent rule has its
+            // goal met — answering Error made every well-behaved retrier and
+            // reconciler log an mcrd error for a no-op. Absent still BROADCASTS:
+            // the supervisor's map and a worker's can drift (a worker that
+            // missed a remove, or holds an orphan from a dead supervisor), so
+            // the remove is propagated regardless of what the master map says.
+            // Workers treat an absent id as Ok(false)/debug, so the broadcast
+            // is quiet everywhere the rule is already gone.
             let removed = master_rules.lock().unwrap().remove(&rule_id).is_some();
-            if removed {
-                let response = Response::Success(format!("Rule {} removed", rule_id.clone()));
-                let action =
-                    CommandAction::BroadcastToDataPlane(RelayCommand::RemoveRule { rule_id });
-                (response, action)
+            let response = if removed {
+                Response::Success(format!("Rule {} removed", rule_id.clone()))
             } else {
-                (
-                    Response::Error(format!("Rule {} not found", rule_id)),
-                    CommandAction::None,
-                )
-            }
+                Response::Success(format!(
+                    "Rule {} already absent (idempotent remove)",
+                    rule_id.clone()
+                ))
+            };
+            let action = CommandAction::BroadcastToDataPlane(RelayCommand::RemoveRule { rule_id });
+            (response, action)
         }
 
         SupervisorCommand::ListRules => {
@@ -632,9 +640,14 @@ pub fn handle_supervisor_command(
                         }),
                     )
                 }
+                // Idempotent remove: same contract
+                // as RemoveRule above. No broadcast here — with no id there is
+                // nothing to address a worker-side removal to. The message
+                // keeps the 'mcrctl list' hint for the interactive-typo case,
+                // inside a Success.
                 None => (
-                    Response::Error(format!(
-                        "No rule found with name '{}'. Use 'mcrctl list' to see available rules.",
+                    Response::Success(format!(
+                        "No rule named '{}' — already absent (idempotent remove). Use 'mcrctl list' to see active rules.",
                         name
                     )),
                     CommandAction::None,
@@ -1189,8 +1202,16 @@ mod tests {
             None,
         );
 
-        assert!(matches!(response, crate::Response::Error(_)));
-        assert_eq!(action, CommandAction::None);
+        // DCQK idempotent contract: absent is Success naming the absence, and
+        // the remove is still broadcast so drifted workers get cleaned.
+        assert!(
+            matches!(&response, crate::Response::Success(msg) if msg.contains("already absent")),
+            "absent remove answers Success/already-absent, got {response:?}"
+        );
+        assert!(matches!(
+            action,
+            CommandAction::BroadcastToDataPlane(crate::RelayCommand::RemoveRule { .. })
+        ));
     }
 
     #[test]
@@ -1684,7 +1705,14 @@ mod tests {
             None,
         );
 
-        assert!(matches!(response, crate::Response::Error(msg) if msg.contains("nonexistent")));
+        // DCQK idempotent contract: Success naming both the rule and the
+        // absence; no broadcast, since without an id there is nothing to
+        // address a worker-side removal to.
+        assert!(
+            matches!(&response, crate::Response::Success(msg)
+                if msg.contains("nonexistent") && msg.contains("already absent")),
+            "absent by-name remove answers Success/already-absent, got {response:?}"
+        );
         assert_eq!(action, CommandAction::None);
     }
 

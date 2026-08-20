@@ -444,10 +444,17 @@ async fn test_cli_remove_nonexistent() -> Result<()> {
         &["remove", "--rule-id", "nonexistent-rule"],
     )?;
 
-    // Should return error about rule not found
+    // Idempotent remove: an absent rule is the
+    // goal state, so the CLI reports success naming the absence — never an
+    // Error, which is what made every reconciler retry and spam the log.
     assert!(
-        output.contains("Error") || output.contains("not found"),
-        "Expected error response, got: {}",
+        output.contains("already absent"),
+        "Expected idempotent-success response, got: {}",
+        output
+    );
+    assert!(
+        !output.contains("Error"),
+        "Remove of an absent rule must not be an Error: {}",
         output
     );
 
