@@ -267,6 +267,244 @@ pub fn handle_supervisor_command(
             (response, action)
         }
 
+        SupervisorCommand::AddEncapRule {
+            rule_id,
+            name,
+            input_interface,
+            input_group,
+            input_protocol,
+            input_source,
+            vni,
+            outputs,
+        } => {
+            // Wrap: capture the group ESP like a relay rule,
+            // but emit one shim-wrapped unicast UDP copy per output.
+            if let Err(e) = validate_interface_name(&input_interface) {
+                return (
+                    Response::Error(format!("Invalid input_interface: {}", e)),
+                    CommandAction::None,
+                );
+            }
+            for (i, output) in outputs.iter().enumerate() {
+                if let Err(e) = validate_interface_name(&output.interface) {
+                    return (
+                        Response::Error(format!(
+                            "Invalid output_interface in output[{}]: {}",
+                            i, e
+                        )),
+                        CommandAction::None,
+                    );
+                }
+                if let Err(e) = validate_port(output.port, &format!("output[{}].port", i)) {
+                    return (Response::Error(e), CommandAction::None);
+                }
+                // Outputs are unicast tunnel endpoints — a multicast dst here
+                // is a misconfiguration (the group path is the normal rule).
+                if output.dst.is_multicast() {
+                    return (
+                        Response::Error(format!(
+                            "Rule rejected: output[{}].dst {} is multicast; encap outputs \
+                             are unicast neighbour endpoints",
+                            i, output.dst
+                        )),
+                        CommandAction::None,
+                    );
+                }
+            }
+            // Only the encrypted group frame is wrapped; plaintext never
+            // crosses an NBMA link.
+            if input_protocol != crate::IP_PROTO_ESP {
+                return (
+                    Response::Error(format!(
+                        "Rule rejected: AddEncapRule requires input_protocol 50 (ESP), got {}",
+                        input_protocol
+                    )),
+                    CommandAction::None,
+                );
+            }
+            if let Err(e) = validation::validate_forwardable_group(input_group, "input_group") {
+                return (
+                    Response::Error(format!("Rule rejected: {e}")),
+                    CommandAction::None,
+                );
+            }
+            if outputs.is_empty() {
+                return (
+                    Response::Error(
+                        "Rule rejected: AddEncapRule requires at least one output \
+                         (withdraw with RemoveRuleByName instead)"
+                            .to_string(),
+                    ),
+                    CommandAction::None,
+                );
+            }
+            for output in &outputs {
+                if input_interface == output.interface {
+                    return (
+                        Response::Error(format!(
+                            "Rule rejected: input_interface '{}' and output interface '{}' \
+                             cannot be the same (packet loop)",
+                            input_interface, output.interface
+                        )),
+                        CommandAction::None,
+                    );
+                }
+            }
+
+            // "-encap" discriminator: generate_rule_id hashes only the input
+            // tuple, which an encap rule shares with the normal ESP relay
+            // rule for the same flow — without the suffix they would clobber
+            // each other in master_rules.
+            let rule_id = if rule_id.is_empty() {
+                format!(
+                    "{}-encap",
+                    crate::generate_rule_id(&input_interface, input_group, 0, input_protocol)
+                )
+            } else {
+                rule_id
+            };
+
+            let rule = ForwardingRule {
+                rule_id,
+                name,
+                input_interface,
+                input_group,
+                input_port: 0,
+                input_protocol,
+                input_source,
+                outputs: outputs
+                    .into_iter()
+                    .map(|o| crate::OutputDestination {
+                        group: o.dst,
+                        port: o.port,
+                        interface: std::sync::Arc::from(o.interface.as_str()),
+                        ttl: None,
+                        source_ip: o.source_ip,
+                        dst_mac: None,
+                    })
+                    .collect(),
+                egress: crate::EgressMode::Encap { vni },
+                // The wrapped inner frame is carried verbatim; TTL handling
+                // does not apply to the outer UDP send.
+                ttl_policy: crate::TtlPolicy::Preserve,
+                source: crate::RuleSource::Dynamic,
+            };
+
+            let input_interface = rule.input_interface.clone();
+            master_rules
+                .lock()
+                .unwrap()
+                .insert(rule.rule_id.clone(), rule.clone());
+            let response = Response::Success(format!("Encap rule {} added", rule.rule_id));
+            let action = CommandAction::EnsureWorkersAndBroadcast {
+                interface: input_interface,
+                is_pinned: false,
+                command: RelayCommand::AddRule(rule),
+            };
+            (response, action)
+        }
+
+        SupervisorCommand::AddDecapRule {
+            rule_id,
+            name,
+            input_interface,
+            port,
+            outputs,
+        } => {
+            // unwrap: match shim UDP datagrams on the interface
+            // (any destination address), strip the shim, re-emit the inner
+            // frame at L2 on each output interface.
+            if let Err(e) = validate_interface_name(&input_interface) {
+                return (
+                    Response::Error(format!("Invalid input_interface: {}", e)),
+                    CommandAction::None,
+                );
+            }
+            if let Err(e) = validate_port(port, "port") {
+                return (Response::Error(e), CommandAction::None);
+            }
+            if outputs.is_empty() {
+                return (
+                    Response::Error(
+                        "Rule rejected: AddDecapRule requires at least one output interface"
+                            .to_string(),
+                    ),
+                    CommandAction::None,
+                );
+            }
+            for (i, iface) in outputs.iter().enumerate() {
+                if let Err(e) = validate_interface_name(iface) {
+                    return (
+                        Response::Error(format!(
+                            "Invalid output_interface in output[{}]: {}",
+                            i, e
+                        )),
+                        CommandAction::None,
+                    );
+                }
+                if *iface == input_interface {
+                    return (
+                        Response::Error(format!(
+                            "Rule rejected: input_interface '{}' and output interface '{}' \
+                             cannot be the same (packet loop)",
+                            input_interface, iface
+                        )),
+                        CommandAction::None,
+                    );
+                }
+            }
+
+            let rule_id = if rule_id.is_empty() {
+                format!(
+                    "{}-decap",
+                    crate::generate_rule_id(&input_interface, Ipv4Addr::UNSPECIFIED, port, 17)
+                )
+            } else {
+                rule_id
+            };
+
+            let rule = ForwardingRule {
+                rule_id,
+                name,
+                input_interface,
+                // Wildcard destination: the shim is addressed to whichever
+                // local address the sender used.
+                input_group: Ipv4Addr::UNSPECIFIED,
+                input_port: port,
+                input_protocol: 17,
+                input_source: None,
+                outputs: outputs
+                    .into_iter()
+                    .map(|iface| crate::OutputDestination {
+                        group: Ipv4Addr::UNSPECIFIED,
+                        port: 0,
+                        interface: std::sync::Arc::from(iface.as_str()),
+                        ttl: None,
+                        source_ip: None,
+                        dst_mac: None,
+                    })
+                    .collect(),
+                egress: crate::EgressMode::Decap,
+                // The inner frame is re-emitted verbatim; its TTL already
+                // reflects the sender's emission.
+                ttl_policy: crate::TtlPolicy::Preserve,
+                source: crate::RuleSource::Dynamic,
+            };
+
+            let input_interface = rule.input_interface.clone();
+            master_rules
+                .lock()
+                .unwrap()
+                .insert(rule.rule_id.clone(), rule.clone());
+            let response = Response::Success(format!("Decap rule {} added", rule.rule_id));
+            let action = CommandAction::EnsureWorkersAndBroadcast {
+                interface: input_interface,
+                is_pinned: false,
+                command: RelayCommand::AddRule(rule),
+            };
+            (response, action)
+        }
+
         SupervisorCommand::RemoveRule { rule_id } => {
             let removed = master_rules.lock().unwrap().remove(&rule_id).is_some();
             if removed {
@@ -1215,6 +1453,165 @@ mod tests {
             panic!("Expected Version response");
         }
         assert_eq!(action, CommandAction::None);
+    }
+
+    #[test]
+    fn add_encap_rule_maps_to_encap_mode() {
+        let master_rules = Mutex::new(HashMap::new());
+        let worker_map = Mutex::new(HashMap::new());
+        let global_min_level = std::sync::atomic::AtomicU8::new(0);
+        let facility_min_levels = std::sync::RwLock::new(HashMap::new());
+        let worker_stats = Mutex::new(HashMap::new());
+
+        let (response, action) = handle_supervisor_command(
+            crate::SupervisorCommand::AddEncapRule {
+                rule_id: String::new(),
+                name: Some("esp-encap-test".to_string()),
+                input_interface: "eth0".to_string(),
+                input_group: "239.0.0.42".parse().unwrap(),
+                input_protocol: 50,
+                input_source: Some("10.0.0.1".parse().unwrap()),
+                vni: 42,
+                outputs: vec![crate::EncapOutput {
+                    dst: "10.9.0.9".parse().unwrap(),
+                    port: 45000,
+                    interface: "wg0".to_string(),
+                    source_ip: Some("100.64.0.2".parse().unwrap()),
+                }],
+            },
+            &master_rules,
+            &worker_map,
+            &global_min_level,
+            &facility_min_levels,
+            &worker_stats,
+            None,
+            None,
+        );
+        assert!(
+            matches!(response, crate::Response::Success(_)),
+            "{response:?}"
+        );
+        assert!(matches!(
+            action,
+            CommandAction::EnsureWorkersAndBroadcast { .. }
+        ));
+        let rules = master_rules.lock().unwrap();
+        let rule = rules.values().next().unwrap();
+        assert!(rule.rule_id.ends_with("-encap"), "discriminator suffix");
+        assert_eq!(rule.egress, crate::EgressMode::Encap { vni: 42 });
+        assert_eq!(rule.input_protocol, 50);
+        assert_eq!(rule.input_port, 0);
+        assert_eq!(rule.outputs.len(), 1);
+        assert_eq!(
+            rule.outputs[0].group,
+            "10.9.0.9".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(rule.outputs[0].port, 45000);
+    }
+
+    #[test]
+    fn add_encap_rule_rejects_non_esp_and_multicast_dst() {
+        let master_rules = Mutex::new(HashMap::new());
+        let worker_map = Mutex::new(HashMap::new());
+        let global_min_level = std::sync::atomic::AtomicU8::new(0);
+        let facility_min_levels = std::sync::RwLock::new(HashMap::new());
+        let worker_stats = Mutex::new(HashMap::new());
+
+        let (response, _) = handle_supervisor_command(
+            crate::SupervisorCommand::AddEncapRule {
+                rule_id: String::new(),
+                name: None,
+                input_interface: "eth0".to_string(),
+                input_group: "239.0.0.42".parse().unwrap(),
+                input_protocol: 17,
+                input_source: None,
+                vni: 42,
+                outputs: vec![crate::EncapOutput {
+                    dst: "10.9.0.9".parse().unwrap(),
+                    port: 45000,
+                    interface: "wg0".to_string(),
+                    source_ip: Some("100.64.0.2".parse().unwrap()),
+                }],
+            },
+            &master_rules,
+            &worker_map,
+            &global_min_level,
+            &facility_min_levels,
+            &worker_stats,
+            None,
+            None,
+        );
+        assert!(
+            matches!(response, crate::Response::Error(_)),
+            "non-ESP must be rejected"
+        );
+
+        let (response, _) = handle_supervisor_command(
+            crate::SupervisorCommand::AddEncapRule {
+                rule_id: String::new(),
+                name: None,
+                input_interface: "eth0".to_string(),
+                input_group: "239.0.0.42".parse().unwrap(),
+                input_protocol: 50,
+                input_source: None,
+                vni: 42,
+                outputs: vec![crate::EncapOutput {
+                    dst: "239.0.0.7".parse().unwrap(),
+                    port: 45000,
+                    interface: "wg0".to_string(),
+                    source_ip: None,
+                }],
+            },
+            &master_rules,
+            &worker_map,
+            &global_min_level,
+            &facility_min_levels,
+            &worker_stats,
+            None,
+            None,
+        );
+        assert!(
+            matches!(response, crate::Response::Error(_)),
+            "multicast encap dst must be rejected"
+        );
+        assert!(master_rules.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_decap_rule_wildcard_group() {
+        let master_rules = Mutex::new(HashMap::new());
+        let worker_map = Mutex::new(HashMap::new());
+        let global_min_level = std::sync::atomic::AtomicU8::new(0);
+        let facility_min_levels = std::sync::RwLock::new(HashMap::new());
+        let worker_stats = Mutex::new(HashMap::new());
+
+        let (response, _) = handle_supervisor_command(
+            crate::SupervisorCommand::AddDecapRule {
+                rule_id: String::new(),
+                name: Some("decap-wg0".to_string()),
+                input_interface: "wg0".to_string(),
+                port: 45000,
+                outputs: vec!["veth-out".to_string()],
+            },
+            &master_rules,
+            &worker_map,
+            &global_min_level,
+            &facility_min_levels,
+            &worker_stats,
+            None,
+            None,
+        );
+        assert!(
+            matches!(response, crate::Response::Success(_)),
+            "{response:?}"
+        );
+        let rules = master_rules.lock().unwrap();
+        let rule = rules.values().next().unwrap();
+        assert!(rule.rule_id.ends_with("-decap"));
+        assert_eq!(rule.egress, crate::EgressMode::Decap);
+        assert_eq!(rule.input_group, std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(rule.input_port, 45000);
+        assert_eq!(rule.input_protocol, 17);
     }
 
     #[test]

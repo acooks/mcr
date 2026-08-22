@@ -17,7 +17,22 @@ pub mod protocols;
 
 /// Protocol version for supervisor-client communication.
 /// Increment when making breaking changes to SupervisorCommand or Response.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// v2: AddEncapRule / AddDecapRule (NBMA head-end replication —
+/// wrap captured group ESP in the UDP shim toward unicast-only neighbours,
+/// and the symmetric decap ingress). Clients gate on GetVersion >= 2.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Encap shim: an 8-byte header prepended to the captured IP
+/// datagram, sent as a UDP payload to each subscribed NBMA neighbour:
+/// magic (u16 BE) | version (u8) | reserved (u8) | vni (u32 BE).
+/// The inner frame is carried VERBATIM (ciphertext untouched — zero crypto
+/// at the relay); the receiver's decap rule strips the shim and re-emits
+/// the inner frame, so its receivers decrypt it as if it arrived natively.
+pub const ENCAP_SHIM_MAGIC: u16 = 0x4D43;
+/// Shim format version.
+pub const ENCAP_SHIM_VERSION: u8 = 1;
+/// Total shim length in bytes.
+pub const ENCAP_SHIM_LEN: usize = 8;
 
 /// IP protocol numbers for PIM, IGMP, and ESP
 pub const IP_PROTO_IGMP: u8 = 2;
@@ -45,6 +60,18 @@ pub enum EgressMode {
     /// Bypasses XFRM and nftables by constructing a raw Ethernet frame.
     /// Used for transit relay (source IP preservation) and non-UDP protocols (ESP).
     Forward,
+    /// Wrap the captured IP datagram (header + payload, verbatim)
+    /// in the 8-byte encap shim and send it as a plain UDP payload to each
+    /// output's unicast destination (`group` field = neighbour address,
+    /// `port` = shim port). Head-end replication toward NBMA neighbours.
+    Encap {
+        /// VXLAN Network Identifier carried in the shim header.
+        vni: u32,
+    },
+    /// The symmetric ingress. Matches shim UDP datagrams, strips
+    /// the shim, and re-emits the inner IP frame at L2 on each output
+    /// interface (Forward-style; dst MAC derived from the inner IP dst).
+    Decap,
 }
 
 /// TTL handling policy for Forward-mode egress.
@@ -247,6 +274,22 @@ pub struct OutputDestination {
     pub dst_mac: Option<[u8; 6]>,
 }
 
+/// One output of an `AddEncapRule`: the captured datagram is shim-wrapped
+/// and sent as a UDP payload to `dst:port` out of `interface`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct EncapOutput {
+    pub dst: Ipv4Addr,
+    pub port: u16,
+    pub interface: String,
+    /// Explicit source IP for the outer UDP send. REQUIRED in practice for
+    /// WireGuard interfaces with no IPv4 address — without it the egress
+    /// socket cannot bind and the output is dropped. The caller passes its
+    /// endpoint address (owned host-wide, so bind succeeds regardless of
+    /// `SO_BINDTODEVICE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<Ipv4Addr>,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub enum SupervisorCommand {
     AddRule {
@@ -273,6 +316,41 @@ pub enum SupervisorCommand {
         /// TTL handling policy for Forward mode
         #[serde(default)]
         ttl_policy: TtlPolicy,
+    },
+    /// Head-end replication toward NBMA (unicast-only) neighbours:
+    /// capture like `AddRule` (input interface/group/protocol/source) and
+    /// send one shim-wrapped unicast copy of the captured IP datagram per
+    /// output. Protocol v2+.
+    AddEncapRule {
+        #[serde(default = "default_rule_id")]
+        rule_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input_interface: String,
+        input_group: Ipv4Addr,
+        /// Must be 50 (ESP): only encrypted group frames are wrapped.
+        #[serde(default = "default_udp_protocol")]
+        input_protocol: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_source: Option<Ipv4Addr>,
+        /// Carried in the shim header for the receiver's decap.
+        vni: u32,
+        outputs: Vec<EncapOutput>,
+    },
+    /// decap ingress: match shim UDP datagrams arriving on
+    /// `input_interface` at `port` (any destination address), strip the
+    /// shim, and re-emit the inner IP frame at L2 on each output
+    /// interface. Protocol v2+.
+    AddDecapRule {
+        #[serde(default = "default_rule_id")]
+        rule_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input_interface: String,
+        /// Shim UDP destination port to match.
+        port: u16,
+        /// Interfaces to re-emit the inner frame on.
+        outputs: Vec<String>,
     },
     RemoveRule {
         rule_id: String,

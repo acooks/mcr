@@ -62,6 +62,10 @@ const RECV_BASE: u64 = 0;
 const RECV_MAX: u64 = 1_000_000;
 const SEND_BASE: u64 = 1_000_001;
 const SEND_MAX: u64 = 2_000_000;
+const DECAP_RECV_BASE: u64 = 2_000_001;
+const DECAP_RECV_MAX: u64 = 2_010_000;
+/// Outstanding recvs kept on the decap UDP socket.
+const DECAP_RECV_DEPTH: usize = 4;
 const ETHERNET_HEADER_LEN: usize = 14;
 
 /// Work item for a pending send operation.
@@ -87,6 +91,10 @@ struct SendWorkItem {
 struct ForwardingTarget {
     payload_offset: usize,
     payload_len: usize,
+    /// encap: a pre-built shim-wrapped buffer that REPLACES the
+    /// shared payload slice for this target (built once per packet,
+    /// Arc-shared across the encap fan-out). None for normal targets.
+    payload_override: Option<Arc<[u8]>>,
     dest_addr: SocketAddr,
     interface_name: Arc<str>,
     multicast_ttl: u8,
@@ -179,6 +187,11 @@ pub struct UnifiedStats {
     pub esp_not_matched_logged: u64, // Diagnostic: count of logged not-matched ESP packets
     pub rules_default_dropped: u64,  // Packets matched by empty-output rules (intentional drops)
     pub ttl_expired_dropped: u64, // Packets dropped because TTL reached 0 (Forward mode + Decrement)
+    // Encap/decap (D27: every drop counted)
+    pub encap_packets: u64,     // Captured packets matched by an encap rule
+    pub encap_mtu_dropped: u64, // Encap outputs skipped: shim+frame exceeds egress MTU
+    pub decap_packets: u64,     // Shim datagrams successfully decapsulated
+    pub decap_bad_shim: u64,    // Shim datagrams dropped: bad magic/version/length
 }
 
 /// Per-flow counters for stats reporting
@@ -259,11 +272,30 @@ pub struct UnifiedDataPlane {
     recv_socket: Socket,
     recv_buffers: Vec<ManagedBuffer>,
     in_flight_recvs: HashMap<u64, ManagedBuffer>,
+    // Decap listener: a bound UDP socket on the shim port. Required when
+    // the wrapped datagram is itself carried inside IPsec ESP (an xfrm
+    // policy on the link): the kernel decrypts and delivers the inner
+    // UDP through the socket layer, ABOVE the AF_PACKET tap — a packet socket
+    // never sees it. (port, socket).
+    decap_socket: Option<(u16, Socket)>,
+    in_flight_decap_recvs: HashMap<u64, ManagedBuffer>,
+    next_decap_recv_user_data: u64,
     next_recv_user_data: u64,
 
     // Forwarding rules keyed by (input_source, input_group, input_protocol, input_port).
     // input_source=None for source-agnostic rules; Some(ip) for per-source rules.
     rules: HashMap<RuleKey, ForwardingRule>,
+
+    // Encap rules, keyed identically but stored separately: an encap
+    // rule COEXISTS with the normal ESP relay rule for the same capture tuple
+    // (a node at an NBMA boundary forwards the group natively AND wraps copies for
+    // unicast-only neighbours), so both must fire for one packet — a shared
+    // map would clobber one with the other.
+    encap_rules: HashMap<RuleKey, ForwardingRule>,
+
+    // Cache interface name → MTU for the encap oversize guard. Interfaces
+    // whose MTU cannot be read are cached as None (no limit enforced).
+    interface_mtu_cache: HashMap<Arc<str>, Option<u16>>,
 
     // Per-flow counters for stats reporting (keyed by input_group, input_protocol, input_port)
     flow_counters: HashMap<(Ipv4Addr, u8, u16), FlowCounters>,
@@ -335,7 +367,11 @@ fn lookup_rule(
         // Tier 2: wildcard port
         .or_else(|| rules.get(&(src, dst_ip, protocol, 0)))
         .or_else(|| rules.get(&(None, dst_ip, protocol, 0)))
-        // Tier 3: protocol default
+        // Tier 3: wildcard destination with explicit port (decap
+        // rules match the shim port on any local destination address)
+        .or_else(|| rules.get(&(src, Ipv4Addr::UNSPECIFIED, protocol, port)))
+        .or_else(|| rules.get(&(None, Ipv4Addr::UNSPECIFIED, protocol, port)))
+        // Tier 4: protocol default
         .or_else(|| rules.get(&(src, Ipv4Addr::UNSPECIFIED, protocol, 0)))
         .or_else(|| rules.get(&(None, Ipv4Addr::UNSPECIFIED, protocol, 0)))
 }
@@ -446,8 +482,13 @@ impl UnifiedDataPlane {
             recv_socket,
             recv_buffers: Vec::new(),
             in_flight_recvs: HashMap::new(),
+            decap_socket: None,
+            in_flight_decap_recvs: HashMap::new(),
+            next_decap_recv_user_data: DECAP_RECV_BASE,
             next_recv_user_data: RECV_BASE,
             rules: HashMap::new(),
+            encap_rules: HashMap::new(),
+            interface_mtu_cache: HashMap::new(),
             flow_counters: HashMap::new(),
             egress_sockets: HashMap::new(),
             interface_ip_cache: HashMap::new(),
@@ -488,6 +529,19 @@ impl UnifiedDataPlane {
             rule.input_port,
         );
 
+        if matches!(
+            rule.egress,
+            crate::EgressMode::Decap | crate::EgressMode::Encap { .. }
+        ) {
+            self.logger.info(
+                Facility::DataPlane,
+                &format!(
+                    "rule installed: if={} {:?} key={:?}",
+                    self.interface_name, rule.egress, key
+                ),
+            );
+        }
+
         // Check capacity (if limit is set and key doesn't already exist)
         if self.config.max_rules > 0
             && !self.rules.contains_key(&key)
@@ -500,21 +554,101 @@ impl UnifiedDataPlane {
             ));
         }
 
-        self.rules.insert(key, rule);
+        if matches!(rule.egress, crate::EgressMode::Encap { .. }) {
+            self.encap_rules.insert(key, rule);
+        } else {
+            let is_decap = matches!(rule.egress, crate::EgressMode::Decap);
+            let port = rule.input_port;
+            self.rules.insert(key, rule);
+            if is_decap {
+                self.ensure_decap_socket(port);
+            }
+        }
         Ok(())
     }
 
+    /// Open (or keep) the decap UDP listener on `port`. Where IPsec
+    /// protects the link the shim datagram arrives inside ESP; the kernel
+    /// decrypts and delivers the inner UDP via the socket layer only, so an
+    /// AF_PACKET tap never sees it — decap MUST own a bound UDP socket.
+    /// Failure is logged, not fatal (D26): the AF_PACKET decap path still
+    /// covers cleartext interfaces.
+    fn ensure_decap_socket(&mut self, port: u16) {
+        if let Some((p, _)) = &self.decap_socket {
+            if *p == port {
+                return;
+            }
+        }
+        let sock = (|| -> Result<Socket> {
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            sock.set_reuse_address(true)?;
+            sock.set_nonblocking(true)?;
+            sock.bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port).into())?;
+            Ok(sock)
+        })();
+        match sock {
+            Ok(sock) => {
+                self.logger.info(
+                    Facility::DataPlane,
+                    &format!(
+                        "decap listener bound: if={} port={}",
+                        self.interface_name, port
+                    ),
+                );
+                self.decap_socket = Some((port, sock));
+            }
+            Err(e) => {
+                self.logger.error(
+                    Facility::DataPlane,
+                    &format!(
+                        "decap listener bind failed: if={} port={}: {e}",
+                        self.interface_name, port
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Close the decap listener if no Decap rule remains.
+    fn reconcile_decap_socket(&mut self) {
+        let port = self
+            .rules
+            .values()
+            .find(|r| matches!(r.egress, crate::EgressMode::Decap))
+            .map(|r| r.input_port);
+        match port {
+            Some(p) => self.ensure_decap_socket(p),
+            None => {
+                if self.decap_socket.take().is_some() {
+                    self.logger.info(
+                        Facility::DataPlane,
+                        &format!("decap listener closed: if={}", self.interface_name),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn remove_rule(&mut self, rule_id: &str) -> Result<()> {
-        // Find the rule by rule_id
+        // Find the rule by rule_id (either map)
         let key_to_remove = self
             .rules
             .iter()
             .find(|(_, rule)| rule.rule_id == rule_id)
             .map(|(key, _)| *key);
-
-        match key_to_remove {
+        if let Some(key) = key_to_remove {
+            self.rules.remove(&key);
+            self.reconcile_decap_socket();
+            return Ok(());
+        }
+        let encap_key = self
+            .encap_rules
+            .iter()
+            .find(|(_, rule)| rule.rule_id == rule_id)
+            .map(|(key, _)| *key);
+        match encap_key {
             Some(key) => {
-                self.rules.remove(&key);
+                self.encap_rules.remove(&key);
                 Ok(())
             }
             None => Err(anyhow::anyhow!("Rule not found: {}", rule_id)),
@@ -540,8 +674,10 @@ impl UnifiedDataPlane {
         // sockets are harmless and bounded (forward by interface count,
         // egress by max_egress_sockets eviction).
         self.rules.clear();
+        self.encap_rules.clear();
         self.interface_info_cache.clear();
         self.interface_ip_cache.clear();
+        self.interface_mtu_cache.clear();
         for rule in rules {
             let key: RuleKey = (
                 rule.input_source,
@@ -549,8 +685,13 @@ impl UnifiedDataPlane {
                 rule.input_protocol,
                 rule.input_port,
             );
-            self.rules.insert(key, rule);
+            if matches!(rule.egress, crate::EgressMode::Encap { .. }) {
+                self.encap_rules.insert(key, rule);
+            } else {
+                self.rules.insert(key, rule);
+            }
         }
+        self.reconcile_decap_socket();
         Ok(())
     }
 
@@ -704,6 +845,9 @@ impl UnifiedDataPlane {
                 SHUTDOWN_USER_DATA => self.handle_shutdown_completion(result)?,
                 RECV_BASE..=RECV_MAX => self.handle_recv_completion(user_data, result)?,
                 SEND_BASE..=SEND_MAX => self.handle_send_completion(user_data, result)?,
+                DECAP_RECV_BASE..=DECAP_RECV_MAX => {
+                    self.handle_decap_recv_completion(user_data, result)?
+                }
                 _ => {
                     self.logger.error(
                         Facility::DataPlane,
@@ -938,12 +1082,25 @@ impl UnifiedDataPlane {
         // Parse packet and lookup rule(s) - populates self.targets for fan-out support
         self.process_received_packet(&buffer[..bytes_received])?;
 
+        // Also drive periodic stats from the receive path: a worker whose rules
+        // never send (decap-only, drop/count rules) would otherwise never log
+        // [STATS] at all. maybe_push_stats rate-limits itself.
+        self.maybe_push_stats();
+
         if !self.targets.is_empty() {
-            // Extract payload once and wrap in Arc for zero-copy sharing across outputs
-            // All targets have the same payload offset/len (from same received packet)
-            let payload_start = self.targets[0].payload_offset;
-            let payload_len = self.targets[0].payload_len;
-            let payload: Arc<[u8]> = Arc::from(&buffer[payload_start..payload_start + payload_len]);
+            // Extract payload once and wrap in Arc for zero-copy sharing across
+            // outputs. All targets WITHOUT an override share one offset/len (from
+            // the same received packet); encap targets carry their own pre-built
+            // shim buffer as payload_override.
+            let shared = self
+                .targets
+                .iter()
+                .find(|t| t.payload_override.is_none())
+                .map(|t| (t.payload_offset, t.payload_len));
+            let payload: Arc<[u8]> = match shared {
+                Some((off, len)) => Arc::from(&buffer[off..off + len]),
+                None => Arc::from(&[][..]),
+            };
 
             // Increment rules_matched once per matched packet (not per output)
             if self.config.track_stats {
@@ -952,8 +1109,12 @@ impl UnifiedDataPlane {
 
             // Queue send operation for each target (Arc clone is cheap - just refcount increment)
             for i in 0..self.targets.len() {
+                let item_payload = match &self.targets[i].payload_override {
+                    Some(p) => Arc::clone(p),
+                    None => Arc::clone(&payload),
+                };
                 self.send_queue.push_back(SendWorkItem {
-                    payload: Arc::clone(&payload),
+                    payload: item_payload,
                     dest_addr: self.targets[i].dest_addr,
                     interface_name: Arc::clone(&self.targets[i].interface_name),
                     multicast_ttl: self.targets[i].multicast_ttl,
@@ -1037,18 +1198,32 @@ impl UnifiedDataPlane {
         self.logger.info(
             Facility::DataPlane,
             &format!(
-                "[STATS] t_ms={} rx={} tx={} matched={} not_matched={} rx_err={} tx_err={} buf_exhaust={} pipe_err={} default_dropped={} ttl_dropped={}",
+                "[STATS] if={} t_ms={} rx={} tx={} matched={} not_matched={} filtered={} rx_err={} tx_err={} buf_exhaust={} default_dropped={}",
+                self.interface_name,
                 elapsed_ms,
                 self.stats.packets_received,
                 self.stats.packets_sent,
                 self.stats.rules_matched,
                 self.stats.rules_not_matched,
+                self.stats.packets_filtered,
                 self.stats.recv_errors,
                 self.stats.send_errors,
                 self.stats.buffer_pool_exhaustion,
-                self.stats.stats_pipe_errors,
                 self.stats.rules_default_dropped,
-                self.stats.ttl_expired_dropped
+            ),
+        );
+        // Separate line: LogEntry messages cap at 160 bytes, and appending
+        // these to [STATS] truncated exactly where the decap counters land.
+        self.logger.info(
+            Facility::DataPlane,
+            &format!(
+                "[STATS:ENCAP] if={} t_ms={} encap={} encap_mtu_drop={} decap={} decap_bad_shim={}",
+                self.interface_name,
+                elapsed_ms,
+                self.stats.encap_packets,
+                self.stats.encap_mtu_dropped,
+                self.stats.decap_packets,
+                self.stats.decap_bad_shim
             ),
         );
 
@@ -1094,6 +1269,152 @@ impl UnifiedDataPlane {
         }
     }
 
+    /// Completion of a recv on the decap UDP listener. The payload is
+    /// the raw UDP datagram body: shim header + inner IP frame. Shim
+    /// validation failures are dropped and counted (D27).
+    ///
+    /// Re-fork: after unwrap, the inner frame runs through this
+    /// worker's OWN rule set — as if the group ESP had arrived natively on
+    /// the upstream interface. That is what continues a multi-hop chain: the
+    /// relay rule forwards natively toward native downstreams, the encap
+    /// lookup wraps again toward further NBMA neighbours, and the local-in
+    /// outputs deliver to this node's own receivers. Only when NO rule matches
+    /// the inner (e.g. a source with no rule installed yet) does it fall back to
+    /// plain re-emission on the decap rule's outputs,
+    /// preserving delivery while signalling converges.
+    fn handle_decap_recv_completion(&mut self, user_data: u64, result: i32) -> Result<()> {
+        let Some(buffer) = self.in_flight_decap_recvs.remove(&user_data) else {
+            return Ok(());
+        };
+        // Buffer returns to the pool on drop at scope end.
+        if result <= 0 {
+            if result < 0 && -result != libc::EAGAIN && self.config.track_stats {
+                self.stats.recv_errors += 1;
+            }
+            return Ok(());
+        }
+        let data = &buffer[..result as usize];
+
+        let Some((port, _)) = &self.decap_socket else {
+            return Ok(());
+        };
+        let port = *port;
+        // Snapshot the fallback emission spec up front so the borrow of
+        // self.rules ends before the mutable re-fork below.
+        let Some((fallback_outs, fallback_ttl_policy)) = self
+            .rules
+            .values()
+            .find(|r| matches!(r.egress, crate::EgressMode::Decap) && r.input_port == port)
+            .map(|r| {
+                (
+                    r.outputs
+                        .iter()
+                        .map(|o| {
+                            (
+                                Arc::clone(&o.interface),
+                                o.ttl.unwrap_or(self.config.multicast_ttl),
+                                o.dst_mac,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    r.ttl_policy,
+                )
+            })
+        else {
+            return Ok(());
+        };
+
+        let shim_ok = data.len() >= crate::ENCAP_SHIM_LEN + 20 && {
+            u16::from_be_bytes([data[0], data[1]]) == crate::ENCAP_SHIM_MAGIC
+                && data[2] == crate::ENCAP_SHIM_VERSION
+        };
+        if !shim_ok {
+            if self.config.track_stats {
+                self.stats.decap_bad_shim += 1;
+            }
+            return Ok(());
+        }
+        let inner = &data[crate::ENCAP_SHIM_LEN..];
+        let inner_total = u16::from_be_bytes([inner[2], inner[3]]) as usize;
+        if inner[0] >> 4 != 4 || inner_total < 20 || inner_total > inner.len() {
+            if self.config.track_stats {
+                self.stats.decap_bad_shim += 1;
+            }
+            return Ok(());
+        }
+        let inner = &inner[..inner_total];
+        if self.config.track_stats {
+            self.stats.decap_packets += 1;
+        }
+
+        // §5.4 re-fork through the worker's own rules. The decap listener
+        // lives on the NBMA link's worker, whose ingress is layerless
+        // (ARPHRD_NONE, L2 offset 0) — the inner IP frame is exactly the
+        // shape process_received_packet expects there. On an Ethernet-framed
+        // worker (cleartext-interface configs) the shapes differ; skip the
+        // re-fork and use plain re-emission.
+        let mut forked = false;
+        if self.l2_header_len == 0 {
+            // Copy out of the recv buffer: process_received_packet borrows
+            // &mut self while `inner` borrows `buffer` (a local, not self) —
+            // but keep the copy anyway so target payload slices outlive the
+            // buffer's return to the pool at scope end.
+            let inner_owned = inner.to_vec();
+            self.process_received_packet(&inner_owned)?;
+            if !self.targets.is_empty() {
+                let shared = self
+                    .targets
+                    .iter()
+                    .find(|t| t.payload_override.is_none())
+                    .map(|t| (t.payload_offset, t.payload_len));
+                let payload: Arc<[u8]> = match shared {
+                    Some((off, len)) => Arc::from(&inner_owned[off..off + len]),
+                    None => Arc::from(&[][..]),
+                };
+                for i in 0..self.targets.len() {
+                    let item_payload = match &self.targets[i].payload_override {
+                        Some(p) => Arc::clone(p),
+                        None => Arc::clone(&payload),
+                    };
+                    self.send_queue.push_back(SendWorkItem {
+                        payload: item_payload,
+                        dest_addr: self.targets[i].dest_addr,
+                        interface_name: Arc::clone(&self.targets[i].interface_name),
+                        multicast_ttl: self.targets[i].multicast_ttl,
+                        source_ip: self.targets[i].source_ip,
+                        protocol: self.targets[i].protocol,
+                        egress: self.targets[i].egress,
+                        ttl_policy: self.targets[i].ttl_policy,
+                        dst_mac: self.targets[i].dst_mac,
+                    });
+                }
+                forked = true;
+            }
+        }
+
+        if !forked {
+            // No matching rule (or Ethernet-framed worker): plain re-emission
+            // on the decap rule's outputs so local delivery still happens.
+            let inner_dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
+            let payload: Arc<[u8]> = Arc::from(inner);
+            for (interface, ttl, dst_mac) in fallback_outs {
+                self.send_queue.push_back(SendWorkItem {
+                    payload: Arc::clone(&payload),
+                    dest_addr: SocketAddr::new(inner_dst.into(), 0),
+                    interface_name: interface,
+                    multicast_ttl: ttl,
+                    source_ip: None,
+                    protocol: inner[9],
+                    egress: crate::EgressMode::Forward,
+                    ttl_policy: fallback_ttl_policy,
+                    dst_mac,
+                });
+            }
+        }
+        self.maybe_push_stats();
+        Ok(())
+    }
+
     /// Process a received packet and determine where to forward it.
     /// Populates `self.targets` with forwarding destinations (supports fan-out).
     fn process_received_packet(&mut self, packet_data: &[u8]) -> Result<()> {
@@ -1136,123 +1457,236 @@ impl UnifiedDataPlane {
 
         let src_ip = parsed.src_ip();
 
-        let rule = match lookup_rule(&self.rules, src_ip, dst_ip, protocol, port) {
-            Some(r) => r,
-            None => {
-                if self.config.track_stats {
-                    self.stats.rules_not_matched += 1;
-                }
-                // Diagnostic: log first 10 not-matched ESP packets
-                if protocol == 50 && self.stats.esp_not_matched_logged < 10 {
-                    self.stats.esp_not_matched_logged += 1;
-                    let rule_keys: Vec<String> = self
-                        .rules
-                        .keys()
-                        .map(|(src, g, p, port)| match src {
-                            Some(s) => format!("(src={} {} p{} port{})", s, g, p, port),
-                            None => format!("({} p{} port{})", g, p, port),
-                        })
-                        .collect();
-                    self.logger.warning(
-                        Facility::DataPlane,
-                        &format!(
-                            "ESP not_matched: dst={} src={} proto={} port={} rules={:?}",
-                            dst_ip, src_ip, protocol, port, rule_keys
-                        ),
-                    );
-                }
-                return Ok(());
-            }
+        let rule = lookup_rule(&self.rules, src_ip, dst_ip, protocol, port);
+        // An encap rule COEXISTS with the normal ESP relay rule for
+        // the same capture tuple (native forward + wrapped unicast copies),
+        // so it is looked up independently and both fire for one packet.
+        let encap_rule = if protocol == 50 {
+            lookup_rule(&self.encap_rules, src_ip, dst_ip, protocol, port)
+        } else {
+            None
         };
+
+        if rule.is_none() && encap_rule.is_none() {
+            if self.config.track_stats {
+                self.stats.rules_not_matched += 1;
+            }
+            // Diagnostic: log first 10 not-matched ESP packets
+            if protocol == 50 && self.stats.esp_not_matched_logged < 10 {
+                self.stats.esp_not_matched_logged += 1;
+                let rule_keys: Vec<String> = self
+                    .rules
+                    .keys()
+                    .map(|(src, g, p, port)| match src {
+                        Some(s) => format!("(src={} {} p{} port{})", s, g, p, port),
+                        None => format!("({} p{} port{})", g, p, port),
+                    })
+                    .collect();
+                self.logger.warning(
+                    Facility::DataPlane,
+                    &format!(
+                        "ESP not_matched: dst={} src={} proto={} port={} rules={:?}",
+                        dst_ip, src_ip, protocol, port, rule_keys
+                    ),
+                );
+            }
+            return Ok(());
+        }
 
         // Source filtering is handled by lookup_rule: source-specific keys
         // (Some(src), group, proto, port) are checked before source-agnostic
         // keys (None, group, proto, port). A matched rule's input_source is
         // guaranteed compatible with the packet's src_ip by construction.
 
-        // Check if rule has any outputs — empty means intentional drop
-        if rule.outputs.is_empty() {
-            if self.config.track_stats {
-                self.stats.rules_matched += 1;
-                self.stats.rules_default_dropped += 1;
+        if let Some(rule) = rule {
+            if matches!(rule.egress, crate::EgressMode::Decap) {
+                // unwrap: validate the shim, then re-emit the inner
+                // IP frame at L2 on each output. Malformed shims are dropped
+                // and counted (D27) — never parsed with panicking indexing.
+                let shim_ok = payload_len >= crate::ENCAP_SHIM_LEN + 20 && {
+                    let sh = &packet_data[payload_offset..payload_offset + crate::ENCAP_SHIM_LEN];
+                    u16::from_be_bytes([sh[0], sh[1]]) == crate::ENCAP_SHIM_MAGIC
+                        && sh[2] == crate::ENCAP_SHIM_VERSION
+                };
+                if !shim_ok {
+                    if self.config.track_stats {
+                        self.stats.decap_bad_shim += 1;
+                    }
+                    return Ok(());
+                }
+                let inner_off = payload_offset + crate::ENCAP_SHIM_LEN;
+                let inner = &packet_data[inner_off..payload_offset + payload_len];
+                let inner_total = u16::from_be_bytes([inner[2], inner[3]]) as usize;
+                if inner[0] >> 4 != 4 || inner_total < 20 || inner_total > inner.len() {
+                    if self.config.track_stats {
+                        self.stats.decap_bad_shim += 1;
+                    }
+                    return Ok(());
+                }
+                let inner_dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
+                for output in &rule.outputs {
+                    self.targets.push(ForwardingTarget {
+                        payload_offset: inner_off,
+                        payload_len: inner_total,
+                        payload_override: None,
+                        // dest_addr carries the INNER destination so the
+                        // Forward send path derives the multicast MAC from
+                        // the frame actually being emitted.
+                        dest_addr: SocketAddr::new(inner_dst.into(), 0),
+                        interface_name: Arc::clone(&output.interface),
+                        multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
+                        source_ip: None,
+                        protocol,
+                        egress: crate::EgressMode::Forward,
+                        ttl_policy: rule.ttl_policy,
+                        dst_mac: output.dst_mac,
+                    });
+                }
+                if self.config.track_stats {
+                    self.stats.decap_packets += 1;
+                }
+            } else if rule.outputs.is_empty() {
+                // Check if rule has any outputs — empty means intentional drop
+                if self.config.track_stats {
+                    self.stats.rules_matched += 1;
+                    self.stats.rules_default_dropped += 1;
+                }
+            } else {
+                // Forward mode: extract full IP packet (Ethernet stripped) instead of just payload.
+                // IP_HDRINCL preserves the original source IP for transit relay.
+                let (fwd_payload_offset, fwd_payload_len) =
+                    if rule.egress == crate::EgressMode::Forward {
+                        // Derive IP header offset from the parsed packet's payload_offset and header sizes,
+                        // rather than hardcoding 14, to support potential future VLAN-tagged frames.
+                        let (ip_offset, ipv4_total_len) = match &parsed {
+                            ParsedPacket::Udp(h) => {
+                                // payload_offset = ethernet + ip_header + udp_header(8)
+                                let ip_off = h.payload_offset - 8 - h.ipv4.header_len();
+                                (ip_off, h.ipv4.total_length as usize)
+                            }
+                            ParsedPacket::Esp {
+                                ipv4,
+                                payload_offset: esp_off,
+                                ..
+                            } => {
+                                // ESP payload_offset = ethernet + ip_header (points to ESP header)
+                                let ip_off = esp_off - ipv4.header_len();
+                                (ip_off, ipv4.total_length as usize)
+                            }
+                            _ => unreachable!("already filtered above"),
+                        };
+                        (ip_offset, ipv4_total_len)
+                    } else {
+                        (payload_offset, payload_len)
+                    };
+
+                // Create forwarding targets for ALL outputs (fan-out support)
+                // For protocol-learned routes (port=0), preserve the original packet's port
+                for output in &rule.outputs {
+                    let dest_port = if protocol == 50 {
+                        0 // ESP has no port
+                    } else if output.port == 0 {
+                        port // Preserve original port for wildcard UDP rules
+                    } else {
+                        output.port
+                    };
+                    self.targets.push(ForwardingTarget {
+                        payload_offset: fwd_payload_offset,
+                        payload_len: fwd_payload_len,
+                        payload_override: None,
+                        dest_addr: SocketAddr::new(output.group.into(), dest_port),
+                        interface_name: Arc::clone(&output.interface),
+                        multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
+                        source_ip: output.source_ip,
+                        protocol,
+                        egress: rule.egress,
+                        ttl_policy: rule.ttl_policy,
+                        dst_mac: output.dst_mac,
+                    });
+                }
+
+                // Update per-flow counters (use packet key for granular stats)
+                if self.config.track_stats && !self.targets.is_empty() {
+                    let flow_key = (dst_ip, protocol, port);
+                    // TODO(perf): LRU or min-heap for O(1) eviction at high flow counts
+                    if self.config.max_flow_counters > 0
+                        && !self.flow_counters.contains_key(&flow_key)
+                        && self.flow_counters.len() >= self.config.max_flow_counters
+                    {
+                        // Evict the flow with the lowest packet count (least active)
+                        if let Some(key_to_evict) = self
+                            .flow_counters
+                            .iter()
+                            .min_by_key(|(_, c)| c.packets_relayed)
+                            .map(|(k, _)| *k)
+                        {
+                            self.flow_counters.remove(&key_to_evict);
+                            self.stats.flow_counters_evicted += 1;
+                        }
+                    }
+
+                    let counter = self.flow_counters.entry(flow_key).or_default();
+                    counter.packets_relayed += 1;
+                    counter.bytes_relayed += fwd_payload_len as u64;
+                }
             }
-            return Ok(());
         }
 
-        // Forward mode: extract full IP packet (Ethernet stripped) instead of just payload.
-        // IP_HDRINCL preserves the original source IP for transit relay.
-        let (fwd_payload_offset, fwd_payload_len) = if rule.egress == crate::EgressMode::Forward {
-            // Derive IP header offset from the parsed packet's payload_offset and header sizes,
-            // rather than hardcoding 14, to support potential future VLAN-tagged frames.
-            let (ip_offset, ipv4_total_len) = match &parsed {
-                ParsedPacket::Udp(h) => {
-                    // payload_offset = ethernet + ip_header + udp_header(8)
-                    let ip_off = h.payload_offset - 8 - h.ipv4.header_len();
-                    (ip_off, h.ipv4.total_length as usize)
-                }
+        // wrap: one shim-wrapped unicast UDP copy per encap output.
+        if let Some(er) = encap_rule {
+            let crate::EgressMode::Encap { vni } = er.egress else {
+                unreachable!("encap_rules holds only Encap-mode rules");
+            };
+            let (ip_off, ip_total) = match &parsed {
                 ParsedPacket::Esp {
                     ipv4,
                     payload_offset: esp_off,
                     ..
-                } => {
-                    // ESP payload_offset = ethernet + ip_header (points to ESP header)
-                    let ip_off = esp_off - ipv4.header_len();
-                    (ip_off, ipv4.total_length as usize)
-                }
-                _ => unreachable!("already filtered above"),
+                } => (esp_off - ipv4.header_len(), ipv4.total_length as usize),
+                _ => unreachable!("encap rules are only looked up for ESP"),
             };
-            (ip_offset, ipv4_total_len)
-        } else {
-            (payload_offset, payload_len)
-        };
+            // Build the shim + captured-datagram buffer ONCE per packet and
+            // Arc-share it across the fan-out (mirrors the shared-payload
+            // shape of the normal path; the copy is unavoidable — the shim
+            // must prefix the frame).
+            let mut buf = Vec::with_capacity(crate::ENCAP_SHIM_LEN + ip_total);
+            buf.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
+            buf.push(crate::ENCAP_SHIM_VERSION);
+            buf.push(0); // reserved
+            buf.extend_from_slice(&vni.to_be_bytes());
+            buf.extend_from_slice(&packet_data[ip_off..ip_off + ip_total]);
+            let shim_payload: Arc<[u8]> = Arc::from(buf);
 
-        // Create forwarding targets for ALL outputs (fan-out support)
-        // For protocol-learned routes (port=0), preserve the original packet's port
-        for output in &rule.outputs {
-            let dest_port = if protocol == 50 {
-                0 // ESP has no port
-            } else if output.port == 0 {
-                port // Preserve original port for wildcard UDP rules
-            } else {
-                output.port
-            };
-            self.targets.push(ForwardingTarget {
-                payload_offset: fwd_payload_offset,
-                payload_len: fwd_payload_len,
-                dest_addr: SocketAddr::new(output.group.into(), dest_port),
-                interface_name: Arc::clone(&output.interface),
-                multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
-                source_ip: output.source_ip,
-                protocol,
-                egress: rule.egress,
-                ttl_policy: rule.ttl_policy,
-                dst_mac: output.dst_mac,
-            });
-        }
-
-        // Update per-flow counters (use packet key for granular stats)
-        if self.config.track_stats && !self.targets.is_empty() {
-            let flow_key = (dst_ip, protocol, port);
-            // TODO(perf): LRU or min-heap for O(1) eviction at high flow counts
-            if self.config.max_flow_counters > 0
-                && !self.flow_counters.contains_key(&flow_key)
-                && self.flow_counters.len() >= self.config.max_flow_counters
-            {
-                // Evict the flow with the lowest packet count (least active)
-                if let Some(key_to_evict) = self
-                    .flow_counters
-                    .iter()
-                    .min_by_key(|(_, c)| c.packets_relayed)
-                    .map(|(k, _)| *k)
-                {
-                    self.flow_counters.remove(&key_to_evict);
-                    self.stats.flow_counters_evicted += 1;
-                }
+            if self.config.track_stats {
+                self.stats.encap_packets += 1;
             }
-
-            let counter = self.flow_counters.entry(flow_key).or_default();
-            counter.packets_relayed += 1;
-            counter.bytes_relayed += fwd_payload_len as u64;
+            for output in &er.outputs {
+                // MTU guard: outer IP(20) + UDP(8) + shim + frame
+                // must fit the link — refuse (drop and count) rather than
+                // fragment; delivery falls back to the catchall tier.
+                if let Some(mtu) = interface_mtu(&mut self.interface_mtu_cache, &output.interface) {
+                    if shim_payload.len() + 28 > mtu as usize {
+                        if self.config.track_stats {
+                            self.stats.encap_mtu_dropped += 1;
+                        }
+                        continue;
+                    }
+                }
+                self.targets.push(ForwardingTarget {
+                    payload_offset: 0,
+                    payload_len: shim_payload.len(),
+                    payload_override: Some(Arc::clone(&shim_payload)),
+                    dest_addr: SocketAddr::new(output.group.into(), output.port),
+                    interface_name: Arc::clone(&output.interface),
+                    multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
+                    source_ip: output.source_ip,
+                    // Plain connected-UDP unicast send (Republish path).
+                    protocol: 17,
+                    egress: crate::EgressMode::Republish,
+                    ttl_policy: er.ttl_policy,
+                    dst_mac: None,
+                });
+            }
         }
 
         Ok(())
@@ -1319,6 +1753,30 @@ impl UnifiedDataPlane {
             }
 
             self.in_flight_recvs.insert(user_data, buffer);
+        }
+
+        // Keep a small ring of recvs outstanding on the decap UDP listener.
+        if let Some((_, sock)) = &self.decap_socket {
+            let fd = sock.as_raw_fd();
+            while self.in_flight_decap_recvs.len() < DECAP_RECV_DEPTH {
+                let Some(mut buffer) = self.buffer_pool.acquire(BufferSize::Small) else {
+                    self.stats.buffer_pool_exhaustion += 1;
+                    break;
+                };
+                let user_data = self.next_decap_recv_user_data;
+                self.next_decap_recv_user_data += 1;
+                if self.next_decap_recv_user_data > DECAP_RECV_MAX {
+                    self.next_decap_recv_user_data = DECAP_RECV_BASE;
+                }
+                let recv_op =
+                    opcode::Recv::new(types::Fd(fd), buffer.as_mut_ptr(), buffer.len() as u32)
+                        .build()
+                        .user_data(user_data);
+                unsafe {
+                    self.ring.submission().push(&recv_op)?;
+                }
+                self.in_flight_decap_recvs.insert(user_data, buffer);
+            }
         }
 
         Ok(to_submit)
@@ -1544,17 +2002,33 @@ impl UnifiedDataPlane {
                 continue;
             }
 
-            // Determine source IP: use explicit source_ip if provided, otherwise derive from interface
+            // Determine source IP: use explicit source_ip if provided, otherwise derive from interface.
+            // Resolution failure (e.g. unnumbered WG interface with no explicit source) is a
+            // drop-and-count, not worker-fatal — one bad output must not kill the data plane.
             let source_ip = match item.source_ip {
                 Some(ip) => ip,
                 None => {
                     if let Some(&cached) = self.interface_ip_cache.get(&item.interface_name) {
                         cached
                     } else {
-                        let ip = get_interface_ip(&item.interface_name)?;
-                        self.interface_ip_cache
-                            .insert(item.interface_name.clone(), ip);
-                        ip
+                        match get_interface_ip(&item.interface_name) {
+                            Ok(ip) => {
+                                self.interface_ip_cache
+                                    .insert(item.interface_name.clone(), ip);
+                                ip
+                            }
+                            Err(e) => {
+                                self.stats.send_errors += 1;
+                                self.logger.warning(
+                                    Facility::Egress,
+                                    &format!(
+                                        "Dropping send on {}: no usable source IP ({})",
+                                        item.interface_name, e
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
                     }
                 }
             };
@@ -1580,14 +2054,14 @@ impl UnifiedDataPlane {
                     }
                 }
 
-                let socket = if item.protocol == 50 {
+                let socket_result = if item.protocol == 50 {
                     create_raw_esp_socket(
                         source_ip,
                         item.dest_addr,
                         item.multicast_ttl,
                         &item.interface_name,
                         item.source_ip.is_some(),
-                    )?
+                    )
                 } else {
                     create_connected_udp_socket(
                         source_ip,
@@ -1595,9 +2069,25 @@ impl UnifiedDataPlane {
                         item.multicast_ttl,
                         &item.interface_name,
                         item.source_ip.is_some(),
-                    )?
+                    )
                 };
-                self.egress_sockets.insert(key.clone(), (socket, source_ip));
+                match socket_result {
+                    Ok(socket) => {
+                        self.egress_sockets.insert(key.clone(), (socket, source_ip));
+                    }
+                    Err(e) => {
+                        // Drop-and-count: egress socket setup failure must not kill the worker.
+                        self.stats.send_errors += 1;
+                        self.logger.warning(
+                            Facility::Egress,
+                            &format!(
+                                "Dropping send on {} to {}: socket setup failed ({})",
+                                item.interface_name, item.dest_addr, e
+                            ),
+                        );
+                        continue;
+                    }
+                }
             }
 
             let (socket_fd, _) = self.egress_sockets.get(&key).unwrap();
@@ -1959,6 +2449,50 @@ fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
         }
     }
     Ok(mac)
+}
+
+/// Cached interface-MTU lookup for the encap oversize guard.
+/// A free function over the cache field (not `&mut self`) so it can run
+/// while a rule borrow from another field is live. Unreadable MTUs cache
+/// as None — no limit enforced (matches unnumbered/test interfaces).
+fn interface_mtu(cache: &mut HashMap<Arc<str>, Option<u16>>, name: &Arc<str>) -> Option<u16> {
+    if let Some(v) = cache.get(name) {
+        return *v;
+    }
+    let mtu = get_interface_mtu(name).ok();
+    cache.insert(Arc::clone(name), mtu);
+    mtu
+}
+
+/// Query an interface's MTU via SIOCGIFMTU (mirrors `get_interface_mac`).
+fn get_interface_mtu(interface_name: &str) -> Result<u16> {
+    use std::os::fd::AsRawFd;
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    let name_bytes = interface_name.as_bytes();
+    let copy_len = name_bytes.len().min(libc::IFNAMSIZ - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            name_bytes.as_ptr(),
+            ifr.ifr_name.as_mut_ptr() as *mut u8,
+            copy_len,
+        );
+    }
+    // ioctl request type differs by libc (c_ulong on glibc, c_int on bionic); `as _` fits both.
+    let ret = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFMTU as _, &mut ifr) };
+    if ret < 0 {
+        return Err(anyhow::anyhow!(
+            "SIOCGIFMTU({}): {}",
+            interface_name,
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mtu = unsafe { ifr.ifr_ifru.ifru_mtu };
+    Ok(mtu.clamp(0, u16::MAX as libc::c_int) as u16)
 }
 
 #[cfg(test)]
@@ -3530,5 +4064,412 @@ mod tests {
 
         assert_eq!(dp.stats.packets_sent, 1);
         assert_eq!(dp.stats.bytes_sent, 114);
+    }
+
+    // ── encap/decap ──
+
+    fn create_encap_rule(rule_id: &str, group: &str, vni: u32, dsts: &[[u8; 4]]) -> ForwardingRule {
+        ForwardingRule {
+            rule_id: rule_id.to_string(),
+            name: None,
+            input_interface: "lo".to_string(),
+            input_group: group.parse().unwrap(),
+            input_port: 0,
+            input_protocol: 50,
+            input_source: None,
+            outputs: dsts
+                .iter()
+                .map(|d| OutputDestination {
+                    group: (*d).into(),
+                    port: 45000,
+                    interface: "wg-test".into(),
+                    ttl: None,
+                    source_ip: None,
+                    dst_mac: None,
+                })
+                .collect(),
+            egress: crate::EgressMode::Encap { vni },
+            ttl_policy: crate::TtlPolicy::Preserve,
+            source: crate::RuleSource::Dynamic,
+        }
+    }
+
+    /// UDP packet to `dst_ip:port` carrying an arbitrary payload.
+    fn make_udp_packet_with_payload(
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        src_ip: [u8; 4],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        use crate::worker::packet_parser::calculate_ip_checksum;
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]);
+        packet.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        packet.extend_from_slice(&[0x08, 0x00]);
+        packet.push(0x45);
+        packet.push(0x00);
+        let total = 20 + 8 + payload.len();
+        packet.extend_from_slice(&(total as u16).to_be_bytes());
+        packet.extend_from_slice(&[0x00, 0x01]);
+        packet.extend_from_slice(&[0x00, 0x00]);
+        packet.push(64);
+        packet.push(17);
+        packet.extend_from_slice(&[0x00, 0x00]);
+        packet.extend_from_slice(&src_ip);
+        packet.extend_from_slice(&dst_ip);
+        let ip_checksum = calculate_ip_checksum(&packet[14..34]);
+        packet[24] = (ip_checksum >> 8) as u8;
+        packet[25] = (ip_checksum & 0xFF) as u8;
+        packet.extend_from_slice(&dst_port.to_be_bytes()); // src port (reuse)
+        packet.extend_from_slice(&dst_port.to_be_bytes());
+        packet.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0x00, 0x00]);
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn encap_rule_wraps_esp_per_neighbour() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_encap_rule(
+            "enc-1",
+            "239.0.0.42",
+            42,
+            &[[10, 9, 0, 8], [10, 9, 0, 9]],
+        ))
+        .unwrap();
+        assert_eq!(dp.encap_rules.len(), 1, "encap rules live in their own map");
+        assert!(dp.rules.is_empty());
+
+        let packet = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1]);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..packet.len()].copy_from_slice(&packet);
+        dp.in_flight_recvs.insert(RECV_BASE + 1, buffer);
+        dp.handle_recv_completion(RECV_BASE + 1, packet.len() as i32)
+            .unwrap();
+
+        assert_eq!(dp.stats.encap_packets, 1);
+        assert_eq!(dp.send_queue.len(), 2, "one wrapped copy per neighbour");
+        let inner_frame = &packet[14..packet.len()]; // full IP datagram (48B)
+        for item in &dp.send_queue {
+            assert_eq!(item.egress, crate::EgressMode::Republish);
+            assert_eq!(item.protocol, 17, "shim rides plain UDP");
+            assert_eq!(item.dest_addr.port(), 45000);
+            let p = &item.payload;
+            assert_eq!(p.len(), crate::ENCAP_SHIM_LEN + inner_frame.len());
+            assert_eq!(
+                u16::from_be_bytes([p[0], p[1]]),
+                crate::ENCAP_SHIM_MAGIC,
+                "shim magic"
+            );
+            assert_eq!(p[2], crate::ENCAP_SHIM_VERSION);
+            assert_eq!(p[3], 0, "reserved byte");
+            assert_eq!(u32::from_be_bytes([p[4], p[5], p[6], p[7]]), 42, "vni");
+            assert_eq!(
+                &p[crate::ENCAP_SHIM_LEN..],
+                inner_frame,
+                "inner datagram verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn encap_and_relay_rule_coexist_for_same_flow() {
+        // At an NBMA boundary the same captured group ESP frame must BOTH
+        // forward natively (relay rule) and wrap toward NBMA neighbours
+        // (encap rule) — separate maps, both fire.
+        let (mut dp, _sup) = create_test_data_plane();
+        let mut relay = create_esp_rule("esp-fwd", "239.0.0.42");
+        relay.egress = crate::EgressMode::Forward;
+        dp.add_rule(relay).unwrap();
+        dp.add_rule(create_encap_rule(
+            "enc-1",
+            "239.0.0.42",
+            42,
+            &[[10, 9, 0, 9]],
+        ))
+        .unwrap();
+
+        let packet = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1]);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..packet.len()].copy_from_slice(&packet);
+        dp.in_flight_recvs.insert(RECV_BASE + 1, buffer);
+        dp.handle_recv_completion(RECV_BASE + 1, packet.len() as i32)
+            .unwrap();
+
+        assert_eq!(dp.send_queue.len(), 2, "relay output + encap output");
+        let forwards = dp
+            .send_queue
+            .iter()
+            .filter(|i| i.egress == crate::EgressMode::Forward)
+            .count();
+        let encaps = dp
+            .send_queue
+            .iter()
+            .filter(|i| i.egress == crate::EgressMode::Republish && i.dest_addr.port() == 45000)
+            .count();
+        assert_eq!((forwards, encaps), (1, 1));
+        // The relay item carries the RAW frame; the encap item the shim-wrapped one.
+        let raw_len = packet.len() - 14;
+        assert!(dp.send_queue.iter().any(|i| i.payload.len() == raw_len));
+        assert!(dp
+            .send_queue
+            .iter()
+            .any(|i| i.payload.len() == raw_len + crate::ENCAP_SHIM_LEN));
+    }
+
+    fn create_decap_rule(rule_id: &str, port: u16) -> ForwardingRule {
+        ForwardingRule {
+            rule_id: rule_id.to_string(),
+            name: None,
+            input_interface: "lo".to_string(),
+            input_group: std::net::Ipv4Addr::UNSPECIFIED,
+            input_port: port,
+            input_protocol: 17,
+            input_source: None,
+            outputs: vec![OutputDestination {
+                group: std::net::Ipv4Addr::UNSPECIFIED,
+                port: 0,
+                interface: "veth-test".into(),
+                ttl: None,
+                source_ip: None,
+                dst_mac: None,
+            }],
+            egress: crate::EgressMode::Decap,
+            ttl_policy: crate::TtlPolicy::Preserve,
+            source: crate::RuleSource::Dynamic,
+        }
+    }
+
+    #[test]
+    fn decap_udp_listener_reemits_inner_frame() {
+        // Socket-path decap: an xfrm-delivered shim datagram arrives
+        // on the bound UDP listener, not the AF_PACKET tap. Feed a datagram
+        // body (shim + inner IP frame) through the decap recv completion and
+        // expect the inner frame re-emitted at L2.
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_decap_rule("dec-sock", 45999)).unwrap();
+        assert!(
+            dp.decap_socket.is_some(),
+            "decap rule must bind the UDP listener"
+        );
+
+        let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
+        let mut dgram = Vec::new();
+        dgram.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
+        dgram.push(crate::ENCAP_SHIM_VERSION);
+        dgram.push(0);
+        dgram.extend_from_slice(&42u32.to_be_bytes());
+        dgram.extend_from_slice(&inner);
+
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..dgram.len()].copy_from_slice(&dgram);
+        dp.in_flight_decap_recvs.insert(DECAP_RECV_BASE + 1, buffer);
+        dp.handle_decap_recv_completion(DECAP_RECV_BASE + 1, dgram.len() as i32)
+            .unwrap();
+
+        assert_eq!(dp.stats.decap_packets, 1);
+        assert_eq!(dp.stats.decap_bad_shim, 0);
+        assert_eq!(dp.send_queue.len(), 1);
+        let item = &dp.send_queue[0];
+        assert_eq!(item.egress, crate::EgressMode::Forward, "re-emitted at L2");
+        assert_eq!(&item.payload[..], &inner[..], "inner frame verbatim");
+        assert_eq!(item.dest_addr.ip(), std::net::IpAddr::from([239, 0, 0, 42]));
+    }
+
+    #[test]
+    fn decap_udp_listener_reforks_through_own_rules() {
+        // Multi-hop: on a layerless (NBMA-link) worker, the
+        // unwrapped inner frame re-runs the worker's own rule set — the
+        // matching relay rule forwards natively AND the encap lookup wraps
+        // again toward further NBMA neighbours. The decap rule's own outputs
+        // (the local-delivery fallback) must NOT be used when a rule matches.
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.l2_header_len = 0; // layerless interface ingress (ARPHRD_NONE)
+        dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
+
+        // Relay rule for the inner flow: (src 10.0.0.1, 239.0.0.42, ESP).
+        let mut relay = create_test_rule("relay-1", "239.0.0.42", 0);
+        relay.input_protocol = 50;
+        relay.input_source = Some("10.0.0.1".parse().unwrap());
+        relay.egress = crate::EgressMode::Forward;
+        relay.outputs = vec![OutputDestination {
+            group: std::net::Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            interface: "veth-native".into(),
+            ttl: None,
+            source_ip: None,
+            dst_mac: None,
+        }];
+        dp.add_rule(relay).unwrap();
+        // Encap rule sharing the capture tuple: wrap onward too.
+        let mut enc = create_encap_rule("enc-1", "239.0.0.42", 42, &[[10, 9, 9, 9]]);
+        enc.input_source = Some("10.0.0.1".parse().unwrap());
+        dp.add_rule(enc).unwrap();
+
+        let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
+        let mut dgram = Vec::new();
+        dgram.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
+        dgram.push(crate::ENCAP_SHIM_VERSION);
+        dgram.push(0);
+        dgram.extend_from_slice(&42u32.to_be_bytes());
+        dgram.extend_from_slice(&inner);
+
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..dgram.len()].copy_from_slice(&dgram);
+        dp.in_flight_decap_recvs.insert(DECAP_RECV_BASE + 1, buffer);
+        dp.handle_decap_recv_completion(DECAP_RECV_BASE + 1, dgram.len() as i32)
+            .unwrap();
+
+        assert_eq!(dp.stats.decap_packets, 1);
+        let ifaces: Vec<&str> = dp
+            .send_queue
+            .iter()
+            .map(|i| i.interface_name.as_ref())
+            .collect();
+        assert!(
+            ifaces.contains(&"veth-native"),
+            "relay rule must forward the inner natively, got {ifaces:?}"
+        );
+        assert!(
+            ifaces.contains(&"wg-test"),
+            "encap rule must wrap onward, got {ifaces:?}"
+        );
+        assert!(
+            !ifaces.contains(&"veth-test"),
+            "decap fallback outputs must not fire when a rule matches, got {ifaces:?}"
+        );
+        let native = dp
+            .send_queue
+            .iter()
+            .find(|i| i.interface_name.as_ref() == "veth-native")
+            .unwrap();
+        assert_eq!(native.egress, crate::EgressMode::Forward);
+        assert_eq!(&native.payload[..], &inner[..], "inner forwarded verbatim");
+        let wrap = dp
+            .send_queue
+            .iter()
+            .find(|i| i.interface_name.as_ref() == "wg-test")
+            .unwrap();
+        assert_eq!(wrap.egress, crate::EgressMode::Republish);
+        assert_eq!(
+            &wrap.payload[crate::ENCAP_SHIM_LEN..],
+            &inner[..],
+            "re-wrap carries the inner frame behind a fresh shim"
+        );
+    }
+
+    #[test]
+    fn decap_udp_listener_bad_shim_dropped() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_decap_rule("dec-sock2", 45998)).unwrap();
+        let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
+        let mut dgram = vec![0xDE, 0xAD, crate::ENCAP_SHIM_VERSION, 0];
+        dgram.extend_from_slice(&42u32.to_be_bytes());
+        dgram.extend_from_slice(&inner);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..dgram.len()].copy_from_slice(&dgram);
+        dp.in_flight_decap_recvs.insert(DECAP_RECV_BASE + 1, buffer);
+        dp.handle_decap_recv_completion(DECAP_RECV_BASE + 1, dgram.len() as i32)
+            .unwrap();
+        assert_eq!(dp.stats.decap_packets, 0);
+        assert_eq!(dp.stats.decap_bad_shim, 1);
+        assert!(dp.send_queue.is_empty());
+    }
+
+    #[test]
+    fn decap_rule_reemits_inner_frame() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_decap_rule("dec-1", 45000)).unwrap();
+
+        // Inner frame: a group ESP datagram exactly as the sender emitted it.
+        let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
+        let mut shim = Vec::new();
+        shim.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
+        shim.push(crate::ENCAP_SHIM_VERSION);
+        shim.push(0);
+        shim.extend_from_slice(&42u32.to_be_bytes());
+        shim.extend_from_slice(&inner);
+        // Outer: unicast UDP to this node's interface address at the shim port.
+        let packet = make_udp_packet_with_payload([10, 0, 0, 2], 45000, [10, 9, 0, 9], &shim);
+
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..packet.len()].copy_from_slice(&packet);
+        dp.in_flight_recvs.insert(RECV_BASE + 1, buffer);
+        dp.handle_recv_completion(RECV_BASE + 1, packet.len() as i32)
+            .unwrap();
+
+        assert_eq!(dp.stats.decap_packets, 1);
+        assert_eq!(dp.stats.decap_bad_shim, 0);
+        assert_eq!(dp.send_queue.len(), 1);
+        let item = &dp.send_queue[0];
+        assert_eq!(item.egress, crate::EgressMode::Forward, "re-emitted at L2");
+        assert_eq!(&item.payload[..], &inner[..], "inner frame verbatim");
+        assert_eq!(
+            item.dest_addr.ip(),
+            std::net::IpAddr::from([239, 0, 0, 42]),
+            "dest carries the INNER dst so the multicast MAC derives from it"
+        );
+    }
+
+    #[test]
+    fn decap_bad_shim_dropped_and_counted() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_decap_rule("dec-1", 45000)).unwrap();
+
+        // Wrong magic.
+        let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
+        let mut shim = vec![0xDE, 0xAD, crate::ENCAP_SHIM_VERSION, 0];
+        shim.extend_from_slice(&42u32.to_be_bytes());
+        shim.extend_from_slice(&inner);
+        let packet = make_udp_packet_with_payload([10, 0, 0, 2], 45000, [10, 9, 0, 9], &shim);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..packet.len()].copy_from_slice(&packet);
+        dp.in_flight_recvs.insert(RECV_BASE + 1, buffer);
+        dp.handle_recv_completion(RECV_BASE + 1, packet.len() as i32)
+            .unwrap();
+        assert_eq!(dp.stats.decap_bad_shim, 1);
+        assert!(dp.send_queue.is_empty());
+
+        // Truncated: shim present but no room for an inner IP header.
+        let short = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
+            v.push(crate::ENCAP_SHIM_VERSION);
+            v.push(0);
+            v.extend_from_slice(&42u32.to_be_bytes());
+            v.extend_from_slice(&[0x45, 0x00, 0x00]); // 3 bytes, not a header
+            v
+        };
+        let packet = make_udp_packet_with_payload([10, 0, 0, 2], 45000, [10, 9, 0, 9], &short);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..packet.len()].copy_from_slice(&packet);
+        dp.in_flight_recvs.insert(RECV_BASE + 2, buffer);
+        dp.handle_recv_completion(RECV_BASE + 2, packet.len() as i32)
+            .unwrap();
+        assert_eq!(dp.stats.decap_bad_shim, 2);
+        assert!(dp.send_queue.is_empty());
+    }
+
+    #[test]
+    fn encap_rule_remove_and_sync_routing() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_encap_rule(
+            "enc-1",
+            "239.0.0.42",
+            42,
+            &[[10, 9, 0, 9]],
+        ))
+        .unwrap();
+        dp.remove_rule("enc-1").unwrap();
+        assert!(dp.encap_rules.is_empty());
+
+        dp.sync_rules(vec![
+            create_esp_rule("esp-1", "239.0.0.42"),
+            create_encap_rule("enc-1", "239.0.0.42", 42, &[[10, 9, 0, 9]]),
+        ])
+        .unwrap();
+        assert_eq!(dp.rules.len(), 1);
+        assert_eq!(dp.encap_rules.len(), 1);
     }
 }
