@@ -39,6 +39,8 @@ pub(super) type CmdStreamWithInterface = (String, Arc<tokio::sync::Mutex<UnixStr
 /// returned by `spawn_data_plane_worker()`.
 pub(super) struct SpawnedWorker {
     pub child: tokio::process::Child,
+    /// Ifindex the worker's capture socket is bound to
+    pub ifindex: i32,
     pub ingress_cmd_stream: UnixStream,
     pub log_pipe: Option<std::os::unix::io::OwnedFd>,
     pub stats_pipe: Option<std::os::unix::io::OwnedFd>,
@@ -60,6 +62,12 @@ pub(super) struct Worker {
     pub(super) log_pipe: Option<std::os::unix::io::OwnedFd>,
     #[cfg_attr(feature = "testing", allow(dead_code))]
     pub(super) stats_pipe: Option<std::os::unix::io::OwnedFd>,
+    /// Ifindex the capture socket is bound to. A same-name re-create of the
+    /// interface changes the name's ifindex and strands this worker.
+    pub(super) ifindex: i32,
+    /// Killed for a re-bind and not yet reaped: gets no commands, and the
+    /// health tick restarts it without backoff once it has exited.
+    pub(super) stopping: bool,
 }
 
 /// Per-interface worker configuration and state
@@ -131,7 +139,7 @@ pub async fn spawn_data_plane_worker(
 
     // Create AF_PACKET socket FIRST - if this fails (e.g., interface doesn't exist),
     // we return early without spawning a child process. This prevents orphaned workers.
-    let af_packet_socket =
+    let (af_packet_socket, ifindex) =
         socket_helpers::create_af_packet_socket(&interface, fanout_group_id, logger)?;
 
     log_debug!(
@@ -273,6 +281,7 @@ pub async fn spawn_data_plane_worker(
 
     Ok(SpawnedWorker {
         child,
+        ifindex,
         ingress_cmd_stream: ingress_cmd_supervisor_stream,
         log_pipe,
         stats_pipe,
@@ -392,6 +401,8 @@ impl WorkerManager {
                 ingress_cmd_stream: Some(ingress_cmd_stream_arc),
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
+                ifindex: spawned.ifindex,
+                stopping: false,
             },
         );
 
@@ -504,7 +515,12 @@ impl WorkerManager {
         for (pid, worker) in &mut self.workers {
             match worker.child.try_wait() {
                 Ok(Some(status)) => {
-                    exited_workers.push((*pid, worker.worker_type.clone(), status));
+                    exited_workers.push((
+                        *pid,
+                        worker.worker_type.clone(),
+                        status,
+                        worker.stopping,
+                    ));
                 }
                 Ok(None) => continue,
                 Err(e) => {
@@ -519,14 +535,26 @@ impl WorkerManager {
         }
 
         let mut result = Vec::new();
-        for (pid, worker_type, status) in exited_workers {
+        for (pid, worker_type, status, stopping) in exited_workers {
             self.workers.remove(&pid);
 
             let WorkerType::DataPlane { interface, core_id } = worker_type;
             let backoff_key = (interface.clone(), core_id);
-            let graceful = status.success();
+            let graceful = status.success() || stopping;
 
-            let backoff_ms = if graceful {
+            let backoff_ms = if stopping {
+                log_info!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!(
+                        "Data Plane worker PID {} (interface={}, core={}) stopped for re-bind, restarting immediately",
+                        pid, interface, core_id
+                    )
+                );
+                self.backoff_counters
+                    .insert(backoff_key.clone(), INITIAL_BACKOFF_MS);
+                0
+            } else if graceful {
                 log_info!(
                     self.logger,
                     Facility::Supervisor,
@@ -681,6 +709,8 @@ impl WorkerManager {
                 ingress_cmd_stream: Some(ingress_cmd_stream_arc),
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
+                ifindex: spawned.ifindex,
+                stopping: false,
             },
         );
 
@@ -711,6 +741,59 @@ impl WorkerManager {
         }
 
         Ok(pid)
+    }
+
+    /// Stop the workers whose capture socket is bound to an ifindex that no
+    /// longer names their interface (it was deleted, or re-created or
+    /// renamed so the name moved to another device), as judged by
+    /// [`socket_helpers::ifindex_names`]. That check is also what keeps a
+    /// worker already re-bound to a re-created device running. `interface`
+    /// and `ifindex` only narrow which workers are looked at: EnsureWorkers
+    /// passes the rule's interface; a netlink RTM_DELLINK passes the index it
+    /// removed, and no name, since the worker may know the device by an
+    /// altname the message does not carry.
+    ///
+    /// A stopped worker is marked `stopping` and SIGKILLed; the health tick
+    /// reaps it and restarts it through the normal path, which replays its
+    /// rules from `master_rules`. Waiting for the reap before the restart
+    /// matters: PACKET_FANOUT refuses to join a group whose existing member
+    /// is bound to another device. Returns the PIDs stopped.
+    pub(super) fn stop_stale_workers(
+        &mut self,
+        interface: Option<&str>,
+        ifindex: Option<i32>,
+    ) -> Vec<u32> {
+        let mut stopped = Vec::new();
+        for w in self.workers.values_mut() {
+            let WorkerType::DataPlane {
+                interface: iface, ..
+            } = &w.worker_type;
+            if w.stopping
+                || interface.is_some_and(|i| i != iface)
+                || ifindex.is_some_and(|i| i != w.ifindex)
+                || socket_helpers::ifindex_names(iface, w.ifindex)
+            {
+                continue;
+            }
+            w.stopping = true;
+            if let Err(e) = w.child.start_kill() {
+                log_warning!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!("Failed to stop worker {} for re-bind: {}", w.pid, e)
+                );
+            }
+            log_info!(
+                self.logger,
+                Facility::Supervisor,
+                &format!(
+                    "Interface '{}' no longer has ifindex {}; stopping worker PID {} to re-bind",
+                    iface, w.ifindex, w.pid
+                )
+            );
+            stopped.push(w.pid);
+        }
+        stopped
     }
 
     /// Check if an interface has workers currently being restarted
@@ -852,7 +935,7 @@ impl WorkerManager {
     pub(super) fn get_all_dp_cmd_streams(&self) -> Vec<CmdStream> {
         self.workers
             .values()
-            .filter(|w| matches!(w.worker_type, WorkerType::DataPlane { .. }))
+            .filter(|w| !w.stopping)
             .filter_map(|w| w.ingress_cmd_stream.clone())
             .collect()
     }
@@ -861,6 +944,7 @@ impl WorkerManager {
     pub(super) fn get_all_dp_cmd_streams_with_interface(&self) -> Vec<CmdStreamWithInterface> {
         self.workers
             .values()
+            .filter(|w| !w.stopping)
             .filter_map(|w| {
                 let WorkerType::DataPlane { interface, .. } = &w.worker_type;
                 w.ingress_cmd_stream
@@ -884,7 +968,11 @@ impl WorkerManager {
                     worker_type: "DataPlane".to_string(),
                     core_id: Some(*core_id),
                     interface: Some(interface.clone()),
-                    status: crate::WorkerStatus::Running,
+                    status: if w.stopping {
+                        crate::WorkerStatus::Restarting { backoff_ms: 0 }
+                    } else {
+                        crate::WorkerStatus::Running
+                    },
                 }
             })
             .collect();
@@ -1153,5 +1241,72 @@ mod tests {
         assert!(core_ids.contains(&0));
         assert!(core_ids.contains(&1));
         assert!(core_ids.contains(&2));
+    }
+
+    // ── Re-bind stop ──
+
+    fn test_worker(child: Child, interface: &str, ifindex: i32) -> Worker {
+        Worker {
+            pid: child.id().unwrap(),
+            worker_type: WorkerType::DataPlane {
+                interface: interface.to_string(),
+                core_id: 0,
+            },
+            child,
+            ingress_cmd_stream: None,
+            log_pipe: None,
+            stats_pipe: None,
+            ifindex,
+            stopping: false,
+        }
+    }
+
+    /// A worker bound to an ifindex its interface no longer has is stopped
+    /// and restarted with no backoff; one whose ifindex still names the
+    /// interface is left alone; a worker that failed on its own still backs
+    /// off. "lo" is ifindex 1 in every network namespace; i32::MAX names no
+    /// device.
+    #[tokio::test]
+    async fn stale_worker_is_stopped_and_restarted_without_backoff() {
+        let mut mgr = create_test_manager();
+        let spawn = |prog: &str, args: &[&str]| Command::new(prog).args(args).spawn().unwrap();
+        let live = test_worker(spawn("sleep", &["30"]), "lo", 1);
+        let stale = test_worker(spawn("sleep", &["30"]), "lo", i32::MAX);
+        let failed = test_worker(spawn("false", &[]), "eth9", 1);
+        let (live_pid, stale_pid, failed_pid) = (live.pid, stale.pid, failed.pid);
+        for w in [live, stale, failed] {
+            mgr.workers.insert(w.pid, w);
+        }
+
+        assert_eq!(mgr.stop_stale_workers(Some("lo"), None), vec![stale_pid]);
+        assert!(mgr.workers[&stale_pid].stopping);
+        assert!(!mgr.workers[&live_pid].stopping);
+        // Stopping workers get no further commands.
+        assert!(mgr.get_all_dp_cmd_streams().is_empty());
+
+        for pid in [stale_pid, failed_pid] {
+            mgr.workers
+                .get_mut(&pid)
+                .unwrap()
+                .child
+                .wait()
+                .await
+                .unwrap();
+        }
+        let exited = mgr.detect_exited_workers();
+        assert_eq!(exited.len(), 2);
+        let stale_info = exited.iter().find(|i| i.interface == "lo").unwrap();
+        assert!(stale_info.graceful);
+        assert_eq!(stale_info.backoff_ms, 0);
+        let failed_info = exited.iter().find(|i| i.interface == "eth9").unwrap();
+        assert!(!failed_info.graceful);
+        assert_eq!(failed_info.backoff_ms, INITIAL_BACKOFF_MS);
+
+        mgr.workers
+            .get_mut(&live_pid)
+            .unwrap()
+            .child
+            .start_kill()
+            .unwrap();
     }
 }

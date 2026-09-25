@@ -384,6 +384,11 @@ impl McrInstance {
         })
     }
 
+    /// PID of the mcrd supervisor process
+    pub fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
     /// Get the control socket path for mcrctl commands
     pub fn control_socket(&self) -> &Path {
         &self.control_socket

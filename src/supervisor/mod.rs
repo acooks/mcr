@@ -1346,9 +1346,15 @@ async fn handle_client(
             is_pinned,
             command,
         } => {
-            // Check if workers need spawning (brief lock to plan, then spawn without lock)
+            // Check if workers need spawning (brief lock to plan, then spawn without lock).
+            // Workers bound to an ifindex the name no longer has (the
+            // interface was re-created or renamed away since they started)
+            // are stopped first; they stay registered until the health tick
+            // reaps and restarts them with the full rule set, so no second
+            // worker is planned here.
             let plan = {
                 let mut mgr = worker_manager.lock().unwrap();
+                mgr.stop_stale_workers(Some(&interface), None);
                 mgr.plan_workers_for_interface(&interface, is_pinned)
             };
 
@@ -2352,13 +2358,23 @@ pub async fn run(
                         }
                     }
                 }
-                netlink_monitor::InterfaceEvent::Down(interface) => {
-                    // Log interface removal; workers will detect socket errors on their own
+                netlink_monitor::InterfaceEvent::Down { name, ifindex } => {
+                    // A worker usually exits on its own when its capture
+                    // device goes (ENETDOWN on the capture socket), but the
+                    // kernel raises that error only if the socket was live:
+                    // a device set admin-down before its removal gives the
+                    // worker nothing at the removal. Stop the workers still
+                    // bound to the removed ifindex; the health tick restarts
+                    // them once the name exists again.
                     log_debug!(
                         supervisor_logger,
                         Facility::Supervisor,
-                        &format!("Interface '{}' removed via netlink", interface)
+                        &format!("Interface '{}' (ifindex {}) removed via netlink", name, ifindex)
                     );
+                    worker_manager
+                        .lock()
+                        .unwrap()
+                        .stop_stale_workers(None, Some(ifindex));
                 }
                 }
             }

@@ -166,7 +166,7 @@ Generate test traffic:
 
 - **Rule names via CLI:** When adding rules via `mcrctl add`, the `--name` flag is not supported. Use configuration files to assign human-readable names to rules.
 - **IPv6:** MCR currently only supports IPv4 multicast. IPv6 multicast is not implemented.
-- **Hot interface changes:** If a network interface goes down or changes IP address, MCR does not automatically detect this. Restart the affected worker or the supervisor.
+- **Hot interface changes:** An interface set admin-down needs nothing: capture and forwarding resume when it is set up again. An interface deleted and re-created under the same name (a USB modem re-plugged, a WireGuard interface re-created) gets a new ifindex; MCR restarts the affected worker on the new device with its rules, without a rule re-add. This covers input interfaces and Forward and Encap/Republish outputs. A rule may name an interface by its primary name or by an altname. A dead output socket is noticed on the first send through it. Every send through it from then until the worker has been respawned is lost, and the worker's capture restarts too, a short input gap. While the interface is absent, the restart is retried with a backoff that starts at 0.25 s and doubles up to 16 s, so traffic resumes up to one backoff interval after the interface returns: about as long as it was absent, and at most about 16 s. A change of IP address is not detected: restart the affected worker or the supervisor.
 
 ## More Information
 

@@ -68,8 +68,10 @@ const fn align4(len: usize) -> usize {
 pub enum InterfaceEvent {
     /// Interface has come up or been added
     Up(String),
-    /// Interface has gone down or been removed
-    Down(String),
+    /// Interface has been removed (RTM_DELLINK). `ifindex` is the index it
+    /// had: the supervisor uses it to find the workers bound to the removed
+    /// device, whatever name (primary or altname) their rules use.
+    Down { name: String, ifindex: i32 },
 }
 
 /// Newtype so we can impl `AsRawFd` for `AsyncFd`.
@@ -240,11 +242,10 @@ fn parse_netlink_events(data: &[u8]) -> Vec<InterfaceEvent> {
                 Some(InterfaceEvent::Up(name))
             }
             RTM_DELLINK => {
-                let name = parse_ifname_from_nlmsg(payload).unwrap_or_else(|| {
-                    let idx = parse_ifindex_from_nlmsg(payload).unwrap_or(0);
-                    format!("index {}", idx)
-                });
-                Some(InterfaceEvent::Down(name))
+                let ifindex = parse_ifindex_from_nlmsg(payload).unwrap_or(0);
+                let name = parse_ifname_from_nlmsg(payload)
+                    .unwrap_or_else(|| format!("index {}", ifindex));
+                Some(InterfaceEvent::Down { name, ifindex })
             }
             _ => None,
         };
@@ -322,10 +323,13 @@ async fn run_netlink_monitor(
                                 ),
                             );
                         }
-                        InterfaceEvent::Down(name) => {
+                        InterfaceEvent::Down { name, ifindex } => {
                             logger.debug(
                                 Facility::Supervisor,
-                                &format!("Netlink: interface {} removed, refreshing cache", name),
+                                &format!(
+                                    "Netlink: interface {} (ifindex {}) removed, refreshing cache",
+                                    name, ifindex
+                                ),
                             );
                         }
                     }
@@ -498,7 +502,10 @@ mod tests {
         let events = parse_netlink_events(&msg);
         assert_eq!(events.len(), 1);
         match &events[0] {
-            InterfaceEvent::Down(name) => assert_eq!(name, "wlan0"),
+            InterfaceEvent::Down { name, ifindex } => {
+                assert_eq!(name, "wlan0");
+                assert_eq!(*ifindex, 5);
+            }
             other => panic!("Expected Down, got {:?}", other),
         }
     }
@@ -516,7 +523,10 @@ mod tests {
             other => panic!("Expected Up(eth0), got {:?}", other),
         }
         match &events[1] {
-            InterfaceEvent::Down(name) => assert_eq!(name, "eth1"),
+            InterfaceEvent::Down { name, ifindex } => {
+                assert_eq!(name, "eth1");
+                assert_eq!(*ifindex, 3);
+            }
             other => panic!("Expected Down(eth1), got {:?}", other),
         }
     }

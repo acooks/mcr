@@ -87,6 +87,15 @@ struct SendWorkItem {
     dst_mac: Option<[u8; 6]>,
 }
 
+/// A send in flight: the buffer io_uring reads from, and the output it was
+/// sent on, so a failed completion can tell a dead socket from a down one.
+struct InFlightSend {
+    _payload: Arc<[u8]>,
+    interface: Arc<str>,
+    /// Ifindex the sending socket is bound to (0 if it could not be read)
+    ifindex: i32,
+}
+
 /// Metadata about where to forward a packet
 struct ForwardingTarget {
     payload_offset: usize,
@@ -235,6 +244,12 @@ fn l2_header_len_for_arphrd(arphrd: u32) -> usize {
 /// own netns, so it reports the correct type for the exact device being
 /// captured, independent of the mount namespace.
 fn arphrd_of_bound_socket(fd: RawFd) -> Option<u32> {
+    bound_packet_addr(fd).map(|a| a.sll_hatype as u32)
+}
+
+/// `getsockname` of a bound AF_PACKET socket, or `None` if `fd` is not one or
+/// the call fails.
+fn bound_packet_addr(fd: RawFd) -> Option<libc::sockaddr_ll> {
     // SAFETY: an all-zero sockaddr_ll is valid; getsockname fills it and writes
     // the actual address length back into `len`.
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
@@ -243,7 +258,7 @@ fn arphrd_of_bound_socket(fd: RawFd) -> Option<u32> {
     if r != 0 || addr.sll_family != libc::AF_PACKET as u16 {
         return None;
     }
-    Some(addr.sll_hatype as u32)
+    Some(addr)
 }
 
 /// L2 header length to assume when parsing packets captured on `socket`, a bound
@@ -259,9 +274,11 @@ fn l2_header_len_for_socket(socket: &Socket) -> usize {
 pub struct UnifiedDataPlane {
     ring: IoUring,
 
-    // Interface this worker is bound to (for diagnostics and logging)
-    #[allow(dead_code)] // Reserved for future diagnostic/logging use
+    // Interface this worker captures on, and the ifindex its capture socket
+    // was bound to at startup. The pair stops matching when the interface is
+    // deleted or re-created under the same name.
     interface_name: String,
+    bound_ifindex: i32,
 
     // L2 header length for the bound interface: ETH_HLEN (14) for Ethernet
     // interfaces, 0 for layerless (ARPHRD_NONE) interfaces such as WireGuard, where
@@ -301,7 +318,8 @@ pub struct UnifiedDataPlane {
     flow_counters: HashMap<(Ipv4Addr, u8, u16), FlowCounters>,
 
     // Egress (keyed by interface, dest, TTL, source_ip, protocol)
-    egress_sockets: HashMap<EgressSocketKey, (OwnedFd, Ipv4Addr)>,
+    // Value: the socket and the ifindex of the device it is bound to.
+    egress_sockets: HashMap<EgressSocketKey, (OwnedFd, i32)>,
     // Cache interface name → IPv4 address to avoid getifaddrs() syscall per packet
     interface_ip_cache: HashMap<Arc<str>, Ipv4Addr>,
     // Cache interface name → (ifindex, MAC) for AF_PACKET Forward-mode egress
@@ -312,7 +330,7 @@ pub struct UnifiedDataPlane {
     // Count Forward ESP packets per (SPI, src_ip, dst_ip) for diagnostics.
     forward_esp_counts: HashMap<(u32, u32, u32), u64>,
     send_queue: VecDeque<SendWorkItem>,
-    in_flight_sends: HashMap<u64, Arc<[u8]>>,
+    in_flight_sends: HashMap<u64, InFlightSend>,
     next_send_user_data: u64,
 
     // Buffer pool
@@ -463,6 +481,7 @@ impl UnifiedDataPlane {
         // interface's namespace) is not reflected in the shared host mount
         // namespace's /sys.
         let l2_header_len = l2_header_len_for_socket(&recv_socket);
+        let bound_ifindex = bound_packet_addr(recv_socket.as_raw_fd()).map_or(0, |a| a.sll_ifindex);
         logger.info(
             Facility::DataPlane,
             &format!(
@@ -478,6 +497,7 @@ impl UnifiedDataPlane {
         let mut unified = Self {
             ring: IoUring::new(config.queue_depth)?,
             interface_name: interface_name.to_string(),
+            bound_ifindex,
             l2_header_len,
             recv_socket,
             recv_buffers: Vec::new(),
@@ -1083,6 +1103,20 @@ impl UnifiedDataPlane {
             }
             // Return buffer to pool (will be resubmitted in main loop) - don't leak the buffer!
             self.recv_buffers.push(buffer);
+            // The kernel reports ENETDOWN once when the capture device goes
+            // down, whether it was set admin-down (the socket resumes on up)
+            // or is being deleted (the socket is dead for good, and a device
+            // re-created under the name has a new ifindex). Exit on the
+            // second so the supervisor respawns this worker on the name.
+            if -result == libc::ENETDOWN
+                && !socket_helpers::ifindex_names(&self.interface_name, self.bound_ifindex)
+            {
+                return Err(anyhow::anyhow!(
+                    "capture interface '{}' no longer has ifindex {}; exiting to re-bind",
+                    self.interface_name,
+                    self.bound_ifindex
+                ));
+            }
             return Ok(());
         }
 
@@ -1149,7 +1183,7 @@ impl UnifiedDataPlane {
 
     /// Handle packet send completion
     fn handle_send_completion(&mut self, user_data: u64, result: i32) -> Result<()> {
-        let _buffer = match self.in_flight_sends.remove(&user_data) {
+        let sent = match self.in_flight_sends.remove(&user_data) {
             Some(b) => b,
             None => {
                 self.logger.warning(
@@ -1174,6 +1208,25 @@ impl UnifiedDataPlane {
                         -result, self.stats.send_errors
                     ),
                 );
+            }
+            // A socket bound to a deleted ifindex fails every send: ENXIO
+            // for AF_PACKET (Forward), ENODEV for SO_BINDTODEVICE UDP/raw
+            // ESP (Republish, Encap). ENETDOWN is also what a live
+            // admin-down Forward output returns, so it counts only if the
+            // ifindex no longer names the output. Exit so the respawned
+            // worker opens fresh sockets on the current device.
+            let stale = match -result {
+                libc::ENXIO | libc::ENODEV => true,
+                libc::ENETDOWN => !socket_helpers::ifindex_names(&sent.interface, sent.ifindex),
+                _ => false,
+            };
+            if stale {
+                return Err(anyhow::anyhow!(
+                    "egress interface '{}' (ifindex {}) is gone (errno {}); exiting to re-bind",
+                    sent.interface,
+                    sent.ifindex,
+                    -result
+                ));
             }
         } else if self.config.track_stats {
             self.stats.packets_sent += 1;
@@ -2015,7 +2068,14 @@ impl UnifiedDataPlane {
                     self.ring.submission().push(&send_op)?;
                 }
 
-                self.in_flight_sends.insert(user_data, frame);
+                self.in_flight_sends.insert(
+                    user_data,
+                    InFlightSend {
+                        _payload: frame,
+                        interface: Arc::clone(&item.interface_name),
+                        ifindex: out_ifindex,
+                    },
+                );
                 continue;
             }
 
@@ -2090,7 +2150,9 @@ impl UnifiedDataPlane {
                 };
                 match socket_result {
                     Ok(socket) => {
-                        self.egress_sockets.insert(key.clone(), (socket, source_ip));
+                        let ifindex =
+                            socket_helpers::get_interface_index(&item.interface_name).unwrap_or(0);
+                        self.egress_sockets.insert(key.clone(), (socket, ifindex));
                     }
                     Err(e) => {
                         // Drop-and-count: egress socket setup failure must not kill the worker.
@@ -2107,7 +2169,8 @@ impl UnifiedDataPlane {
                 }
             }
 
-            let (socket_fd, _) = self.egress_sockets.get(&key).unwrap();
+            let (socket_fd, ifindex) = self.egress_sockets.get(&key).unwrap();
+            let ifindex = *ifindex;
 
             let user_data = self.next_send_user_data;
             self.next_send_user_data += 1;
@@ -2127,7 +2190,14 @@ impl UnifiedDataPlane {
                 self.ring.submission().push(&send_op)?;
             }
 
-            self.in_flight_sends.insert(user_data, item.payload);
+            self.in_flight_sends.insert(
+                user_data,
+                InFlightSend {
+                    _payload: item.payload,
+                    interface: item.interface_name,
+                    ifindex,
+                },
+            );
         }
 
         if batch_size > 0 {
@@ -3933,7 +4003,7 @@ mod tests {
         for i in 0..101u64 {
             let ud = SEND_BASE + i;
             dp.in_flight_sends
-                .insert(ud, Arc::from(vec![0u8; 10].as_slice()));
+                .insert(ud, in_flight(vec![0u8; 10], "lo", 1));
             dp.handle_send_completion(ud, -libc::EIO).unwrap();
         }
 
@@ -4082,13 +4152,68 @@ mod tests {
 
     // === Component Tests: Byte Accounting ===
 
+    fn in_flight(payload: Vec<u8>, interface: &str, ifindex: i32) -> InFlightSend {
+        InFlightSend {
+            _payload: Arc::from(payload.as_slice()),
+            interface: Arc::from(interface),
+            ifindex,
+        }
+    }
+
+    // ── Re-bind exits ──
+    //
+    // Errno sources (Linux net/packet/af_packet.c, net/ipv4/route.c): a
+    // capture socket gets ENETDOWN from packet_notifier at NETDEV_DOWN, both
+    // for admin-down and on the way to unregister; AF_PACKET send returns
+    // ENXIO when its bound ifindex no longer resolves and ENETDOWN when the
+    // device is not IFF_UP; a UDP/raw send with SO_BINDTODEVICE on a deleted
+    // ifindex fails the route lookup with ENODEV. "lo" is ifindex 1 in every
+    // network namespace (LOOPBACK_IFINDEX), i32::MAX names no device.
+
+    fn recv_completion(dp: &mut UnifiedDataPlane, result: i32) -> Result<()> {
+        let buf = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        dp.in_flight_recvs.insert(RECV_BASE, buf);
+        dp.handle_recv_completion(RECV_BASE, result)
+    }
+
+    #[test]
+    fn capture_enetdown_exits_only_when_ifindex_no_longer_names_interface() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.interface_name = "lo".to_string();
+
+        dp.bound_ifindex = 1; // admin-down: same device, socket resumes on up
+        assert!(recv_completion(&mut dp, -libc::ENETDOWN).is_ok());
+
+        dp.bound_ifindex = i32::MAX; // the bound device is gone
+        assert!(recv_completion(&mut dp, -libc::ENETDOWN).is_err());
+        // Other receive errors are counted, never fatal.
+        assert!(recv_completion(&mut dp, -libc::EIO).is_ok());
+        assert_eq!(dp.stats.recv_errors, 3);
+    }
+
+    #[test]
+    fn send_completion_exits_on_a_socket_bound_to_a_dead_ifindex() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let mut send = |iface: &str, ifindex: i32, errno: i32| {
+            dp.in_flight_sends
+                .insert(SEND_BASE, in_flight(vec![0u8; 10], iface, ifindex));
+            dp.handle_send_completion(SEND_BASE, -errno)
+        };
+        assert!(send("lo", 1, libc::ENXIO).is_err());
+        assert!(send("lo", 1, libc::ENODEV).is_err());
+        // Admin-down output: the ifindex still names it, keep running.
+        assert!(send("lo", 1, libc::ENETDOWN).is_ok());
+        assert!(send("lo", i32::MAX, libc::ENETDOWN).is_err());
+        assert!(send("lo", 1, libc::EIO).is_ok());
+    }
+
     #[test]
     fn test_send_completion_success_counts_bytes() {
         // Defect #4 documentation: bytes_sent tracks whatever io_uring reports.
         let (mut dp, _sup) = create_test_data_plane();
 
-        let payload: Arc<[u8]> = Arc::from(vec![0u8; 114].as_slice());
-        dp.in_flight_sends.insert(SEND_BASE, payload);
+        dp.in_flight_sends
+            .insert(SEND_BASE, in_flight(vec![0u8; 114], "lo", 1));
         dp.handle_send_completion(SEND_BASE, 114).unwrap();
 
         assert_eq!(dp.stats.packets_sent, 1);

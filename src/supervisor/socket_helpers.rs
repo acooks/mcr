@@ -268,12 +268,13 @@ fn attach_outgoing_filter(fd: RawFd) -> Result<()> {
 /// * `logger` - Logger instance for status messages
 ///
 /// # Returns
-/// An owned file descriptor for the configured AF_PACKET socket
+/// An owned file descriptor for the configured AF_PACKET socket, and the
+/// ifindex it is bound to
 pub(crate) fn create_af_packet_socket(
     interface_name: &str,
     fanout_group_id: u16,
     logger: &Logger,
-) -> Result<std::os::fd::OwnedFd> {
+) -> Result<(std::os::fd::OwnedFd, i32)> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     logger.debug(
@@ -371,7 +372,7 @@ pub(crate) fn create_af_packet_socket(
     recv_socket.set_nonblocking(true)?;
 
     // Convert to OwnedFd
-    Ok(std::os::fd::OwnedFd::from(recv_socket))
+    Ok((std::os::fd::OwnedFd::from(recv_socket), iface_index))
 }
 
 /// Get network interface index by name
@@ -386,6 +387,25 @@ pub(crate) fn get_interface_index(interface_name: &str) -> Result<i32> {
         Ok(index) => Ok(index as i32),
         Err(_) => Err(anyhow::anyhow!("Interface not found: {}", interface_name)),
     }
+}
+
+/// Whether `ifindex` is still the device called `name` in this network
+/// namespace: `name` (its primary name or an altname) resolves to it.
+///
+/// Deleting a device and re-creating it under the same name gives the name
+/// a new ifindex, and every socket bound to the old one is dead for good.
+/// Admin-down keeps the ifindex. So a bound socket needs re-creating exactly
+/// when this returns false: the name is gone or now resolves to another
+/// index.
+///
+/// The reverse lookup, `if_indextoname(ifindex) == name`, is not used: it
+/// returns only the primary name, so it would call every device the caller
+/// knows by an altname (systemd's enx<MAC> on USB NICs) stale. Nor is
+/// `getsockname`'s `sll_ifindex`: the kernel reports ENETDOWN to a capture
+/// socket at NETDEV_DOWN and resets its ifindex to -1 only later, at
+/// NETDEV_UNREGISTER, with no second error.
+pub(crate) fn ifindex_names(name: &str, ifindex: i32) -> bool {
+    ifindex > 0 && get_interface_index(name).ok() == Some(ifindex)
 }
 
 /// Linux interface flags (from if.h)
@@ -1124,6 +1144,17 @@ pub fn bind_to_device(fd: RawFd, interface_name: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    /// Loopback is registered first in every network namespace, so it is
+    /// ifindex 1 (the kernel's LOOPBACK_IFINDEX) wherever the test runs.
+    #[test]
+    fn ifindex_names_matches_only_the_live_name_index_pair() {
+        assert!(ifindex_names("lo", 1));
+        assert!(!ifindex_names("lo", 0));
+        assert!(!ifindex_names("lo", -1));
+        assert!(!ifindex_names("lo", i32::MAX));
+        assert!(!ifindex_names("mcr-no-such0", 1));
+    }
 
     // ========================================================================
     // SocketFlags tests
