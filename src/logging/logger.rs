@@ -41,8 +41,12 @@ impl RingBuffer for StderrJsonLogger {
             "facility": format!("{:?}", entry.facility),
             "message": entry.get_message(),
         });
-        eprintln!("{}", log_msg);
-        // No flush() - let stderr buffer naturally for better performance
+        // A write error is dropped, not panicked on: a worker's stderr is a
+        // pipe to the supervisor, and once the supervisor is gone every write
+        // fails with EPIPE. With panic = "abort" a panic here would abort the
+        // worker before its shutdown path runs.
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{}", log_msg);
     }
 }
 

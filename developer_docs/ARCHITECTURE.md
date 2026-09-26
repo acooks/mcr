@@ -530,6 +530,7 @@ The statistics reporting system must respect critical fast path constraints to m
   - **Worker Process Monitoring:** The supervisor monitors child worker processes for crashes via 250ms health checks.
   - **Worker Restart:** The supervisor automatically restarts failed worker processes with exponential backoff.
   - **Rule Resynchronization:** When a worker restarts, the supervisor automatically sends a `SyncRules` command with the complete ruleset.
+  - **Supervisor Loss:** A worker exits 0 when its command stream closes or resets, which is how it learns the supervisor is gone, SIGKILL included (workers run in their own process group, so no signal reaches them). Any other command-read error exits the worker non-zero, so the supervisor restarts it with backoff rather than at once.
 
 - **Worker Drift Detection (IMPLEMENTED):** Hash-based drift detection enables manual identification of workers with stale rulesets:
   - Each component (supervisor, data plane workers) logs a hash of its ruleset when rules change.

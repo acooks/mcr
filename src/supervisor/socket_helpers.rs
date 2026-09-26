@@ -743,7 +743,9 @@ pub(crate) async fn send_fd(sock: &UnixStream, fd: RawFd) -> Result<()> {
 ///
 /// This helper reduces duplication when setting up IPC channels with workers.
 /// Creates a Unix domain socket pair with CLOEXEC and NONBLOCK flags, then
-/// sends the worker's end via file descriptor passing.
+/// sends the worker's end via file descriptor passing. The local copy of the
+/// worker's end is closed on return, sent or not, so the worker holds the
+/// only reference to it.
 pub(crate) async fn create_and_send_socketpair(supervisor_sock: &UnixStream) -> Result<UnixStream> {
     let (supervisor_fd, worker_fd) = socketpair(
         AddressFamily::Unix,
@@ -752,7 +754,8 @@ pub(crate) async fn create_and_send_socketpair(supervisor_sock: &UnixStream) -> 
         SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
     )?;
 
-    send_fd(supervisor_sock, worker_fd.into_raw_fd()).await?;
+    send_fd(supervisor_sock, worker_fd.as_raw_fd()).await?;
+    drop(worker_fd);
 
     Ok(UnixStream::from_std(unsafe {
         std::os::unix::net::UnixStream::from_raw_fd(supervisor_fd.into_raw_fd())

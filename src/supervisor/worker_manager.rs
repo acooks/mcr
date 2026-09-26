@@ -8,9 +8,7 @@
 use super::send_sink;
 use anyhow::Result;
 use std::collections::HashMap;
-#[cfg(not(feature = "testing"))]
-use std::os::unix::io::FromRawFd;
-use std::os::unix::io::{AsRawFd, IntoRawFd};
+use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
@@ -153,11 +151,12 @@ pub async fn spawn_data_plane_worker(
     );
 
     // Create pipe for worker stderr (for JSON logging).
-    // Keep as OwnedFd to ensure cleanup on error paths.
+    // Keep as OwnedFd to ensure cleanup on error paths. Every end is
+    // close-on-exec, so no other worker spawned later inherits one; the child
+    // keeps only its own write end, made inheritable in pre_exec below.
     #[cfg(not(feature = "testing"))]
     let (log_read_fd, log_write_fd) = {
-        use nix::unistd::pipe;
-        let (read_fd, write_fd) = pipe()?;
+        let (read_fd, write_fd) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
         (Some(read_fd), Some(write_fd))
     };
     #[cfg(feature = "testing")]
@@ -170,8 +169,7 @@ pub async fn spawn_data_plane_worker(
     // Keep as OwnedFd to ensure cleanup on error paths.
     #[cfg(not(feature = "testing"))]
     let (stats_read_fd, stats_write_fd) = {
-        use nix::unistd::pipe;
-        let (read_fd, write_fd) = pipe()?;
+        let (read_fd, write_fd) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
         (Some(read_fd), Some(write_fd))
     };
     #[cfg(feature = "testing")]
@@ -189,13 +187,21 @@ pub async fn spawn_data_plane_worker(
     );
     #[cfg(not(feature = "testing"))]
     let stats_read_raw = stats_read_fd.as_ref().map(|fd| fd.as_raw_fd());
+    #[cfg(not(feature = "testing"))]
+    let stats_write_raw = stats_write_fd.as_ref().map(|fd| fd.as_raw_fd());
+    // pre_exec renumbers onto fds 3 (start-up socket) and 2 (log pipe); a
+    // stats fd with either number would be overwritten before exec.
+    #[cfg(not(feature = "testing"))]
+    if let Some(fd @ (2 | 3)) = stats_write_raw {
+        anyhow::bail!("stats pipe write end is fd {fd}, which the worker's stdio setup overwrites");
+    }
 
     // Create the supervisor-worker communication socket pair
     let (supervisor_sock, worker_sock) = UnixStream::pair()?;
 
-    // Keep worker_sock alive as FD 3 for the child process
-    let worker_sock_std = worker_sock.into_std()?;
-    let worker_fd = worker_sock_std.into_raw_fd();
+    // The child gets worker_sock as FD 3; the parent closes its copy after spawn.
+    let worker_sock_owned: std::os::fd::OwnedFd = worker_sock.into_std()?.into();
+    let worker_fd = worker_sock_owned.as_raw_fd();
 
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -211,14 +217,8 @@ pub async fn spawn_data_plane_worker(
 
     // Pass stats pipe FD via environment variable
     #[cfg(not(feature = "testing"))]
-    if let Some(ref write_fd) = stats_write_fd {
-        use nix::fcntl::{fcntl, FcntlArg, FdFlag};
-        use std::os::fd::AsFd;
-        command.env("MCR_STATS_PIPE_FD", write_fd.as_raw_fd().to_string());
-        let flags = fcntl(write_fd.as_fd(), FcntlArg::F_GETFD)?;
-        let mut fd_flags = FdFlag::from_bits_truncate(flags);
-        fd_flags.remove(FdFlag::FD_CLOEXEC);
-        fcntl(write_fd.as_fd(), FcntlArg::F_SETFD(fd_flags))?;
+    if let Some(write_fd) = stats_write_raw {
+        command.env("MCR_STATS_PIPE_FD", write_fd.to_string());
     }
 
     // Ensure worker_sock becomes FD 3 in the child, and redirect stderr to pipe.
@@ -256,11 +256,22 @@ pub async fn spawn_data_plane_worker(
                 }
             }
 
+            // The stats write end is passed by number, so it must survive
+            // exec. Cleared here, in the child only, so that no other worker
+            // spawned while this fd is open inherits it.
+            #[cfg(not(feature = "testing"))]
+            if let Some(write_fd) = stats_write_raw {
+                if libc::fcntl(write_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+
             Ok(())
         });
     }
 
     let child = command.spawn()?;
+    drop(worker_sock_owned);
 
     // Close write ends in parent by dropping the OwnedFds.
     // Read ends are kept for log/stats consumption.
@@ -1002,10 +1013,8 @@ impl WorkerManager {
     ) -> Result<()> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let dup_fd_owned = nix::unistd::dup(pipe_fd)?;
-        let dup_fd = dup_fd_owned.into_raw_fd();
-
-        let std_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+        // try_clone dups close-on-exec, so later workers do not inherit it.
+        let std_file = std::fs::File::from(pipe_fd.try_clone()?);
         let tokio_file = tokio::fs::File::from_std(std_file);
         let reader = BufReader::new(tokio_file);
         let mut lines = reader.lines();
@@ -1029,10 +1038,8 @@ impl WorkerManager {
     ) -> Result<()> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let dup_fd_owned = nix::unistd::dup(pipe_fd)?;
-        let dup_fd = dup_fd_owned.into_raw_fd();
-
-        let std_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+        // try_clone dups close-on-exec, so later workers do not inherit it.
+        let std_file = std::fs::File::from(pipe_fd.try_clone()?);
         let tokio_file = tokio::fs::File::from_std(std_file);
         let reader = BufReader::new(tokio_file);
         let mut lines = reader.lines();

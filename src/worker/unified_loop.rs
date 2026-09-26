@@ -1058,15 +1058,28 @@ impl UnifiedDataPlane {
 
             // Resubmit command read
             self.submit_command_read()?;
-        } else if result == 0 {
-            self.logger
-                .debug(Facility::DataPlane, "Command stream closed");
-            self.shutdown_requested = true;
         } else {
-            self.logger.error(
-                Facility::DataPlane,
-                &format!("Command read error: errno={}", -result),
-            );
+            match -result {
+                libc::EAGAIN | libc::EINTR => self.submit_command_read()?,
+                // EOF, or ECONNRESET when the supervisor's end closed with
+                // replies still unread in its receive queue. Either way no
+                // command will ever reach this worker again.
+                0 | libc::ECONNRESET | libc::EPIPE | libc::ENOTCONN => {
+                    self.logger.info(
+                        Facility::DataPlane,
+                        &format!("Command stream closed (result={result}), shutting down"),
+                    );
+                    self.shutdown_requested = true;
+                }
+                // Exit non-zero: the supervisor treats a zero exit as graceful
+                // and respawns at once, which would loop on a persistent error.
+                errno => {
+                    return Err(anyhow::anyhow!(
+                        "Command read failed: {}",
+                        std::io::Error::from_raw_os_error(errno)
+                    ));
+                }
+            }
         }
 
         Ok(())
@@ -3875,6 +3888,57 @@ mod tests {
         assert!(dp.send_queue.is_empty());
         assert!(dp.in_flight_sends.is_empty());
         assert_eq!(dp.stats.packets_received, 0);
+    }
+
+    // === Command-stream read completions ===
+    //
+    // A read on a Unix stream socket returns -ECONNRESET, not 0, when the
+    // peer closed with data still unread in its own receive queue
+    // (net/unix/af_unix.c, unix_release_sock). The supervisor leaves some
+    // worker replies unread, so its death can reach the worker as a reset.
+
+    /// Given a -ECONNRESET command read, the worker requests shutdown and
+    /// does not resubmit the read.
+    #[test]
+    fn test_command_read_reset_requests_shutdown() {
+        let (mut dp, _supervisor) = create_test_data_plane();
+        dp.handle_command_completion(-libc::ECONNRESET)
+            .expect("a reset command stream is a shutdown, not an error");
+        assert!(dp.shutdown_requested);
+        assert_eq!(dp.ring.submission().len(), 0);
+    }
+
+    /// Given a 0-byte command read (EOF), the worker requests shutdown and
+    /// does not resubmit the read, which would complete at once with 0 again
+    /// and spin.
+    #[test]
+    fn test_command_read_eof_requests_shutdown() {
+        let (mut dp, _supervisor) = create_test_data_plane();
+        dp.handle_command_completion(0).unwrap();
+        assert!(dp.shutdown_requested);
+        assert_eq!(dp.ring.submission().len(), 0);
+    }
+
+    /// Given a -EAGAIN command read, the worker resubmits the read and
+    /// keeps running.
+    #[test]
+    fn test_command_read_eagain_resubmits() {
+        let (mut dp, _supervisor) = create_test_data_plane();
+        // The constructor submitted the initial read, so the SQ is empty.
+        assert_eq!(dp.ring.submission().len(), 0);
+        dp.handle_command_completion(-libc::EAGAIN).unwrap();
+        assert!(!dp.shutdown_requested);
+        assert_eq!(dp.ring.submission().len(), 1);
+    }
+
+    /// Given a command read failing with an errno that is neither transient
+    /// nor a closed peer (-EINVAL), the completion handler returns an error,
+    /// so the worker exits non-zero instead of exiting as if shut down.
+    #[test]
+    fn test_command_read_unexpected_errno_is_an_error() {
+        let (mut dp, _supervisor) = create_test_data_plane();
+        assert!(dp.handle_command_completion(-libc::EINVAL).is_err());
+        assert!(!dp.shutdown_requested);
     }
 
     // === Pure Function Tests: build_forward_frame ===

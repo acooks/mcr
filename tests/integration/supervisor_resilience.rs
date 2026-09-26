@@ -12,20 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
-use crate::common::{ControlClient, McrInstance, NetworkNamespace, VethPair};
-
-/// Helper to check if a process is running (not a zombie)
-fn is_process_running(pid: u32) -> bool {
-    // Check /proc/{pid}/stat exists and process is not a zombie
-    let stat_path = format!("/proc/{}/stat", pid);
-    if let Ok(stat) = std::fs::read_to_string(&stat_path) {
-        // Second field is state: R=running, S=sleeping, Z=zombie, etc.
-        // A zombie process is dead but waiting to be reaped
-        !stat.contains(") Z")
-    } else {
-        false
-    }
-}
+use crate::common::{is_process_running, ControlClient, McrInstance, NetworkNamespace, VethPair};
 
 /// Helper to forcibly kill a worker process by PID and wait for it to die
 async fn kill_worker(pid: u32) -> Result<()> {
@@ -1180,4 +1167,83 @@ async fn test_input_by_altname_down_then_delete_recovers() -> Result<()> {
     sleep(RB_SETTLE).await;
     let got = trial("src", "sink", Flow::Unicast, 2_000)?;
     rig.expect_one_respawn(got, pid0).await
+}
+
+/// Number of sockets the process holds, from /proc/<pid>/fd.
+fn socket_fd_count(pid: u32) -> Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        if let Ok(target) = std::fs::read_link(entry?.path()) {
+            if target.to_string_lossy().starts_with("socket:") {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Given one data-plane worker killed and restarted 5 times, the
+/// supervisor's socket count does not grow with the restarts.
+///
+/// Each spawn creates two socket pairs whose worker ends are handed to the
+/// worker: the start-up socket (the worker's fd 3) and the command stream
+/// (passed over the start-up socket). The supervisor must close its copies
+/// of those ends, or it leaks two sockets per spawn and keeps each
+/// worker's command stream open from both sides.
+#[tokio::test]
+async fn test_worker_restarts_do_not_leak_supervisor_sockets() -> Result<()> {
+    require_root!();
+    const RESTARTS: usize = 5;
+
+    let mcr = McrInstance::builder()
+        .num_workers(1)
+        .start_async()
+        .await
+        .context("Failed to start supervisor")?;
+    let client = ControlClient::new(mcr.control_socket());
+    sleep(Duration::from_millis(500)).await;
+
+    client
+        .add_rule_with_name(
+            "fd-leak-rule".to_string(),
+            None,
+            "lo".to_string(),
+            "239.0.0.1".parse()?,
+            5000,
+            vec![],
+        )
+        .await?;
+
+    // Waits for a running data-plane worker other than `old`.
+    async fn running_worker(client: &ControlClient<'_>, old: Option<u32>) -> Result<u32> {
+        for _ in 0..200 {
+            if let Ok(workers) = client.list_workers().await {
+                if let Some(w) = workers.iter().find(|w| {
+                    w.worker_type == "DataPlane" && Some(w.pid) != old && is_process_running(w.pid)
+                }) {
+                    return Ok(w.pid);
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("no running data-plane worker (previous {old:?})")
+    }
+
+    let mut pid = running_worker(&client, None).await?;
+    sleep(Duration::from_millis(500)).await;
+    let before = socket_fd_count(mcr.pid())?;
+
+    for _ in 0..RESTARTS {
+        kill_worker(pid).await?;
+        pid = running_worker(&client, Some(pid)).await?;
+    }
+    sleep(Duration::from_millis(500)).await;
+    let after = socket_fd_count(mcr.pid())?;
+
+    println!("[TEST] supervisor sockets: {before} before, {after} after {RESTARTS} restarts");
+    assert!(
+        after < before + RESTARTS,
+        "supervisor sockets grew from {before} to {after} over {RESTARTS} worker restarts"
+    );
+    Ok(())
 }
