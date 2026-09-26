@@ -1143,11 +1143,6 @@ impl UnifiedDataPlane {
         // Parse packet and lookup rule(s) - populates self.targets for fan-out support
         self.process_received_packet(&buffer[..bytes_received])?;
 
-        // Also drive periodic stats from the receive path: a worker whose rules
-        // never send (decap-only, drop/count rules) would otherwise never log
-        // [STATS] at all. maybe_push_stats rate-limits itself.
-        self.maybe_push_stats();
-
         if !self.targets.is_empty() {
             // Extract payload once and wrap in Arc for zero-copy sharing across
             // outputs. All targets WITHOUT an override share one offset/len (from
@@ -1187,6 +1182,12 @@ impl UnifiedDataPlane {
                 });
             }
         }
+
+        // Also drive periodic stats from the receive path: a worker whose rules
+        // never send (decap-only, drop/count rules) would otherwise never log
+        // [STATS] at all. After the match is counted, so a snapshot includes
+        // the packet that triggered it. maybe_push_stats rate-limits itself.
+        self.maybe_push_stats();
 
         // Return buffer to pool (will be resubmitted in main loop)
         self.recv_buffers.push(buffer);

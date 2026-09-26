@@ -400,6 +400,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// ESP packets [`layerless_esp_stats`] injects: a burst of five, then one
+/// more after the stats interval.
+const INJECTED: u64 = 6;
+
 /// **End-to-end relay proof.** Spawn the real `mcrd` binary with an ESP
 /// `Forward` rule whose input interface is a layerless ARPHRD_NONE TUN, inject ESP
 /// as inbound, and confirm the relay *matches* it. This drives the production
@@ -407,13 +411,50 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// real supervisor-passed socket, in the exact runtime condition mcrd hits (net
 /// namespace entered, host mount namespace retained → sysfs stale).
 ///
-/// `matched >= 1` is the discriminator: with the fix the captured ESP parses at
-/// offset 0 and matches the rule; pre-fix (sysfs detection → offset 14) the
-/// packet is captured (`recv >= 1`) but never matches (`matched == 0`).
+/// `matched == rx` is the discriminator: with the fix every captured ESP
+/// packet parses at offset 0 and matches the rule; pre-fix (sysfs detection →
+/// offset 14) the packets are captured but never match (`matched == 0`). It
+/// also fails if a receive-path [STATS] snapshot is taken before the match is
+/// counted (`matched == rx - 1`).
 #[tokio::test]
 async fn mcrd_relays_esp_captured_on_layerless_bearer() {
     require_root!();
 
+    // The output group/port are placeholders that Forward egress does not use
+    // (it re-emits the original frame); a non-zero output port is required
+    // only to satisfy config validation.
+    let (rx, matched) = layerless_esp_stats(
+        r#"outputs: [{ interface: "mcrout0", group: "239.0.0.2", port: 6000 }],
+                egress: "forward""#,
+    )
+    .await;
+
+    assert_eq!(rx, INJECTED, "every injected ESP packet must be captured");
+    assert_eq!(
+        matched, rx,
+        "every captured ESP packet must parse at offset 0 and match the ESP rule: \
+         rx>0 with matched=0 is exactly the pre-fix sysfs-detection failure — the \
+         parser skipped a 14-byte Ethernet header the layerless interface does not have"
+    );
+}
+
+/// A worker whose rule never sends still reports what it captured. With no
+/// outputs nothing completes a send, so the receive path is the only place
+/// that pushes [STATS]; without that push this worker writes no line at all.
+#[tokio::test]
+async fn a_worker_that_never_sends_still_reports_its_captures() {
+    require_root!();
+
+    let (rx, _) = layerless_esp_stats("outputs: []").await;
+
+    assert_eq!(rx, INJECTED, "every injected ESP packet must be counted");
+}
+
+/// Run mcrd with one ESP rule on a layerless TUN `mcrtun0` (the rule's
+/// `outputs`/`egress` fields are `rule_tail`), inject [`INJECTED`] ESP packets
+/// as inbound, and return `(rx, matched)` from the TUN worker's last [STATS]
+/// line. Panics if that worker wrote none.
+async fn layerless_esp_stats(rule_tail: &str) -> (u64, u64) {
     let _ns = NetworkNamespace::enter().expect("enter netns");
     run_cmd(&["link", "set", "lo", "up"]);
 
@@ -428,31 +469,29 @@ async fn mcrd_relays_esp_captured_on_layerless_bearer() {
     );
 
     // Output interface: a veth with a real MAC so Forward egress has somewhere to
-    // send. The assertion below is on `matched`, which precedes egress, so the
-    // test holds even if egress itself is lossy.
+    // send. The assertions are on `matched`, which precedes egress, so they
+    // hold even if egress itself is lossy.
     let veth = VethPair::create("mcrout0", "mcrout1")
         .await
         .expect("create veth");
     veth.up().await.expect("veth up");
 
-    // ESP Forward rule. For ESP the relay keys the lookup on the packet's
-    // destination IP, so the input `group` must equal the injected packet's dst
-    // (10.0.0.2). The output group/port are placeholders that Forward egress
-    // does not use (it re-emits the original frame); a non-zero output port is
-    // required only to satisfy config validation.
-    let config = r#"{
+    // For ESP the relay keys the lookup on the packet's destination IP, so the
+    // input `group` must equal the injected packet's dst (10.0.0.2).
+    let config = format!(
+        r#"{{
         rules: [
-            {
+            {{
                 name: "esp-relay",
-                input: { interface: "mcrtun0", group: "10.0.0.2", port: 0, protocol: "esp" },
-                outputs: [{ interface: "mcrout0", group: "239.0.0.2", port: 6000 }],
-                egress: "forward"
-            }
+                input: {{ interface: "mcrtun0", group: "10.0.0.2", port: 0, protocol: "esp" }},
+                {rule_tail}
+            }}
         ]
-    }"#;
+    }}"#
+    );
 
     let mcr = McrInstance::builder()
-        .config_content(config)
+        .config_content(&config)
         .num_workers(1)
         .env("MCR_STATS_INTERVAL_MS", "100")
         .start_async()
@@ -473,43 +512,40 @@ async fn mcrd_relays_esp_captured_on_layerless_bearer() {
     }
     assert!(ready, "mcrd worker for {in_if} never came up");
 
-    // Inject several ESP packets as inbound on the layerless interface.
+    // A worker pushes [STATS] from its receive and send paths, at most once
+    // per stats interval (100 ms), so a burst inside one interval leaves only
+    // its first packet in a snapshot. One more packet after the interval has
+    // passed pushes a snapshot from the receive path that counts all of them.
     let pkt = build_ipv4_esp(0xDEAD_BEEF);
-    for _ in 0..5 {
+    for _ in 0..INJECTED - 1 {
         inject(tun.as_raw_fd(), &pkt);
     }
-
-    // Let the worker drain and flush a stats interval (100 ms) several times over.
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    inject(tun.as_raw_fd(), &pkt);
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let log = std::fs::read_to_string(mcr.log_path()).expect("read mcrd log");
-    let (rx, matched) = last_worker_stats(&log).unwrap_or_else(|| {
+    let (rx, matched) = last_worker_stats(&log, in_if).unwrap_or_else(|| {
         panic!(
-            "no worker `[STATS] ... rx=N ... matched=N` line in mcrd log; tail:\n{}",
+            "no `[STATS] if={in_if} ... rx=N ... matched=N` line in mcrd log; tail:\n{}",
             log.lines().rev().take(15).collect::<Vec<_>>().join("\n")
         )
     });
     eprintln!("mcrd worker stats: rx={rx} matched={matched}");
-
-    assert!(
-        rx >= 1,
-        "ESP must be captured on the layerless interface (rx={rx})"
-    );
-    assert!(
-        matched >= 1,
-        "captured ESP must parse at offset 0 and match the ESP rule (rx={rx}, \
-         matched={matched}): rx>0 with matched=0 is exactly the pre-fix \
-         sysfs-detection failure — the parser skipped a 14-byte Ethernet header \
-         the layerless interface does not have"
-    );
+    (rx, matched)
 }
 
-/// Extract `(rx, matched)` from the last worker `[STATS] … rx=N … matched=N`
-/// line in an mcrd log. `\bmatched` does not match the `matched` inside
-/// `not_matched` (the underscore is a word char, so there is no boundary), so
-/// the capture is the standalone cumulative `matched` counter.
-fn last_worker_stats(log: &str) -> Option<(u64, u64)> {
-    let re = regex::Regex::new(r"\[STATS\].*?\brx=(\d+).*?\bmatched=(\d+)").ok()?;
+/// Extract `(rx, matched)` from the last `[STATS] if=<iface> … rx=N …
+/// matched=N` line the worker on `iface` wrote to an mcrd log. Every worker
+/// writes [STATS], an output-only one too. `\bmatched` does not match the
+/// `matched` inside `not_matched` (the underscore is a word char, so there is
+/// no boundary), so the capture is the standalone cumulative `matched` counter.
+fn last_worker_stats(log: &str, iface: &str) -> Option<(u64, u64)> {
+    let re = regex::Regex::new(&format!(
+        r"\[STATS\] if={} .*?\brx=(\d+).*?\bmatched=(\d+)",
+        regex::escape(iface)
+    ))
+    .ok()?;
     log.lines().rev().find_map(|line| {
         let c = re.captures(line)?;
         Some((c[1].parse().ok()?, c[2].parse().ok()?))
