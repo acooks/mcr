@@ -354,6 +354,9 @@ pub struct UnifiedDataPlane {
     logger: Logger,
     start_time: Instant,
     last_stats_time: Instant,
+    /// The counters as last pushed; while `stats` differs, the loop's wait
+    /// is bounded so a worker that falls quiet still reports them.
+    pushed_stats: UnifiedStats,
 
     // Stats pipe for reporting to supervisor (FD 4)
     stats_pipe: Option<std::fs::File>,
@@ -532,6 +535,7 @@ impl UnifiedDataPlane {
             logger,
             start_time: Instant::now(),
             last_stats_time: Instant::now(),
+            pushed_stats: UnifiedStats::default(),
             stats_pipe,
         };
 
@@ -831,10 +835,13 @@ impl UnifiedDataPlane {
             // CRITICAL: Submit all queued work AND wait for at least one completion
             // This is the ONLY place the loop blocks, preventing busy-spinning
             // The submit_and_wait(1) atomically submits SQ and waits for 1 CQE
-            match self.ring.submit_and_wait(1) {
+            match self.submit_and_wait_for_stats() {
                 Ok(_) => (),                                                 // At least one event ready
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue, // Interrupted
-                Err(e) => return Err(e.into()),                              // Real error
+                Err(e) if e.raw_os_error() == Some(libc::ETIME) => {
+                    self.maybe_push_stats(); // quiet since the last change
+                }
+                Err(e) => return Err(e.into()), // Real error
             }
         }
 
@@ -842,6 +849,26 @@ impl UnifiedDataPlane {
         self.flush_stats_to_pipe();
         self.print_final_stats();
         Ok(())
+    }
+
+    /// `submit_and_wait(1)`, but while there are counters not yet pushed,
+    /// give up (ETIME) when the stats interval is due: pushes otherwise ride
+    /// on packet events, so the last interval before traffic stops would
+    /// never reach the supervisor.
+    fn submit_and_wait_for_stats(&mut self) -> std::io::Result<usize> {
+        if self.config.stats_interval_ms == 0
+            || self.stats == self.pushed_stats
+            || !self.ring.params().is_feature_ext_arg()
+        {
+            return self.ring.submit_and_wait(1);
+        }
+        let interval = std::time::Duration::from_millis(self.config.stats_interval_ms);
+        let due = interval.saturating_sub(self.last_stats_time.elapsed());
+        // One extra millisecond so the push is due when the wait ends.
+        let wait = due + std::time::Duration::from_millis(1);
+        let ts = types::Timespec::from(wait);
+        let args = types::SubmitArgs::new().timespec(&ts);
+        self.ring.submitter().submit_with_args(1, &args)
     }
 
     /// Process all available completions
@@ -1351,6 +1378,7 @@ impl UnifiedDataPlane {
         }
         self.forward_esp_counts.clear();
 
+        self.pushed_stats = self.stats.clone();
         let report = crate::WorkerReport {
             flows: flow_stats,
             counters: self.stats.clone(),

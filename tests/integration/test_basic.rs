@@ -303,6 +303,66 @@ mod privileged {
         Ok(())
     }
 
+    /// Given a worker that receives a burst and then nothing at all, the
+    /// burst's counts still reach the supervisor within a stats interval.
+    /// IPv6 is off on both ends so no neighbour or listener traffic arrives
+    /// after the burst to carry the report.
+    #[tokio::test]
+    async fn test_worker_stats_report_after_traffic_stops() -> Result<()> {
+        require_root!();
+
+        let _ns = NetworkNamespace::enter()?;
+        _ns.enable_loopback().await?;
+        let veth = VethPair::create("veth0", "veth0p").await?;
+        for interface in ["veth0", "veth0p"] {
+            std::fs::write(
+                format!("/proc/sys/net/ipv6/conf/{interface}/disable_ipv6"),
+                "1",
+            )?;
+        }
+        veth.set_addr("veth0", "10.0.0.1/24")
+            .await?
+            .set_addr("veth0p", "10.0.0.2/24")
+            .await?
+            .up()
+            .await?;
+
+        let mut mcr = McrInstance::builder()
+            .interface("veth0p")
+            .core(0)
+            .env("MCR_STATS_INTERVAL_MS", "100")
+            .start()?;
+        mcr.add_rule("239.1.1.1:5001", vec!["239.2.2.2:5002:lo"])?;
+        thread::sleep(Duration::from_millis(500));
+
+        // Seven datagrams 10 ms apart: the burst ends inside one interval.
+        crate::common::traffic::send_packets_with_options(
+            "10.0.0.1",
+            "239.9.9.9",
+            5009,
+            7,
+            100,
+            100,
+        )?;
+        thread::sleep(Duration::from_secs(1));
+
+        let client = crate::common::ControlClient::new(mcr.control_socket());
+        let rows = match client
+            .send_command(multicast_relay::SupervisorCommand::GetWorkerStats)
+            .await?
+        {
+            multicast_relay::Response::WorkerStats(rows) => rows,
+            other => anyhow::bail!("unexpected response: {:?}", other),
+        };
+        let counters = &rows
+            .iter()
+            .find(|r| r.interface.as_deref() == Some("veth0p"))
+            .expect("no worker row for veth0p")
+            .counters;
+        assert_eq!(counters.rules_not_matched, 7);
+        Ok(())
+    }
+
     /// Given traffic that matched a rule, traffic that matched none, and
     /// fragments, `GetWorkerStats` reports each in its own counter for the
     /// input interface's worker. A flow row appears only for relayed traffic,
