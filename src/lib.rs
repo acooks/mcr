@@ -165,6 +165,24 @@ pub enum WorkerStatus {
     Restarting { backoff_ms: u64 },
 }
 
+/// A data plane worker's packet counters since it started.
+pub type WorkerCounters = worker::unified_loop::UnifiedStats;
+
+/// What a data plane worker sends on its stats pipe each reporting interval.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WorkerReport {
+    pub flows: Vec<FlowStats>,
+    pub counters: WorkerCounters,
+}
+
+/// One worker's counters as of its latest report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkerStats {
+    pub pid: u32,
+    pub interface: Option<String>,
+    pub counters: WorkerCounters,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct WorkerInfo {
     pub pid: u32,
@@ -366,6 +384,8 @@ pub enum SupervisorCommand {
     },
     ListRules,
     GetStats,
+    /// Each worker's packet counters: received, matched, filtered, dropped
+    GetWorkerStats,
     ListWorkers,
     /// Health check - returns OK if supervisor is ready to process traffic
     Ping,
@@ -515,6 +535,7 @@ pub enum Response {
     Error(String),
     Rules(Vec<ForwardingRule>),
     Stats(Vec<FlowStats>),
+    WorkerStats(Vec<WorkerStats>),
     Workers(Vec<WorkerInfo>),
     LogLevels {
         global: logging::Severity,

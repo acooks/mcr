@@ -373,6 +373,7 @@ mcrctl remove --rule-id <id>
 mcrctl list              # List all rules
 mcrctl list-workers      # List worker processes
 mcrctl stats             # Get forwarding statistics
+mcrctl worker-stats      # Get each worker's packet counters
 mcrctl ping              # Health check
 mcrctl remove --rule-id <id>  # Remove a rule
 ```
@@ -386,6 +387,8 @@ mcrctl stats
 Returns JSON with per-flow metrics: `packets_relayed`, `bytes_relayed`, `packets_per_second`, `bits_per_second`.
 
 Statistics are aggregated across all workers and reported every 10,000 packets.
+
+A flow appears in `stats` only once a packet of it has been relayed, so an empty result cannot tell "nothing arrived" from "arrived and dropped". `mcrctl worker-stats` returns each worker's counters as of its latest report: `packets_received`, `rules_matched`, `rules_not_matched`, `packets_filtered`, `fragments_dropped`, `rules_default_dropped`, `ttl_expired_dropped`, `buffer_pool_exhaustion`, the error counters and the encap/decap set. A worker that has not reported yet has no row.
 
 ### 5.5. Log Levels
 

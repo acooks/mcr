@@ -176,7 +176,8 @@ impl Default for UnifiedConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct UnifiedStats {
     pub packets_received: u64,
     pub packets_sent: u64,
@@ -1350,8 +1351,12 @@ impl UnifiedDataPlane {
         }
         self.forward_esp_counts.clear();
 
+        let report = crate::WorkerReport {
+            flows: flow_stats,
+            counters: self.stats.clone(),
+        };
         if let Some(ref mut pipe) = self.stats_pipe {
-            if let Ok(json) = serde_json::to_string(&flow_stats) {
+            if let Ok(json) = serde_json::to_string(&report) {
                 use std::io::Write;
                 let write_result = writeln!(pipe, "{}", json);
                 let flush_result = pipe.flush();
@@ -2317,9 +2322,12 @@ impl UnifiedDataPlane {
     /// reporting interval hasn't elapsed yet.
     fn flush_stats_to_pipe(&mut self) {
         // Get flow stats first to avoid borrow conflict with stats_pipe
-        let flow_stats = self.get_flow_stats();
+        let report = crate::WorkerReport {
+            flows: self.get_flow_stats(),
+            counters: self.stats.clone(),
+        };
         if let Some(ref mut pipe) = self.stats_pipe {
-            if let Ok(json) = serde_json::to_string(&flow_stats) {
+            if let Ok(json) = serde_json::to_string(&report) {
                 use std::io::Write;
                 // Best-effort write - don't block shutdown on pipe errors
                 let _ = writeln!(pipe, "{}", json);

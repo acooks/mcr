@@ -302,4 +302,57 @@ mod privileged {
         assert_eq!(stats.ingress.matched, 0);
         Ok(())
     }
+
+    /// Given traffic that matched a rule, traffic that matched none, and
+    /// fragments, `GetWorkerStats` reports each in its own counter for the
+    /// input interface's worker. A flow row appears only for relayed traffic,
+    /// so `GetStats` alone cannot tell the latter two from silence.
+    #[tokio::test]
+    async fn test_worker_stats_separate_matched_unmatched_and_fragments() -> Result<()> {
+        require_root!();
+
+        let _ns = NetworkNamespace::enter()?;
+        _ns.enable_loopback().await?;
+
+        let _veth = VethPair::create("veth0", "veth0p")
+            .await?
+            .set_addr("veth0", "10.0.0.1/24")
+            .await?
+            .set_addr("veth0p", "10.0.0.2/24")
+            .await?
+            .up()
+            .await?;
+
+        let mut mcr = McrInstance::builder()
+            .interface("veth0p")
+            .core(0)
+            .env("MCR_STATS_INTERVAL_MS", "100")
+            .start()?;
+        mcr.add_rule("239.1.1.1:5001", vec!["239.2.2.2:5002:lo"])?;
+
+        use crate::common::traffic::send_packets_with_options as send;
+        send("10.0.0.1", "239.1.1.1", 5001, 20, 100, 100)?; // matches the rule
+        send("10.0.0.1", "239.9.9.9", 5009, 7, 100, 100)?; // matches no rule
+        send("10.0.0.1", "239.1.1.1", 5001, 2, 3000, 100)?; // 3 fragments each
+        thread::sleep(Duration::from_secs(2));
+
+        let client = crate::common::ControlClient::new(mcr.control_socket());
+        let rows = match client
+            .send_command(multicast_relay::SupervisorCommand::GetWorkerStats)
+            .await?
+        {
+            multicast_relay::Response::WorkerStats(rows) => rows,
+            other => anyhow::bail!("unexpected response: {:?}", other),
+        };
+        let counters = &rows
+            .iter()
+            .find(|r| r.interface.as_deref() == Some("veth0p"))
+            .expect("no worker row for veth0p")
+            .counters;
+
+        assert_eq!(counters.rules_matched, 20);
+        assert_eq!(counters.rules_not_matched, 7);
+        assert_eq!(counters.fragments_dropped, 6);
+        Ok(())
+    }
 }

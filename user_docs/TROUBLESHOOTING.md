@@ -228,9 +228,11 @@ For consistent latency, pin MCR to specific CPU cores using taskset or the syste
 # Check active rules
 mcrctl list
 
-# Check if traffic is arriving
-mcrctl stats
+# Check if traffic is arriving, and whether it matched a rule
+mcrctl worker-stats
 ```
+
+`packets_received` 0 means nothing arrived on the input interface. `rules_not_matched` rising means it arrived and matched no rule. `fragments_dropped` rising means the datagrams are larger than the input link's MTU; MCR does not relay fragments.
 
 **Common causes:**
 

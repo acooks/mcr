@@ -60,6 +60,8 @@ pub enum CliCommand {
     ListRules,
     /// Get statistics from the supervisor
     Stats,
+    /// Get each worker's packet counters: received, matched, filtered, dropped
+    WorkerStats,
     /// List all worker processes
     ListWorkers,
     /// Health check - test if supervisor is ready
@@ -437,6 +439,7 @@ pub fn build_command(cli_command: CliCommand) -> Result<multicast_relay::Supervi
         CliCommand::List => multicast_relay::SupervisorCommand::ListRules,
         CliCommand::ListRules => multicast_relay::SupervisorCommand::ListRules,
         CliCommand::Stats => multicast_relay::SupervisorCommand::GetStats,
+        CliCommand::WorkerStats => multicast_relay::SupervisorCommand::GetWorkerStats,
         CliCommand::ListWorkers => multicast_relay::SupervisorCommand::ListWorkers,
         CliCommand::Ping => multicast_relay::SupervisorCommand::Ping,
         CliCommand::LogLevel { action } => match action {

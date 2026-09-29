@@ -97,7 +97,7 @@ pub fn handle_supervisor_command(
     facility_min_levels: &std::sync::RwLock<
         HashMap<crate::logging::Facility, crate::logging::Severity>,
     >,
-    worker_stats: &Mutex<HashMap<u32, Vec<crate::FlowStats>>>,
+    worker_stats: &Mutex<HashMap<u32, crate::WorkerReport>>,
     startup_config_path: Option<&PathBuf>,
     startup_config: Option<&crate::Config>,
 ) -> (crate::Response, CommandAction) {
@@ -108,6 +108,23 @@ pub fn handle_supervisor_command(
         SupervisorCommand::ListWorkers => {
             let workers = worker_map.lock().unwrap().values().cloned().collect();
             (Response::Workers(workers), CommandAction::None)
+        }
+
+        SupervisorCommand::GetWorkerStats => {
+            // A worker that has not reported yet has no row.
+            let workers = worker_map.lock().unwrap();
+            let mut rows: Vec<crate::WorkerStats> = worker_stats
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(pid, report)| crate::WorkerStats {
+                    pid: *pid,
+                    interface: workers.get(pid).and_then(|w| w.interface.clone()),
+                    counters: report.counters.clone(),
+                })
+                .collect();
+            rows.sort_by_key(|r| r.pid);
+            (Response::WorkerStats(rows), CommandAction::None)
         }
 
         SupervisorCommand::AddRule {
@@ -545,8 +562,8 @@ pub fn handle_supervisor_command(
                 StdHashMap::new();
 
             // Aggregate stats from all workers
-            for stats_vec in worker_stats_locked.values() {
-                for stat in stats_vec {
+            for report in worker_stats_locked.values() {
+                for stat in &report.flows {
                     let key = (stat.input_group, stat.input_port);
                     aggregated
                         .entry(key)
@@ -1269,14 +1286,20 @@ mod tests {
             bits_per_second: 2400000.0,
         };
 
-        worker_stats
-            .lock()
-            .unwrap()
-            .insert(1, vec![flow_stats_1.clone()]);
-        worker_stats
-            .lock()
-            .unwrap()
-            .insert(2, vec![flow_stats_2.clone()]);
+        worker_stats.lock().unwrap().insert(
+            1,
+            crate::WorkerReport {
+                flows: vec![flow_stats_1.clone()],
+                ..Default::default()
+            },
+        );
+        worker_stats.lock().unwrap().insert(
+            2,
+            crate::WorkerReport {
+                flows: vec![flow_stats_2.clone()],
+                ..Default::default()
+            },
+        );
 
         let (response, _action) = handle_supervisor_command(
             crate::SupervisorCommand::GetStats,

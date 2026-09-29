@@ -94,7 +94,7 @@ pub(super) struct WorkerManager {
     // Worker state
     pub(super) workers: HashMap<u32, Worker>,
     pub(super) backoff_counters: HashMap<(String, u32), u64>,
-    pub(super) worker_stats: Arc<Mutex<HashMap<u32, Vec<crate::FlowStats>>>>,
+    pub(super) worker_stats: Arc<Mutex<HashMap<u32, crate::WorkerReport>>>,
 
     /// Tracks workers currently being restarted (interface, core_id) -> backoff_ms
     pub(super) restarting: HashMap<(String, u32), u64>,
@@ -1063,7 +1063,7 @@ impl WorkerManager {
 
         tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                match serde_json::from_str::<Vec<crate::FlowStats>>(&line) {
+                match serde_json::from_str::<crate::WorkerReport>(&line) {
                     Ok(stats) => {
                         worker_stats.lock().unwrap().insert(worker_pid, stats);
                     }
