@@ -309,8 +309,10 @@ pub struct UnifiedDataPlane {
     // rule COEXISTS with the normal ESP relay rule for the same capture tuple
     // (a node at an NBMA boundary forwards the group natively AND wraps copies for
     // unicast-only neighbours), so both must fire for one packet — a shared
-    // map would clobber one with the other.
-    encap_rules: HashMap<RuleKey, ForwardingRule>,
+    // map would clobber one with the other. Several encap rules can share a
+    // key (the same flow wrapped toward different interfaces); every one
+    // wraps, so each key holds a list.
+    encap_rules: HashMap<RuleKey, Vec<ForwardingRule>>,
 
     // Cache interface name → MTU for the encap oversize guard. Interfaces
     // whose MTU cannot be read are cached as None (no limit enforced).
@@ -368,20 +370,20 @@ type RuleKey = (Option<Ipv4Addr>, Ipv4Addr, u8, u16);
 
 /// Six-tier rule lookup: source-specific before source-agnostic at each tier.
 ///
-/// Returns the matching rule, or None if no rule matches. Priority:
+/// Returns the matching entry, or None if no rule matches. Priority:
 /// 1. Source-specific exact:    (Some(src), dst, proto, port)
 /// 2. Source-agnostic exact:    (None, dst, proto, port)
 /// 3. Source-specific wildcard: (Some(src), dst, proto, 0)
 /// 4. Source-agnostic wildcard: (None, dst, proto, 0)
 /// 5. Source-specific default:  (Some(src), 0.0.0.0, proto, 0)
 /// 6. Source-agnostic default:  (None, 0.0.0.0, proto, 0)
-fn lookup_rule(
-    rules: &HashMap<RuleKey, ForwardingRule>,
+fn lookup_rule<V>(
+    rules: &HashMap<RuleKey, V>,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     protocol: u8,
     port: u16,
-) -> Option<&ForwardingRule> {
+) -> Option<&V> {
     let src = Some(src_ip);
     // Tier 1: exact match
     rules
@@ -581,7 +583,7 @@ impl UnifiedDataPlane {
         }
 
         if matches!(rule.egress, crate::EgressMode::Encap { .. }) {
-            self.encap_rules.insert(key, rule);
+            self.insert_encap_rule(key, rule);
         } else {
             let is_decap = matches!(rule.egress, crate::EgressMode::Decap);
             let port = rule.input_port;
@@ -672,24 +674,37 @@ impl UnifiedDataPlane {
             self.reconcile_decap_socket();
             return Ok(true);
         }
-        let encap_key = self
-            .encap_rules
-            .iter()
-            .find(|(_, rule)| rule.rule_id == rule_id)
-            .map(|(key, _)| *key);
-        match encap_key {
-            Some(key) => {
-                self.encap_rules.remove(&key);
-                Ok(true)
+        for (key, rules) in self.encap_rules.iter_mut() {
+            if let Some(i) = rules.iter().position(|rule| rule.rule_id == rule_id) {
+                rules.remove(i);
+                if rules.is_empty() {
+                    let key = *key;
+                    self.encap_rules.remove(&key);
+                }
+                return Ok(true);
             }
-            None => Ok(false),
+        }
+        Ok(false)
+    }
+
+    /// Add an encap rule beside any others with the same key; one with the
+    /// same id is replaced.
+    fn insert_encap_rule(&mut self, key: RuleKey, rule: ForwardingRule) {
+        let rules = self.encap_rules.entry(key).or_default();
+        match rules.iter_mut().find(|r| r.rule_id == rule.rule_id) {
+            Some(existing) => *existing = rule,
+            None => rules.push(rule),
         }
     }
 
     /// Rebuild the tap's BPF filter from the current rules, so the kernel
     /// copies only frames a rule can use (see `tap_filter`).
     fn refresh_tap_filter(&mut self) {
-        let prog = super::tap_filter::program(self.rules.values().chain(self.encap_rules.values()));
+        let prog = super::tap_filter::program(
+            self.rules
+                .values()
+                .chain(self.encap_rules.values().flatten()),
+        );
         if let Err(e) = super::tap_filter::attach(self.recv_socket.as_raw_fd(), &prog) {
             self.logger.warning(
                 Facility::DataPlane,
@@ -729,7 +744,7 @@ impl UnifiedDataPlane {
                 rule.input_port,
             );
             if matches!(rule.egress, crate::EgressMode::Encap { .. }) {
-                self.encap_rules.insert(key, rule);
+                self.insert_encap_rule(key, rule);
             } else {
                 self.rules.insert(key, rule);
             }
@@ -1608,13 +1623,13 @@ impl UnifiedDataPlane {
         // An encap rule COEXISTS with the normal ESP relay rule for
         // the same capture tuple (native forward + wrapped unicast copies),
         // so it is looked up independently and both fire for one packet.
-        let encap_rule = if protocol == 50 {
+        let encap_rules = if protocol == 50 {
             lookup_rule(&self.encap_rules, src_ip, dst_ip, protocol, port)
         } else {
             None
         };
 
-        if rule.is_none() && encap_rule.is_none() {
+        if rule.is_none() && encap_rules.is_none() {
             if self.config.track_stats {
                 self.stats.rules_not_matched += 1;
             }
@@ -1786,8 +1801,12 @@ impl UnifiedDataPlane {
             }
         }
 
-        // wrap: one shim-wrapped unicast UDP copy per encap output.
-        if let Some(er) = encap_rule {
+        // Encap: one shim-wrapped unicast UDP copy per output of each
+        // encap rule.
+        if encap_rules.is_some() && self.config.track_stats {
+            self.stats.encap_packets += 1;
+        }
+        for er in encap_rules.into_iter().flatten() {
             let crate::EgressMode::Encap { vni } = er.egress else {
                 unreachable!("encap_rules holds only Encap-mode rules");
             };
@@ -1811,9 +1830,6 @@ impl UnifiedDataPlane {
             buf.extend_from_slice(&packet_data[ip_off..ip_off + ip_total]);
             let shim_payload: Arc<[u8]> = Arc::from(buf);
 
-            if self.config.track_stats {
-                self.stats.encap_packets += 1;
-            }
             for output in &er.outputs {
                 // MTU guard: outer IP(20) + UDP(8) + shim + frame
                 // must fit the link — refuse (drop and count) rather than
@@ -4470,6 +4486,57 @@ mod tests {
                 "inner datagram verbatim"
             );
         }
+    }
+
+    /// Given two encap rules that match the same packets and wrap toward
+    /// different interfaces, each packet is wrapped toward both, however
+    /// the rules arrived (two adds, or a full sync in either order), and
+    /// removing one leaves the other. Both adds succeed and both rules are
+    /// listed, so each must act.
+    #[test]
+    fn encap_rules_with_the_same_match_all_wrap() {
+        let on = |id: &str, interface: &str| {
+            let mut rule = create_encap_rule(id, "239.0.0.42", 42, &[[10, 9, 0, 9]]);
+            rule.outputs[0].interface = interface.into();
+            rule
+        };
+        let wrapped_toward = |dp: &mut UnifiedDataPlane| {
+            dp.send_queue.clear();
+            let packet = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1]);
+            let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+            buffer[..packet.len()].copy_from_slice(&packet);
+            dp.in_flight_recvs.insert(RECV_BASE + 1, buffer);
+            dp.handle_recv_completion(RECV_BASE + 1, packet.len() as i32)
+                .unwrap();
+            let mut interfaces: Vec<String> = dp
+                .send_queue
+                .iter()
+                .map(|i| i.interface_name.to_string())
+                .collect();
+            interfaces.sort();
+            interfaces
+        };
+        let both = vec!["wg-a".to_string(), "wg-b".to_string()];
+
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(on("enc-a", "wg-a")).unwrap();
+        dp.add_rule(on("enc-b", "wg-b")).unwrap();
+        assert_eq!(wrapped_toward(&mut dp), both, "after two adds");
+
+        dp.sync_rules(vec![on("enc-a", "wg-a"), on("enc-b", "wg-b")])
+            .unwrap();
+        assert_eq!(wrapped_toward(&mut dp), both, "after a sync");
+        dp.sync_rules(vec![on("enc-b", "wg-b"), on("enc-a", "wg-a")])
+            .unwrap();
+        assert_eq!(wrapped_toward(&mut dp), both, "after a sync, other order");
+
+        // Re-adding a rule replaces it rather than doubling it.
+        dp.add_rule(on("enc-a", "wg-a")).unwrap();
+        assert_eq!(wrapped_toward(&mut dp), both, "after a re-add");
+
+        assert!(dp.remove_rule("enc-a").unwrap());
+        assert_eq!(wrapped_toward(&mut dp), vec!["wg-b".to_string()]);
+        assert_eq!(dp.stats.encap_packets, 5, "one per captured packet");
     }
 
     #[test]
