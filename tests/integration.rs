@@ -18,6 +18,9 @@ mod cli; // 3 tests: CLI smoke tests for supervisor and worker modes
 #[path = "integration/log_level_control.rs"]
 mod log_level_control; // 2 tests: IPC communication for log level control (command logic in unit tests)
 
+#[path = "integration/sync_ack.rs"]
+mod sync_ack; // Every SyncRules reply is read, so the worker's reply socket never fills (requires root)
+
 #[path = "integration/rule_management.rs"]
 mod rule_management; // 1 test: E2E rule propagation from supervisor to data plane workers
 

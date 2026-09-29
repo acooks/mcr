@@ -987,10 +987,11 @@ impl UnifiedDataPlane {
                             &format!("Synchronizing ruleset with {} rules", rules.len()),
                         );
 
+                        // Hashed over the rules as received, so the supervisor can
+                        // tell this reply from one to an earlier sync.
+                        let ruleset_hash = crate::compute_ruleset_hash(rules.iter());
                         match self.sync_rules(rules) {
                             Ok(()) => {
-                                // Log ruleset hash for drift detection
-                                let ruleset_hash = crate::compute_ruleset_hash(self.rules.values());
                                 self.logger.debug(
                                     Facility::DataPlane,
                                     &format!(

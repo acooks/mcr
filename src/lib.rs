@@ -1062,7 +1062,7 @@ pub enum WorkerResponse {
     SyncRulesAck {
         /// Number of rules now in the worker's ruleset
         rule_count: usize,
-        /// Hash of the ruleset for verification
+        /// `compute_ruleset_hash` over the `SyncRules` rules this answers
         ruleset_hash: u64,
     },
     /// Error response

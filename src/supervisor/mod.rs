@@ -59,6 +59,48 @@ where
 {
     std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
+
+/// How long the supervisor waits for a worker to answer `SyncRules`.
+const SYNC_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Send `rules` to one worker as `SyncRules` and read its reply.
+///
+/// The worker answers every `SyncRules` with one frame. A reply nobody reads
+/// stays queued on the socket, and once the queue fills the worker's send
+/// buffer the worker cannot answer at all, so every `SyncRules` goes through
+/// here. An ack for an earlier sync whose wait timed out is read and skipped:
+/// each ack carries the hash of the rules it answers.
+///
+/// Returns the worker's rule count.
+async fn sync_worker(
+    stream: &worker_manager::CmdStream,
+    rules: Vec<ForwardingRule>,
+    reply_timeout: Duration,
+) -> Result<usize> {
+    let expected = crate::compute_ruleset_hash(rules.iter());
+    let cmd: Bytes = serde_json::to_vec(&RelayCommand::SyncRules(rules))?.into();
+    let mut stream = stream.lock().await;
+    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
+    let exchange = async {
+        send_sink(&mut framed, cmd).await?;
+        loop {
+            let frame = next_stream(&mut framed)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("worker stream closed"))??;
+            match serde_json::from_slice::<WorkerResponse>(&frame)? {
+                WorkerResponse::SyncRulesAck {
+                    rule_count,
+                    ruleset_hash,
+                } if ruleset_hash == expected => return Ok(rule_count),
+                WorkerResponse::SyncRulesAck { .. } => continue,
+                WorkerResponse::Error { message } => anyhow::bail!(message),
+            }
+        }
+    };
+    tokio::time::timeout(reply_timeout, exchange)
+        .await
+        .map_err(|_| anyhow::anyhow!("no SyncRules reply within {:?}", reply_timeout))?
+}
 /// Protocol coordinator that manages the integration between
 /// protocol state machines and the supervisor's main loop
 pub struct ProtocolCoordinator {
@@ -323,82 +365,21 @@ async fn sync_rules_to_workers(
             continue;
         }
 
-        let sync_cmd = RelayCommand::SyncRules(interface_rules);
-        if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-            let worker_ack = {
-                let mut stream = ingress_stream.lock().await;
-                let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                if send_sink(&mut framed, cmd_bytes.into()).await.is_ok() {
-                    // Wait for ACK response with timeout
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        next_stream(&mut framed),
-                    )
-                    .await
-                    {
-                        Ok(Some(Ok(response_bytes))) => {
-                            match serde_json::from_slice::<WorkerResponse>(&response_bytes) {
-                                Ok(WorkerResponse::SyncRulesAck { rule_count, .. }) => {
-                                    log_debug!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!(
-                                            "Worker {} ACK: {} rules applied",
-                                            interface, rule_count
-                                        )
-                                    );
-                                    true
-                                }
-                                Ok(WorkerResponse::Error { message }) => {
-                                    log_warning!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Worker {} error: {}", interface, message)
-                                    );
-                                    false
-                                }
-                                Err(e) => {
-                                    log_warning!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Failed to parse worker response: {}", e)
-                                    );
-                                    false
-                                }
-                            }
-                        }
-                        Ok(Some(Err(e))) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("Worker {} read error: {}", interface, e)
-                            );
-                            false
-                        }
-                        Ok(None) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("Worker {} stream closed", interface)
-                            );
-                            false
-                        }
-                        Err(_) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("Worker {} ACK timeout", interface)
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            };
-
-            if worker_ack {
+        match sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await {
+            Ok(rule_count) => {
+                log_debug!(
+                    logger,
+                    Facility::Supervisor,
+                    &format!("Worker {} ACK: {} rules applied", interface, rule_count)
+                );
                 synced_to_any = true;
+            }
+            Err(e) => {
+                log_warning!(
+                    logger,
+                    Facility::Supervisor,
+                    &format!("Worker {} sync failed: {}", interface, e)
+                );
             }
         }
     }
@@ -1250,28 +1231,17 @@ async fn handle_client(
                         .cloned()
                         .collect();
 
-                    // Create interface-specific SyncRules command
-                    let interface_cmd = RelayCommand::SyncRules(interface_rules);
-                    let cmd_bytes: Bytes = match serde_json::to_vec(&interface_cmd) {
-                        Ok(bytes) => bytes.into(),
-                        Err(e) => {
-                            log_error!(
+                    let logger = logger.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
+                        {
+                            log_warning!(
                                 logger,
                                 Facility::Supervisor,
-                                &format!(
-                                    "Failed to serialize SyncRules for interface {}: {}",
-                                    interface, e
-                                )
+                                &format!("Worker {} sync failed: {}", interface, e)
                             );
-                            continue;
                         }
-                    };
-
-                    // Send to worker (Bytes::clone is cheap - Arc-based)
-                    tokio::spawn(async move {
-                        let mut stream = ingress_stream.lock().await;
-                        let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                        let _ = send_sink(&mut framed, cmd_bytes).await;
                     });
                 }
             } else {
@@ -1903,33 +1873,14 @@ pub async fn run(
                     .cloned()
                     .collect();
 
-                let sync_cmd = RelayCommand::SyncRules(interface_rules);
-                if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-                    let cmd_bytes: Bytes = cmd_bytes.into();
-                    let mut stream = ingress_stream.lock().await;
-                    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                    match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        send_sink(&mut framed, cmd_bytes),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            log_warning!(
-                                supervisor_logger,
-                                Facility::Supervisor,
-                                &format!("Initial sync send failed for {}: {}", interface, e)
-                            );
-                        }
-                        Err(_) => {
-                            log_warning!(
-                                supervisor_logger,
-                                Facility::Supervisor,
-                                &format!("Initial sync send timed out for {}", interface)
-                            );
-                        }
-                    }
+                if let Err(e) =
+                    sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
+                {
+                    log_warning!(
+                        supervisor_logger,
+                        Facility::Supervisor,
+                        &format!("Initial sync failed for {}: {}", interface, e)
+                    );
                 }
             }
         } else {
@@ -2203,12 +2154,12 @@ pub async fn run(
                                                 .filter(|r| r.input_interface == iface)
                                                 .cloned()
                                                 .collect();
-                                            let sync_cmd = RelayCommand::SyncRules(iface_rules);
-                                            if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-                                                let cmd_bytes: Bytes = cmd_bytes.into();
-                                                let mut stream = ingress_stream.lock().await;
-                                                let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                                                let _ = send_sink(&mut framed, cmd_bytes).await;
+                                            if let Err(e) = sync_worker(&ingress_stream, iface_rules, SYNC_REPLY_TIMEOUT).await {
+                                                log_warning!(
+                                                    logger,
+                                                    Facility::Supervisor,
+                                                    &format!("Worker {} sync after restart failed: {}", iface, e)
+                                                );
                                             }
                                         }
                                     }
@@ -2308,19 +2259,21 @@ pub async fn run(
                                                             .filter(|r| r.input_interface == iface)
                                                             .cloned()
                                                             .collect();
-                                                    let sync_cmd =
-                                                        RelayCommand::SyncRules(iface_rules);
-                                                    if let Ok(cmd_bytes) =
-                                                        serde_json::to_vec(&sync_cmd)
+                                                    if let Err(e) = sync_worker(
+                                                        &ingress_stream,
+                                                        iface_rules,
+                                                        SYNC_REPLY_TIMEOUT,
+                                                    )
+                                                    .await
                                                     {
-                                                        let cmd_bytes: Bytes = cmd_bytes.into();
-                                                        let mut stream =
-                                                            ingress_stream.lock().await;
-                                                        let mut framed = Framed::new(
-                                                            &mut *stream,
-                                                            LengthDelimitedCodec::new(),
+                                                        log_warning!(
+                                                            logger,
+                                                            Facility::Supervisor,
+                                                            &format!(
+                                                                "Worker {} sync after spawn failed: {}",
+                                                                iface, e
+                                                            )
                                                         );
-                                                        let _ = send_sink(&mut framed, cmd_bytes).await;
                                                     }
                                                 }
                                             }
@@ -2429,17 +2382,20 @@ pub async fn run(
                             )
                         );
 
-                        let sync_cmd = RelayCommand::SyncRules(interface_rules);
-                        if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-                            let cmd_bytes: Bytes = cmd_bytes.into();
-                            // Spawn send to avoid blocking the select! loop if a worker is slow
-                            tokio::spawn(async move {
-                                let mut stream = ingress_stream.lock().await;
-                                let mut framed =
-                                    Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                                let _ = send_sink(&mut framed, cmd_bytes).await;
-                            });
-                        }
+                        // Spawned so a slow worker does not block the select! loop
+                        let logger = supervisor_logger.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT)
+                                    .await
+                            {
+                                log_warning!(
+                                    logger,
+                                    Facility::Supervisor,
+                                    &format!("Periodic sync of worker {} failed: {}", interface, e)
+                                );
+                            }
+                        });
                     }
                 } else {
                     log_info!(
@@ -3355,5 +3311,67 @@ mod tests {
 
         let received = received.expect("should receive a frame").unwrap();
         assert_eq!(&received[..], &payload[..]);
+    }
+
+    fn sync_test_rule(rule_id: &str) -> ForwardingRule {
+        ForwardingRule {
+            rule_id: rule_id.to_string(),
+            name: None,
+            input_interface: "lo".to_string(),
+            input_group: "239.0.0.1".parse().unwrap(),
+            input_port: 5000,
+            input_protocol: 17,
+            input_source: None,
+            outputs: vec![],
+            egress: crate::EgressMode::Republish,
+            ttl_policy: crate::TtlPolicy::Decrement,
+            source: crate::RuleSource::Static,
+        }
+    }
+
+    /// Given an ack for an earlier sync still queued on the socket (its wait
+    /// timed out before the worker answered), `sync_worker` skips it and
+    /// returns the rule count from the ack for its own rules.
+    #[tokio::test]
+    async fn sync_worker_skips_an_ack_for_an_earlier_sync() {
+        let (supervisor_end, worker_end) = tokio::net::UnixStream::pair().unwrap();
+        let stream: worker_manager::CmdStream = Arc::new(tokio::sync::Mutex::new(supervisor_end));
+        let mut worker = Framed::new(worker_end, LengthDelimitedCodec::new());
+
+        let earlier = [sync_test_rule("earlier-a"), sync_test_rule("earlier-b")];
+        let late_ack = WorkerResponse::SyncRulesAck {
+            rule_count: earlier.len(),
+            ruleset_hash: crate::compute_ruleset_hash(earlier.iter()),
+        };
+        send_sink(
+            &mut worker,
+            Bytes::from(serde_json::to_vec(&late_ack).unwrap()),
+        )
+        .await
+        .unwrap();
+
+        let fake_worker = tokio::spawn(async move {
+            let frame = next_stream(&mut worker).await.unwrap().unwrap();
+            let RelayCommand::SyncRules(rules) = serde_json::from_slice(&frame).unwrap() else {
+                panic!("expected SyncRules");
+            };
+            let ack = WorkerResponse::SyncRulesAck {
+                rule_count: rules.len(),
+                ruleset_hash: crate::compute_ruleset_hash(rules.iter()),
+            };
+            send_sink(&mut worker, Bytes::from(serde_json::to_vec(&ack).unwrap()))
+                .await
+                .unwrap();
+        });
+
+        let rule_count = sync_worker(
+            &stream,
+            vec![sync_test_rule("current")],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        fake_worker.await.unwrap();
+        assert_eq!(rule_count, 1);
     }
 }
