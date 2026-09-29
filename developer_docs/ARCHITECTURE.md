@@ -135,7 +135,7 @@ graph TD
 - **User/Operator:** Interacts with the system via the `mcrctl`.
 - **`mcrctl`:** A command-line tool that sends JSON commands to the supervisor over a Unix socket.
 - **Supervisor Process:** The main process that manages workers, handles configuration commands, and centralizes logging and statistics. It runs with privileges but does not handle high-speed packet forwarding.
-- **Worker Processes:** High-performance data plane processes, each pinned to a specific CPU core. They receive, process, and re-transmit all multicast traffic.
+- **Worker Processes:** High-performance data plane processes, pinned to a CPU core when the config's `pinning` section names one. They receive, process, and re-transmit all multicast traffic.
 
 ## 4. The Data Plane: A Unified, Hybrid Architecture
 
@@ -157,7 +157,7 @@ The MCR data plane uses a **single-threaded, unified event loop model** with a *
 
   **Trade-offs:** Forward mode bypasses kernel UDP services — there is no kernel-level fragmentation on the egress path, and the relay node's routing table is not consulted for source address selection. Operators must ensure consistent MTU across the forwarding path. Forward mode requires `CAP_NET_RAW` (already required by MCR for `AF_PACKET` ingress).
 
-- **Core Affinity:** The supervisor spawns one data plane worker process per designated CPU core, and this worker process is pinned to that core.
+- **Core Affinity:** For an interface with a `pinning` entry, the supervisor spawns one data plane worker per listed core and pins it there. Other workers carry a core number as their identity only and are placed by the scheduler; pinning them to cores counted from 0 would put every interface's first worker on the same core.
 
 - **Unified `io_uring` Instance:** Each worker process uses a **single `io_uring` instance** to manage all asynchronous I/O operations for both ingress and egress. This provides a unified, highly efficient event queue.
 

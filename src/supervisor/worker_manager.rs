@@ -121,10 +121,14 @@ pub(super) struct ExitedWorkerInfo {
 /// IMPORTANT: The AF_PACKET socket is created BEFORE spawning the child process.
 /// This ensures that if socket creation fails (e.g., interface doesn't exist),
 /// no orphaned child process is left running.
+///
+/// With `pin_cpu`, the worker pins itself to `core_id`; otherwise `core_id`
+/// only identifies it and the scheduler places it.
 pub async fn spawn_data_plane_worker(
     core_id: u32,
     interface: String,
     fanout_group_id: u16,
+    pin_cpu: bool,
     logger: &Logger,
 ) -> Result<SpawnedWorker> {
     logger.debug(
@@ -214,6 +218,9 @@ pub async fn spawn_data_plane_worker(
         .arg("--fanout-group-id")
         .arg(fanout_group_id.to_string())
         .process_group(0);
+    if pin_cpu {
+        command.arg("--pin-cpu");
+    }
 
     // Pass stats pipe FD via environment variable
     #[cfg(not(feature = "testing"))]
@@ -321,6 +328,13 @@ impl WorkerManager {
         }
     }
 
+    /// Whether `interface`'s workers are pinned to their cores: only a
+    /// `pinning` entry pins. Pinning the others to cores counted from 0 would
+    /// put every interface's first worker on the same core.
+    pub(super) fn pins_cpu(&self, interface: &str) -> bool {
+        self.pinning.contains_key(interface)
+    }
+
     /// Get or create fanout group ID for an interface
     pub(super) fn get_or_create_interface(&mut self, interface: &str, is_pinned: bool) -> u16 {
         if let Some(iface_workers) = self.interfaces.get(interface) {
@@ -390,6 +404,7 @@ impl WorkerManager {
             core_id,
             interface.to_string(),
             fanout_group_id,
+            self.pins_cpu(interface),
             &self.logger,
         )
         .await?;

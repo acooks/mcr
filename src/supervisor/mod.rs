@@ -1331,11 +1331,13 @@ async fn handle_client(
             if let Some((core_ids, fanout_group_id)) = plan {
                 // Spawn workers synchronously — this is a one-time operation per interface
                 // (no backoff sleep) so brief blocking is acceptable for correctness.
+                let pin_cpu = worker_manager.lock().unwrap().pins_cpu(&interface);
                 for core_id in core_ids {
                     match worker_manager::spawn_data_plane_worker(
                         core_id,
                         interface.clone(),
                         fanout_group_id,
+                        pin_cpu,
                         &logger,
                     )
                     .await
@@ -2120,10 +2122,12 @@ pub async fn run(
                             tokio::time::sleep(Duration::from_millis(info.backoff_ms)).await;
                         }
 
+                        let pin_cpu = wm.lock().unwrap().pins_cpu(&info.interface);
                         match worker_manager::spawn_data_plane_worker(
                             info.core_id,
                             info.interface.clone(),
                             info.fanout_group_id,
+                            pin_cpu,
                             &logger,
                         ).await {
                             Ok(spawned) => {
@@ -2222,10 +2226,12 @@ pub async fn run(
                             let rules = Arc::clone(&master_rules);
                             tokio::spawn(async move {
                                 // No backoff sleep - info.graceful is true for immediate retry
+                                let pin_cpu = wm.lock().unwrap().pins_cpu(&info.interface);
                                 match worker_manager::spawn_data_plane_worker(
                                     info.core_id,
                                     info.interface.clone(),
                                     info.fanout_group_id,
+                                    pin_cpu,
                                     &logger,
                                 )
                                 .await
@@ -2510,9 +2516,10 @@ pub async fn run(
                                 let wm = Arc::clone(&worker_manager);
                                 let logger_clone = supervisor_logger.clone();
                                 tokio::spawn(async move {
+                                    let pin_cpu = wm.lock().unwrap().pins_cpu(&iface);
                                     for core_id in core_ids {
                                         match worker_manager::spawn_data_plane_worker(
-                                            core_id, iface.clone(), fanout_group_id, &logger_clone,
+                                            core_id, iface.clone(), fanout_group_id, pin_cpu, &logger_clone,
                                         ).await {
                                             Ok(spawned) => {
                                                 let mut mgr = wm.lock().unwrap();

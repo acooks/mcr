@@ -18,6 +18,9 @@ mod cli; // 3 tests: CLI smoke tests for supervisor and worker modes
 #[path = "integration/log_level_control.rs"]
 mod log_level_control; // 2 tests: IPC communication for log level control (command logic in unit tests)
 
+#[path = "integration/worker_cpu.rs"]
+mod worker_cpu; // Only a pinning entry pins a worker to a core (requires root)
+
 #[path = "integration/sync_ack.rs"]
 mod sync_ack; // Every SyncRules reply is read, so the worker's reply socket never fills (requires root)
 

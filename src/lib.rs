@@ -221,6 +221,9 @@ pub enum Command {
         data_plane: bool,
         #[arg(long)]
         core_id: Option<u32>,
+        /// Pin the worker to `core_id` (a `pinning` entry names its core)
+        #[arg(long)]
+        pin_cpu: bool,
         #[arg(long)]
         input_interface_name: Option<String>,
         #[arg(long)]
@@ -243,6 +246,8 @@ pub enum Command {
 pub struct DataPlaneConfig {
     pub supervisor_pid: u32, // PID of the supervisor process (for shared memory paths)
     pub core_id: Option<u32>,
+    /// Pin the worker to `core_id`; otherwise the scheduler places it
+    pub pin_cpu: bool,
     pub input_interface_name: Option<String>,
     pub input_group: Option<Ipv4Addr>,
     pub input_port: Option<u16>,

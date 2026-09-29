@@ -209,13 +209,12 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     // This allows workers to drop ALL privileges after receiving the pre-configured socket.
     // Privilege dropping happens after we receive all FDs from the supervisor.
 
-    if let Some(core_id) = config.core_id {
-        lifecycle.set_cpu_affinity(core_id as usize)?;
-    }
-
     let core_id = config
         .core_id
         .ok_or_else(|| anyhow::anyhow!("Data plane worker requires core_id"))?;
+    if config.pin_cpu {
+        lifecycle.set_cpu_affinity(core_id as usize)?;
+    }
 
     // For testing, use MPSC ring buffer logging
     #[cfg(feature = "testing")]

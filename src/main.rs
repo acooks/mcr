@@ -165,6 +165,7 @@ fn main() -> Result<()> {
         Command::Worker {
             data_plane,
             core_id,
+            pin_cpu,
             input_interface_name,
             input_group,
             input_port,
@@ -183,6 +184,7 @@ fn main() -> Result<()> {
             let config = multicast_relay::DataPlaneConfig {
                 supervisor_pid,
                 core_id,
+                pin_cpu,
                 input_interface_name,
                 input_group,
                 input_port,
@@ -260,6 +262,7 @@ mod tests {
             Command::Worker {
                 data_plane: true,
                 core_id: Some(0),
+                pin_cpu: false,
                 input_interface_name: Some("eth0".to_string()),
                 input_group: Some("224.0.0.1".parse().unwrap()),
                 input_port: Some(5000),
@@ -277,6 +280,7 @@ mod tests {
             Command::Worker {
                 data_plane: false,
                 core_id: None,
+                pin_cpu: false,
                 input_interface_name: None,
                 input_group: None,
                 input_port: None,

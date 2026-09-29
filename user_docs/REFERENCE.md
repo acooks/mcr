@@ -486,7 +486,7 @@ mcrctl config check <file>      # Validate file without loading
 | `rules[].ttl_policy` | No | TTL handling for Forward mode: `"decrement"` (default), `"preserve"`, or `{ "reset": N }` |
 | `pinning` | No | Map of interface name to CPU core list |
 
-**Note:** The `pinning` configuration controls how many workers spawn per interface and which CPU cores they use. If not specified, workers use the `--num-workers` default.
+**Note:** The `pinning` configuration controls how many workers spawn per interface and pins each one to its listed core. Workers for an interface without an entry, including every interface first named by a rule added at runtime, are not pinned: the scheduler places them. If not specified, workers use the `--num-workers` default.
 
 ### 5.7. Protocol Commands (PIM/IGMP)
 
