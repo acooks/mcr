@@ -543,6 +543,7 @@ impl ConfigRule {
             self.input.group,
             self.input.port,
             protocol,
+            None, // config rules have no source
         )
     }
 }

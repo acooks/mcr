@@ -200,7 +200,13 @@ pub fn handle_supervisor_command(
 
             // Generate stable rule ID if not provided
             let rule_id = if rule_id.is_empty() {
-                crate::generate_rule_id(&input_interface, input_group, input_port, input_protocol)
+                crate::generate_rule_id(
+                    &input_interface,
+                    input_group,
+                    input_port,
+                    input_protocol,
+                    input_source,
+                )
             } else {
                 rule_id
             };
@@ -375,7 +381,13 @@ pub fn handle_supervisor_command(
             let rule_id = if rule_id.is_empty() {
                 format!(
                     "{}-encap",
-                    crate::generate_rule_id(&input_interface, input_group, 0, input_protocol)
+                    crate::generate_rule_id(
+                        &input_interface,
+                        input_group,
+                        0,
+                        input_protocol,
+                        input_source,
+                    )
                 )
             } else {
                 rule_id
@@ -474,7 +486,13 @@ pub fn handle_supervisor_command(
             let rule_id = if rule_id.is_empty() {
                 format!(
                     "{}-decap",
-                    crate::generate_rule_id(&input_interface, Ipv4Addr::UNSPECIFIED, port, 17)
+                    crate::generate_rule_id(
+                        &input_interface,
+                        Ipv4Addr::UNSPECIFIED,
+                        port,
+                        17,
+                        None
+                    )
                 )
             } else {
                 rule_id
@@ -1497,6 +1515,81 @@ mod tests {
             panic!("Expected Version response");
         }
         assert_eq!(action, CommandAction::None);
+    }
+
+    /// Given rules without an id that differ only in their input source,
+    /// each keeps its own entry. The workers key rules by source, so the
+    /// supervisor must too: a shared derived id let each add evict the one
+    /// before it while answering Success.
+    #[test]
+    fn unnamed_rules_for_different_sources_coexist() {
+        let sources = ["10.0.0.1", "10.0.0.2", "10.0.0.3"];
+        let add = |command: crate::SupervisorCommand, master_rules: &Mutex<_>| {
+            let (response, _) = handle_supervisor_command(
+                command,
+                master_rules,
+                &Mutex::new(HashMap::new()),
+                &std::sync::atomic::AtomicU8::new(0),
+                &std::sync::RwLock::new(HashMap::new()),
+                &Mutex::new(HashMap::new()),
+                None,
+                None,
+            );
+            assert!(
+                matches!(response, crate::Response::Success(_)),
+                "{response:?}"
+            );
+        };
+
+        let master_rules = Mutex::new(HashMap::new());
+        for source in sources {
+            add(
+                crate::SupervisorCommand::AddEncapRule {
+                    rule_id: String::new(),
+                    name: None,
+                    input_interface: "eth0".to_string(),
+                    input_group: "239.0.0.42".parse().unwrap(),
+                    input_protocol: 50,
+                    input_source: Some(source.parse().unwrap()),
+                    vni: 42,
+                    outputs: vec![crate::EncapOutput {
+                        dst: "10.9.0.9".parse().unwrap(),
+                        port: 45000,
+                        interface: "wg0".to_string(),
+                        source_ip: None,
+                    }],
+                },
+                &master_rules,
+            );
+        }
+        assert_eq!(master_rules.lock().unwrap().len(), 3, "encap rules");
+
+        let master_rules = Mutex::new(HashMap::new());
+        for source in sources {
+            add(
+                crate::SupervisorCommand::AddRule {
+                    rule_id: String::new(),
+                    name: None,
+                    input_interface: "eth0".to_string(),
+                    input_group: "239.0.0.42".parse().unwrap(),
+                    input_port: 5000,
+                    input_protocol: 17,
+                    input_source: Some(source.parse().unwrap()),
+                    outputs: vec![crate::OutputDestination {
+                        group: "239.0.0.43".parse().unwrap(),
+                        port: 5000,
+                        interface: "eth1".into(),
+                        ttl: None,
+                        source_ip: None,
+                        dst_mac: None,
+                    }],
+                    egress: crate::EgressMode::default(),
+                    ttl_policy: crate::TtlPolicy::default(),
+                },
+                &master_rules,
+            );
+        }
+        assert_eq!(master_rules.lock().unwrap().len(), 3, "relay rules");
     }
 
     #[test]

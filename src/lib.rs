@@ -1114,14 +1114,26 @@ fn default_rule_id() -> String {
     String::new()
 }
 
-/// Generate a stable rule ID from the input tuple (interface, group, port, protocol).
-/// This produces a deterministic 16-character hex string that is stable across reloads.
-pub fn generate_rule_id(interface: &str, group: Ipv4Addr, port: u16, protocol: u8) -> String {
+/// Generate a stable rule ID from the input tuple (interface, group, port,
+/// protocol, and source when there is one). This produces a deterministic
+/// 16-character hex string that is stable across reloads. Workers keep one
+/// rule per source, so rules for different sources need different IDs; a
+/// rule without a source hashes as it always has.
+pub fn generate_rule_id(
+    interface: &str,
+    group: Ipv4Addr,
+    port: u16,
+    protocol: u8,
+    source: Option<Ipv4Addr>,
+) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     interface.hash(&mut hasher);
     group.hash(&mut hasher);
     port.hash(&mut hasher);
     protocol.hash(&mut hasher);
+    if let Some(source) = source {
+        source.hash(&mut hasher);
+    }
     format!("{:016x}", hasher.finish())
 }
 
@@ -1353,8 +1365,8 @@ mod tests {
     #[test]
     fn test_generate_rule_id_is_stable() {
         // Same inputs should produce same ID
-        let id1 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17);
-        let id2 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17);
+        let id1 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17, None);
+        let id2 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17, None);
         assert_eq!(id1, id2, "Same inputs should generate same ID");
 
         // ID should be 16 hex characters
@@ -1365,17 +1377,17 @@ mod tests {
         );
 
         // Different inputs should produce different IDs
-        let id3 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5001, 17);
+        let id3 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5001, 17, None);
         assert_ne!(id1, id3, "Different port should generate different ID");
 
-        let id4 = generate_rule_id("eth1", "224.0.0.1".parse().unwrap(), 5000, 17);
+        let id4 = generate_rule_id("eth1", "224.0.0.1".parse().unwrap(), 5000, 17, None);
         assert_ne!(id1, id4, "Different interface should generate different ID");
 
-        let id5 = generate_rule_id("eth0", "224.0.0.2".parse().unwrap(), 5000, 17);
+        let id5 = generate_rule_id("eth0", "224.0.0.2".parse().unwrap(), 5000, 17, None);
         assert_ne!(id1, id5, "Different group should generate different ID");
 
         // Different protocol should generate different ID
-        let id6 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 50);
+        let id6 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 50, None);
         assert_ne!(id1, id6, "Different protocol should generate different ID");
     }
 
