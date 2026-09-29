@@ -51,7 +51,7 @@ use std::sync::Arc;
 use crate::logging::{Facility, Logger};
 use crate::supervisor::socket_helpers;
 use crate::worker::buffer_pool::{BufferPool, BufferSize, ManagedBuffer};
-use crate::worker::packet_parser::{parse_packet_any_l2, ParsedPacket, ETH_HLEN};
+use crate::worker::packet_parser::{parse_packet_any_l2, ParseError, ParsedPacket, ETH_HLEN};
 use crate::ForwardingRule;
 use std::time::Instant;
 
@@ -186,7 +186,8 @@ pub struct UnifiedStats {
     pub bytes_sent: u64,
     pub rules_matched: u64,
     pub rules_not_matched: u64,
-    pub packets_filtered: u64, // Non-UDP packets (ARP, IPv6, TCP, etc.)
+    pub packets_filtered: u64,  // Non-UDP packets (ARP, IPv6, TCP, etc.)
+    pub fragments_dropped: u64, // IPv4 fragments: not reassembled or relayed
     pub buffer_pool_exhaustion: u64, // Buffer pool exhaustion events
     pub stats_pipe_errors: u64, // Errors writing to supervisor stats pipe
     // Capacity metrics
@@ -1294,6 +1295,13 @@ impl UnifiedDataPlane {
                 self.stats.rules_default_dropped,
             ),
         );
+        self.logger.info(
+            Facility::DataPlane,
+            &format!(
+                "[STATS:DROP] if={} t_ms={} fragments={}",
+                self.interface_name, elapsed_ms, self.stats.fragments_dropped,
+            ),
+        );
         // Separate line: LogEntry messages cap at 160 bytes, and appending
         // these to [STATS] truncated exactly where the decap counters land.
         self.logger.info(
@@ -1508,6 +1516,12 @@ impl UnifiedDataPlane {
         // Parse packet headers (Ethernet → IPv4 → UDP/ESP/IGMP/PIM)
         let parsed = match parse_packet_any_l2(packet_data, false, self.l2_header_len) {
             Ok(p) => p,
+            Err(ParseError::FragmentedPacket) => {
+                if self.config.track_stats {
+                    self.stats.fragments_dropped += 1;
+                }
+                return Ok(());
+            }
             Err(_) => {
                 // Not a valid packet (could be ARP, IPv6, unsupported protocol, etc.)
                 if self.config.track_stats {
@@ -2329,6 +2343,13 @@ impl UnifiedDataPlane {
                 self.stats.buffer_pool_exhaustion,
                 self.stats.rules_default_dropped,
                 self.stats.ttl_expired_dropped
+            ),
+        );
+        self.logger.info(
+            Facility::DataPlane,
+            &format!(
+                "[STATS:Drop FINAL] total: fragments={}",
+                self.stats.fragments_dropped
             ),
         );
         // Log egress stats (in unified mode, egr_sent == ch_recv since there's no channel)

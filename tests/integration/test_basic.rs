@@ -253,4 +253,53 @@ mod privileged {
         println!("\n=== ✅ Test passed ===\n");
         Ok(())
     }
+
+    /// Given datagrams larger than the input link's MTU, the worker counts
+    /// every IPv4 fragment it drops as a fragment, not with ARP and IPv6.
+    ///
+    /// Each 3000-byte payload is 3008 bytes of IP payload. With the veth's
+    /// 1500-byte MTU (1480 bytes of fragment data per packet, RFC 791) that is
+    /// three fragments: 1480, 1480 and 48 bytes.
+    #[tokio::test]
+    async fn test_dropped_fragments_are_counted_as_fragments() -> Result<()> {
+        require_root!();
+
+        let _ns = NetworkNamespace::enter()?;
+        _ns.enable_loopback().await?;
+
+        let _veth = VethPair::create("veth0", "veth0p")
+            .await?
+            .set_addr("veth0", "10.0.0.1/24")
+            .await?
+            .set_addr("veth0p", "10.0.0.2/24")
+            .await?
+            .up()
+            .await?;
+
+        let mut mcr = McrInstance::builder().interface("veth0p").core(0).start()?;
+        mcr.add_rule("239.1.1.1:5001", vec!["239.2.2.2:5002:lo"])?;
+
+        crate::common::traffic::send_packets_with_options(
+            "10.0.0.1",
+            "239.1.1.1",
+            5001,
+            5,
+            3000,
+            100,
+        )?;
+        thread::sleep(Duration::from_secs(2));
+
+        let log_path = mcr.log_path().to_path_buf();
+        let stats = mcr.shutdown_and_get_stats()?;
+        let log = std::fs::read_to_string(log_path)?;
+        let fragments: u64 = regex::Regex::new(r"\[STATS:Drop FINAL\] total: fragments=(\d+)")?
+            .captures_iter(&log)
+            .last()
+            .map(|c| c[1].parse().unwrap())
+            .expect("no [STATS:Drop FINAL] line");
+
+        assert_eq!(fragments, 15);
+        assert_eq!(stats.ingress.matched, 0);
+        Ok(())
+    }
 }
