@@ -178,8 +178,9 @@ fn ipv4_checksum(hdr: &[u8]) -> u16 {
 }
 
 /// Build a bare L3 IPv4/ESP packet (no Ethernet header), as it appears on the
-/// wire of a layerless WireGuard interface. SPI is a recognizable marker.
-fn build_ipv4_esp(spi: u32) -> Vec<u8> {
+/// wire of a layerless WireGuard link, to `dst`. SPI is a recognizable
+/// marker.
+fn build_ipv4_esp(spi: u32, dst: [u8; 4]) -> Vec<u8> {
     let esp_payload: [u8; 16] = [0xAB; 16];
     let esp_len = 4 /* SPI */ + 4 /* seq */ + esp_payload.len();
     let total_len = 20 + esp_len;
@@ -194,7 +195,7 @@ fn build_ipv4_esp(spi: u32) -> Vec<u8> {
     pkt[9] = 50; // protocol = ESP
     pkt[10..12].copy_from_slice(&0u16.to_be_bytes()); // checksum placeholder
     pkt[12..16].copy_from_slice(&[10, 0, 0, 1]); // src 10.0.0.1
-    pkt[16..20].copy_from_slice(&[10, 0, 0, 2]); // dst 10.0.0.2
+    pkt[16..20].copy_from_slice(&dst);
     let csum = ipv4_checksum(&pkt[..20]);
     pkt[10..12].copy_from_slice(&csum.to_be_bytes());
 
@@ -286,7 +287,7 @@ async fn af_packet_captures_layerless_ingress_at_offset_zero() {
 
     // Inject the ESP packet as inbound on the TUN (write == RX from the link).
     const SPI: u32 = 0xDEAD_BEEF;
-    let pkt = build_ipv4_esp(SPI);
+    let pkt = build_ipv4_esp(SPI, [10, 0, 0, 2]);
     inject(_tun.as_raw_fd(), &pkt);
 
     // Capture, skipping unrelated traffic (e.g. IPv6 ND on the fresh link).
@@ -424,6 +425,7 @@ async fn mcrd_relays_esp_captured_on_layerless_bearer() {
     // (it re-emits the original frame); a non-zero output port is required
     // only to satisfy config validation.
     let (rx, matched) = layerless_esp_stats(
+        [10, 0, 0, 2],
         r#"outputs: [{ interface: "mcrout0", group: "239.0.0.2", port: 6000 }],
                 egress: "forward""#,
     )
@@ -439,22 +441,24 @@ async fn mcrd_relays_esp_captured_on_layerless_bearer() {
 }
 
 /// A worker whose rule never sends still reports what it captured. With no
-/// outputs nothing completes a send, so the receive path is the only place
-/// that pushes [STATS]; without that push this worker writes no line at all.
+/// outputs nothing completes a send, so no push rides on a send completion.
+///
+/// The destination is a group: a rule without outputs adds nothing to the
+/// tap's filter, so only multicast reaches it.
 #[tokio::test]
 async fn a_worker_that_never_sends_still_reports_its_captures() {
     require_root!();
 
-    let (rx, _) = layerless_esp_stats("outputs: []").await;
+    let (rx, _) = layerless_esp_stats([239, 1, 1, 1], "outputs: []").await;
 
     assert_eq!(rx, INJECTED, "every injected ESP packet must be counted");
 }
 
 /// Run mcrd with one ESP rule on a layerless TUN `mcrtun0` (the rule's
 /// `outputs`/`egress` fields are `rule_tail`), inject [`INJECTED`] ESP packets
-/// as inbound, and return `(rx, matched)` from the TUN worker's last [STATS]
-/// line. Panics if that worker wrote none.
-async fn layerless_esp_stats(rule_tail: &str) -> (u64, u64) {
+/// to `dst` as inbound, and return `(rx, matched)` from the TUN worker's last
+/// [STATS] line. Panics if that worker wrote none.
+async fn layerless_esp_stats(dst: [u8; 4], rule_tail: &str) -> (u64, u64) {
     let _ns = NetworkNamespace::enter().expect("enter netns");
     run_cmd(&["link", "set", "lo", "up"]);
 
@@ -477,13 +481,14 @@ async fn layerless_esp_stats(rule_tail: &str) -> (u64, u64) {
     veth.up().await.expect("veth up");
 
     // For ESP the relay keys the lookup on the packet's destination IP, so the
-    // input `group` must equal the injected packet's dst (10.0.0.2).
+    // input `group` must equal the injected packet's dst.
+    let group = std::net::Ipv4Addr::from(dst);
     let config = format!(
         r#"{{
         rules: [
             {{
                 name: "esp-relay",
-                input: {{ interface: "mcrtun0", group: "10.0.0.2", port: 0, protocol: "esp" }},
+                input: {{ interface: "mcrtun0", group: "{group}", port: 0, protocol: "esp" }},
                 {rule_tail}
             }}
         ]
@@ -516,7 +521,7 @@ async fn layerless_esp_stats(rule_tail: &str) -> (u64, u64) {
     // per stats interval (100 ms), so a burst inside one interval leaves only
     // its first packet in a snapshot. One more packet after the interval has
     // passed pushes a snapshot from the receive path that counts all of them.
-    let pkt = build_ipv4_esp(0xDEAD_BEEF);
+    let pkt = build_ipv4_esp(0xDEAD_BEEF, dst);
     for _ in 0..INJECTED - 1 {
         inject(tun.as_raw_fd(), &pkt);
     }

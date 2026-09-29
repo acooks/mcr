@@ -474,4 +474,164 @@ mod privileged {
         }
         Ok(())
     }
+
+    /// The input worker's counters, via GetWorkerStats.
+    async fn worker_counters(
+        mcr: &McrInstance,
+        interface: &str,
+    ) -> Result<multicast_relay::WorkerCounters> {
+        let client = crate::common::ControlClient::new(mcr.control_socket());
+        match client
+            .send_command(multicast_relay::SupervisorCommand::GetWorkerStats)
+            .await?
+        {
+            multicast_relay::Response::WorkerStats(rows) => rows
+                .into_iter()
+                .find(|r| r.interface.as_deref() == Some(interface))
+                .map(|r| r.counters)
+                .ok_or_else(|| anyhow::anyhow!("no worker row for {interface}")),
+            other => anyhow::bail!("unexpected response: {:?}", other),
+        }
+    }
+
+    /// A veth pair veth0 (10.0.0.1) / veth0p (10.0.0.2) in a fresh namespace.
+    async fn veth0_pair() -> Result<(NetworkNamespace, VethPair)> {
+        let ns = NetworkNamespace::enter()?;
+        ns.enable_loopback().await?;
+        let veth = VethPair::create("veth0", "veth0p").await?;
+        veth.set_addr("veth0", "10.0.0.1/24")
+            .await?
+            .set_addr("veth0p", "10.0.0.2/24")
+            .await?
+            .up()
+            .await?;
+        Ok((ns, veth))
+    }
+
+    const HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
+    const RELAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 2);
+    /// A unicast MAC for frames injected at veth0p; the tap sees them
+    /// whatever the MAC.
+    const UNICAST_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
+
+    /// Given only a multicast rule, unicast frames arriving on the input
+    /// interface are not copied to the worker: 1000 are sent and fewer than
+    /// 100 frames reach it, while the 20 multicast datagrams still match.
+    ///
+    /// Authority: the tap-copy defect's measurement, where 1.67M unicast
+    /// frames reached a worker with no rule for them (matched 0) and cut
+    /// unicast throughput by a third.
+    #[tokio::test]
+    async fn test_tap_does_not_copy_unicast_no_rule_names() -> Result<()> {
+        use crate::common::packet::{inject_ipv4_frame, udp_datagram};
+        require_root!();
+        let (_ns, _veth) = veth0_pair().await?;
+        let mut mcr = McrInstance::builder()
+            .interface("veth0p")
+            .core(0)
+            .env("MCR_STATS_INTERVAL_MS", "100")
+            .start()?;
+        mcr.add_rule("239.1.1.1:5001", vec!["239.2.2.2:5002:lo"])?;
+        thread::sleep(Duration::from_millis(500));
+
+        let unicast = udp_datagram(HOST, RELAY, 9, b"unicast");
+        for _ in 0..1000 {
+            inject_ipv4_frame("veth0", UNICAST_MAC, &unicast)?;
+        }
+        crate::common::traffic::send_packets_with_options(
+            "10.0.0.1",
+            "239.1.1.1",
+            5001,
+            20,
+            100,
+            100,
+        )?;
+        thread::sleep(Duration::from_secs(2));
+
+        let counters = worker_counters(&mcr, "veth0p").await?;
+        assert_eq!(
+            counters.rules_matched, 20,
+            "positive control: the multicast rule"
+        );
+        assert!(
+            counters.packets_received < 100,
+            "{} frames reached the worker for 1000 unicast and 20 multicast",
+            counters.packets_received
+        );
+        Ok(())
+    }
+
+    /// Given rules with input group 0.0.0.0 (any ESP destination, and UDP to
+    /// port 45000 at any destination), unicast frames they match still reach
+    /// the worker, and unicast UDP to another port does not.
+    ///
+    /// Authority: the rule semantics (0.0.0.0 matches any destination for
+    /// the protocol and port); the tap filter must follow the rules.
+    #[tokio::test]
+    async fn test_tap_keeps_unicast_group_agnostic_rules_match() -> Result<()> {
+        use crate::common::packet::{inject_ipv4_frame, ipv4_datagram, udp_datagram};
+        use multicast_relay::{
+            EgressMode, ForwardingRule, OutputDestination, RuleSource, TtlPolicy,
+        };
+        require_root!();
+        let (_ns, _veth) = veth0_pair().await?;
+        let mcr = McrInstance::builder()
+            .interface("veth0p")
+            .env("MCR_STATS_INTERVAL_MS", "100")
+            .start_async()
+            .await?;
+        let client = crate::common::ControlClient::new(mcr.control_socket());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let any_dst = |id: &str, protocol: u8, port: u16| ForwardingRule {
+            rule_id: id.to_string(),
+            name: None,
+            input_interface: "veth0p".to_string(),
+            input_group: std::net::Ipv4Addr::UNSPECIFIED,
+            input_port: port,
+            input_protocol: protocol,
+            input_source: None,
+            outputs: vec![OutputDestination {
+                group: "239.9.9.9".parse().unwrap(),
+                port: 9999,
+                interface: "lo".into(),
+                ttl: None,
+                source_ip: None,
+                dst_mac: None,
+            }],
+            egress: EgressMode::Republish,
+            ttl_policy: TtlPolicy::Decrement,
+            source: RuleSource::Static,
+        };
+        client.add_rule(any_dst("any-esp", 50, 0)).await?;
+        client.add_rule(any_dst("any-udp-45000", 17, 45000)).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let esp = ipv4_datagram(
+            HOST,
+            RELAY,
+            50,
+            64,
+            false,
+            &[0, 0, 0x10, 0, 0, 0, 0, 1, 0xAA],
+        );
+        let udp_rule_port = udp_datagram(HOST, RELAY, 45000, b"shim");
+        let udp_other_port = udp_datagram(HOST, RELAY, 9, b"other");
+        for _ in 0..10 {
+            inject_ipv4_frame("veth0", UNICAST_MAC, &esp)?;
+            inject_ipv4_frame("veth0", UNICAST_MAC, &udp_rule_port)?;
+        }
+        for _ in 0..100 {
+            inject_ipv4_frame("veth0", UNICAST_MAC, &udp_other_port)?;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let counters = worker_counters(&mcr, "veth0p").await?;
+        assert_eq!(counters.rules_matched, 20);
+        assert!(
+            counters.rules_not_matched < 50,
+            "{} unmatched frames reached the worker for 100 UDP to port 9",
+            counters.rules_not_matched
+        );
+        Ok(())
+    }
 }

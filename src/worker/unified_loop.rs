@@ -686,6 +686,18 @@ impl UnifiedDataPlane {
         }
     }
 
+    /// Rebuild the tap's BPF filter from the current rules, so the kernel
+    /// copies only frames a rule can use (see `tap_filter`).
+    fn refresh_tap_filter(&mut self) {
+        let prog = super::tap_filter::program(self.rules.values().chain(self.encap_rules.values()));
+        if let Err(e) = super::tap_filter::attach(self.recv_socket.as_raw_fd(), &prog) {
+            self.logger.warning(
+                Facility::DataPlane,
+                &format!("Tap filter not updated, previous one stays: {}", e),
+            );
+        }
+    }
+
     pub fn sync_rules(&mut self, rules: Vec<ForwardingRule>) -> Result<()> {
         // Check if new ruleset exceeds capacity
         if self.config.max_rules > 0 && rules.len() > self.config.max_rules {
@@ -942,6 +954,7 @@ impl UnifiedDataPlane {
                             ),
                         );
                         self.add_rule(rule)?;
+                        self.refresh_tap_filter();
 
                         // Log ruleset hash for drift detection
                         let ruleset_hash = crate::compute_ruleset_hash(self.rules.values());
@@ -960,6 +973,7 @@ impl UnifiedDataPlane {
 
                         match self.remove_rule(&rule_id) {
                             Ok(true) => {
+                                self.refresh_tap_filter();
                                 self.logger.debug(
                                     Facility::DataPlane,
                                     &format!("Rule removed successfully: {}", rule_id),
@@ -1021,6 +1035,7 @@ impl UnifiedDataPlane {
                         let ruleset_hash = crate::compute_ruleset_hash(rules.iter());
                         match self.sync_rules(rules) {
                             Ok(()) => {
+                                self.refresh_tap_filter();
                                 self.logger.debug(
                                     Facility::DataPlane,
                                     &format!(
