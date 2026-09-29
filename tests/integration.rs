@@ -24,6 +24,9 @@ mod worker_cpu; // Only a pinning entry pins a worker to a core (requires root)
 #[path = "integration/subscribe.rs"]
 mod subscribe; // A subscription never blocks the control socket (requires root)
 
+#[path = "integration/partial_checksum.rs"]
+mod partial_checksum; // Relayed copies carry finished checksums when the sender offloads (requires root)
+
 #[path = "integration/sync_ack.rs"]
 mod sync_ack; // Every SyncRules reply is read, so the worker's reply socket never fills (requires root)
 

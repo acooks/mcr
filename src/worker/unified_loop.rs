@@ -51,7 +51,10 @@ use std::sync::Arc;
 use crate::logging::{Facility, Logger};
 use crate::supervisor::socket_helpers;
 use crate::worker::buffer_pool::{BufferPool, BufferSize, ManagedBuffer};
-use crate::worker::packet_parser::{parse_packet_any_l2, ParseError, ParsedPacket, ETH_HLEN};
+use crate::worker::packet_parser::{
+    finish_offloaded_checksum, parse_packet_any_l2, ParseError, ParsedPacket, ETH_HLEN,
+    VNET_HDR_LEN,
+};
 use crate::ForwardingRule;
 use std::time::Instant;
 
@@ -282,6 +285,11 @@ pub struct UnifiedDataPlane {
     interface_name: String,
     bound_ifindex: i32,
 
+    // Whether each received frame is preceded by a virtio_net_hdr
+    // (PACKET_VNET_HDR), which says when the sender left the L4 checksum to
+    // offload. Such a frame is finished before it is relayed.
+    vnet_hdr: bool,
+
     // L2 header length for the bound interface: ETH_HLEN (14) for Ethernet
     // interfaces, 0 for layerless (ARPHRD_NONE) interfaces such as WireGuard, where
     // captured packets carry no Ethernet header. Drives the ingress parse offset.
@@ -501,10 +509,36 @@ impl UnifiedDataPlane {
             ),
         );
 
+        let vnet_hdr = bound_ifindex != 0 && {
+            let on: libc::c_int = 1;
+            // SAFETY: `on` outlives the call and its size is passed.
+            let r = unsafe {
+                libc::setsockopt(
+                    recv_socket.as_raw_fd(),
+                    libc::SOL_PACKET,
+                    libc::PACKET_VNET_HDR,
+                    &on as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if r < 0 {
+                logger.warning(
+                    Facility::DataPlane,
+                    &format!(
+                        "interface {interface_name}: PACKET_VNET_HDR failed ({}); \
+                         frames whose sender offloads the checksum are relayed unfinished",
+                        std::io::Error::last_os_error()
+                    ),
+                );
+            }
+            r == 0
+        };
+
         let mut unified = Self {
             ring: IoUring::new(config.queue_depth)?,
             interface_name: interface_name.to_string(),
             bound_ifindex,
+            vnet_hdr,
             l2_header_len,
             recv_socket,
             recv_buffers: Vec::new(),
@@ -1159,7 +1193,7 @@ impl UnifiedDataPlane {
 
     /// Handle packet receive completion
     fn handle_recv_completion(&mut self, user_data: u64, result: i32) -> Result<()> {
-        let buffer = match self.in_flight_recvs.remove(&user_data) {
+        let mut buffer = match self.in_flight_recvs.remove(&user_data) {
             Some(b) => b,
             None => {
                 self.logger.warning(
@@ -1193,7 +1227,16 @@ impl UnifiedDataPlane {
             return Ok(());
         }
 
-        let bytes_received = result as usize;
+        let mut bytes_received = result as usize;
+        let mut start = 0;
+        if self.vnet_hdr {
+            // Receive buffers are far longer than the header.
+            let hdr: [u8; VNET_HDR_LEN] = buffer[..VNET_HDR_LEN].try_into().unwrap();
+            start = VNET_HDR_LEN;
+            bytes_received = bytes_received.saturating_sub(VNET_HDR_LEN);
+            finish_offloaded_checksum(&hdr, &mut buffer[start..start + bytes_received]);
+        }
+        let frame = &buffer[start..start + bytes_received];
 
         if self.config.track_stats {
             self.stats.packets_received += 1;
@@ -1201,7 +1244,7 @@ impl UnifiedDataPlane {
         }
 
         // Parse packet and lookup rule(s) - populates self.targets for fan-out support
-        self.process_received_packet(&buffer[..bytes_received])?;
+        self.process_received_packet(frame)?;
 
         if !self.targets.is_empty() {
             // Extract payload once and wrap in Arc for zero-copy sharing across
@@ -1214,7 +1257,7 @@ impl UnifiedDataPlane {
                 .find(|t| t.payload_override.is_none())
                 .map(|t| (t.payload_offset, t.payload_len));
             let payload: Arc<[u8]> = match shared {
-                Some((off, len)) => Arc::from(&buffer[off..off + len]),
+                Some((off, len)) => Arc::from(&frame[off..off + len]),
                 None => Arc::from(&[][..]),
             };
 

@@ -750,6 +750,43 @@ fn parse_udp(
     })
 }
 
+/// Length of the `virtio_net_hdr` an AF_PACKET socket with `PACKET_VNET_HDR`
+/// puts before each frame.
+pub const VNET_HDR_LEN: usize = 10;
+
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+
+/// Finish an L4 checksum the sender left to offload. `hdr` is the
+/// `virtio_net_hdr` received before `frame` (host byte order, as AF_PACKET
+/// writes it). When it says the checksum is needed, the Internet checksum of
+/// everything from `csum_start` to the end of the frame is stored at
+/// `csum_start + csum_offset`, as the kernel's `skb_checksum_help` does,
+/// including writing 0xFFFF for a zero result. The field already holds the
+/// pseudo-header sum, so the sum covers it. Returns whether it finished one.
+pub fn finish_offloaded_checksum(hdr: &[u8; VNET_HDR_LEN], frame: &mut [u8]) -> bool {
+    if hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
+        return false;
+    }
+    let start = u16::from_ne_bytes([hdr[6], hdr[7]]) as usize;
+    let at = start + u16::from_ne_bytes([hdr[8], hdr[9]]) as usize;
+    if at + 2 > frame.len() {
+        return false;
+    }
+    let mut sum: u32 = 0;
+    for chunk in frame[start..].chunks(2) {
+        sum += u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = match !(sum as u16) {
+        0 => 0xffff,
+        c => c,
+    };
+    frame[at..at + 2].copy_from_slice(&checksum.to_be_bytes());
+    true
+}
+
 /// Calculate IPv4 header checksum
 ///
 /// The checksum is the 16-bit one's complement of the one's complement sum
@@ -819,6 +856,86 @@ fn calculate_udp_checksum(ip_header: &Ipv4Header, udp_data: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One's complement sum of `data` as 16-bit big-endian words, folded.
+    fn ones_sum(data: &[u8]) -> u16 {
+        let mut sum: u64 = data
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u64)
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    /// An Ethernet/IPv4/UDP frame with a `payload_len`-byte payload, its UDP
+    /// checksum field zero, and the UDP pseudo-header (RFC 768).
+    fn udp_frame(payload_len: usize) -> (Vec<u8>, Vec<u8>) {
+        let udp_len = 8 + payload_len;
+        let mut frame = vec![0u8; 14];
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0]);
+        frame[16..18].copy_from_slice(&((20 + udp_len) as u16).to_be_bytes());
+        frame.extend_from_slice(&[10, 0, 0, 1, 239, 1, 1, 1]);
+        frame.extend_from_slice(&[0x13, 0x88, 0x13, 0x89]);
+        frame.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend((0..payload_len).map(|i| (i * 7) as u8));
+        let mut pseudo = frame[26..34].to_vec();
+        pseudo.extend_from_slice(&[0, 17]);
+        pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        (frame, pseudo)
+    }
+
+    /// `virtio_net_hdr` for a checksum at the UDP header (offset 34) plus 6.
+    fn needs_csum() -> [u8; VNET_HDR_LEN] {
+        let mut hdr = [0u8; VNET_HDR_LEN];
+        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        hdr[6..8].copy_from_slice(&34u16.to_ne_bytes());
+        hdr[8..10].copy_from_slice(&6u16.to_ne_bytes());
+        hdr
+    }
+
+    /// Given a frame as an offloading sender leaves it (the UDP checksum
+    /// field holds the folded pseudo-header sum, as Linux's udp4_hwcsum
+    /// writes it), finishing it yields the RFC 768 checksum, computed here
+    /// over the pseudo-header and the datagram independently.
+    #[test]
+    fn finish_offloaded_checksum_yields_the_rfc_768_checksum() {
+        for payload_len in [0, 1, 200, 1471] {
+            let (mut frame, pseudo) = udp_frame(payload_len);
+            let mut whole = pseudo.clone();
+            whole.extend_from_slice(&frame[34..]);
+            let expected = match !ones_sum(&whole) {
+                0 => 0xffff,
+                c => c,
+            };
+            frame[40..42].copy_from_slice(&ones_sum(&pseudo).to_be_bytes());
+
+            assert!(finish_offloaded_checksum(&needs_csum(), &mut frame));
+            assert_eq!(
+                u16::from_be_bytes([frame[40], frame[41]]),
+                expected,
+                "payload {payload_len}"
+            );
+        }
+    }
+
+    /// A header without NEEDS_CSUM, or one whose offsets fall outside the
+    /// frame, leaves the frame as it is.
+    #[test]
+    fn finish_offloaded_checksum_leaves_other_frames() {
+        let (frame, _) = udp_frame(10);
+        let mut copy = frame.clone();
+        assert!(!finish_offloaded_checksum(&[0; VNET_HDR_LEN], &mut copy));
+        assert_eq!(copy, frame);
+
+        let mut hdr = needs_csum();
+        hdr[6..8].copy_from_slice(&(frame.len() as u16).to_ne_bytes());
+        assert!(!finish_offloaded_checksum(&hdr, &mut copy));
+        assert_eq!(copy, frame);
+    }
 
     /// Create a minimal valid Ethernet/IPv4/UDP packet for testing
     fn create_test_packet() -> Vec<u8> {
