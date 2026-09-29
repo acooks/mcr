@@ -1694,11 +1694,18 @@ impl UnifiedDataPlane {
                     } else {
                         output.port
                     };
+                    // Forward sends the packet unchanged, so its frame is
+                    // addressed from the packet's own destination.
+                    let dest_ip = if rule.egress == crate::EgressMode::Forward {
+                        dst_ip
+                    } else {
+                        output.group
+                    };
                     self.targets.push(ForwardingTarget {
                         payload_offset: fwd_payload_offset,
                         payload_len: fwd_payload_len,
                         payload_override: None,
-                        dest_addr: SocketAddr::new(output.group.into(), dest_port),
+                        dest_addr: SocketAddr::new(dest_ip.into(), dest_port),
                         interface_name: Arc::clone(&output.interface),
                         multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
                         source_ip: output.source_ip,

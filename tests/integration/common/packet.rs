@@ -198,7 +198,17 @@ impl Capture {
     /// Start capturing on `interface`. Only datagrams that arrive after this
     /// call are seen.
     pub fn open(interface: &str) -> Result<Self> {
-        let fd = af_packet_socket(libc::SOCK_DGRAM)?;
+        Self::open_as(interface, libc::SOCK_DGRAM)
+    }
+
+    /// Like [`Capture::open`], but each captured item is the whole Ethernet
+    /// frame, header included.
+    pub fn open_frames(interface: &str) -> Result<Self> {
+        Self::open_as(interface, libc::SOCK_RAW)
+    }
+
+    fn open_as(interface: &str, sock_type: i32) -> Result<Self> {
+        let fd = af_packet_socket(sock_type)?;
         let addr = link_addr(interface)?;
         // SAFETY: addr is a valid sockaddr_ll of the length passed.
         let r = unsafe {

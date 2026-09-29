@@ -355,4 +355,63 @@ mod privileged {
         assert_eq!(counters.fragments_dropped, 6);
         Ok(())
     }
+
+    /// Given a Forward rule whose output names another group, the packet
+    /// goes out unchanged (IP destination 239.1.1.1), so its Ethernet
+    /// destination is 239.1.1.1's MAC, not the output group's.
+    ///
+    /// Authority: RFC 1112 §6.4: an IP multicast datagram's Ethernet
+    /// destination is 01-00-5E plus the low 23 bits of its IP destination.
+    #[tokio::test]
+    async fn test_forward_frame_mac_follows_its_ip_destination() -> Result<()> {
+        use crate::common::packet::{multicast_mac, Capture};
+        require_root!();
+
+        let _ns = NetworkNamespace::enter()?;
+        _ns.enable_loopback().await?;
+        let _veth_in = VethPair::create("veth0", "veth0p")
+            .await?
+            .set_addr("veth0", "10.0.0.1/24")
+            .await?
+            .set_addr("veth0p", "10.0.0.2/24")
+            .await?
+            .up()
+            .await?;
+        let _veth_out = VethPair::create("out0", "out0p")
+            .await?
+            .set_addr("out0", "10.0.1.1/24")
+            .await?
+            .set_addr("out0p", "10.0.1.2/24")
+            .await?
+            .up()
+            .await?;
+
+        let mut mcr = McrInstance::builder().interface("veth0p").core(0).start()?;
+        mcr.add_rule_forward("239.1.1.1:5001", vec!["239.2.2.2:5001:out0p"], "preserve")?;
+        thread::sleep(Duration::from_millis(500));
+
+        let capture = Capture::open_frames("out0")?;
+        crate::common::traffic::send_packets_with_options(
+            "10.0.0.1",
+            "239.1.1.1",
+            5001,
+            5,
+            100,
+            100,
+        )?;
+        let group = "239.1.1.1".parse().unwrap();
+        let frames = capture.collect(Duration::from_secs(2));
+        let forwarded: Vec<_> = frames
+            .iter()
+            .filter(|f| f.len() >= 34 && f[12..14] == [0x08, 0x00] && f[30..34] == [239, 1, 1, 1])
+            .collect();
+        assert!(
+            !forwarded.is_empty(),
+            "positive control: nothing forwarded to out0p"
+        );
+        for frame in forwarded {
+            assert_eq!(frame[0..6], multicast_mac(group));
+        }
+        Ok(())
+    }
 }
