@@ -614,10 +614,20 @@ async fn handle_client(
     use crate::{Response, SupervisorCommand};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // A request ends with its JSON value: a client may half-close after it,
+    // or keep its write side open (a subscriber). Clients are handled inline,
+    // so waiting for EOF from the latter would stop the supervisor.
     let mut buffer = Vec::new();
-    client_stream.read_to_end(&mut buffer).await?;
-
-    let command: SupervisorCommand = serde_json::from_slice(&buffer)?;
+    let mut chunk = [0u8; 4096];
+    let command: SupervisorCommand = loop {
+        let n = client_stream.read(&mut chunk).await?;
+        buffer.extend_from_slice(&chunk[..n]);
+        match serde_json::from_slice(&buffer) {
+            Ok(command) => break command,
+            Err(e) if e.is_eof() && n > 0 => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
 
     // Handle subscription requests specially (they need persistent connections)
     if let SupervisorCommand::Subscribe { events } = &command {
@@ -650,35 +660,39 @@ async fn handle_client(
             client_stream.write_all(&response_bytes).await?;
             client_stream.write_all(b"\n").await?; // Delimiter for streaming
 
-            // Stream events until connection is closed
+            // Stream events from a task of its own: clients are handled
+            // inline, and this runs until the subscriber goes away.
             let subscribed_set: std::collections::HashSet<_> =
                 subscribed_events.into_iter().collect();
-            loop {
-                match event_rx.recv().await {
-                    Ok(event) => {
-                        // Only send events that match subscription
-                        if subscribed_set.contains(&event.event_type()) {
-                            let event_response = Response::Event(event);
-                            let event_bytes = serde_json::to_vec(&event_response)?;
-                            if client_stream.write_all(&event_bytes).await.is_err() {
-                                break; // Client disconnected
-                            }
-                            if client_stream.write_all(b"\n").await.is_err() {
-                                break; // Client disconnected
+            tokio::spawn(async move {
+                loop {
+                    match event_rx.recv().await {
+                        Ok(event) => {
+                            // Only send events that match subscription
+                            if subscribed_set.contains(&event.event_type()) {
+                                let Ok(event_bytes) = serde_json::to_vec(&Response::Event(event))
+                                else {
+                                    continue;
+                                };
+                                if client_stream.write_all(&event_bytes).await.is_err()
+                                    || client_stream.write_all(b"\n").await.is_err()
+                                {
+                                    break; // Client disconnected
+                                }
                             }
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Log lag but continue - subscriber missed some events
-                        log_warning!(
-                            logger,
-                            Facility::Supervisor,
-                            &format!("Event subscriber lagged by {} events", n)
-                        );
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            // Log lag but continue - subscriber missed some events
+                            log_warning!(
+                                logger,
+                                Facility::Supervisor,
+                                &format!("Event subscriber lagged by {} events", n)
+                            );
+                        }
                     }
                 }
-            }
+            });
             return Ok(());
         } else {
             // Event subscriptions not available
