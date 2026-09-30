@@ -72,13 +72,13 @@ mcrctl remove --name video-feed
 
 ## IGMP (Internet Group Management Protocol)
 
-MCR implements IGMPv2 for discovering local multicast receivers.
+MCR runs an IGMP querier to discover local multicast receivers. Its queries are IGMPv3 (RFC 3376 §4.1) without source lists, so hosts stay in IGMPv3 mode (§7.2.1); it takes IGMPv1, v2 and v3 reports, and ignores leaves for a group while an IGMPv1 host is present (RFC 2236 §4).
 
 ### Features
 
 | Feature | Status | Description |
 |---------|--------|-------------|
-| IGMPv2 Querier | Supported | Sends periodic membership queries |
+| IGMP Querier | Supported | Sends periodic IGMPv3 General Queries |
 | Membership Reports | Supported | Tracks group joins from hosts |
 | Leave Processing | Supported | Removes groups when hosts leave |
 | Query Interval | Configurable | Default 125 seconds |

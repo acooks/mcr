@@ -290,9 +290,9 @@ MCR includes optional support for multicast routing protocols, transforming it f
     └─────────┘       └─────────┘       └─────────┘
 ```
 
-### IGMP Querier (RFC 2236)
+### IGMP Querier (RFC 2236, RFC 3376)
 
-When configured, MCR acts as an IGMPv2 querier on specified interfaces:
+When configured, MCR acts as an IGMP querier on specified interfaces. Its General and Group-Specific Queries are IGMPv3 (RFC 3376 §4.1) without source lists:
 
 - **Querier Election:** Lower IP address wins. MCR tracks other queriers and yields if a lower-IP querier is detected.
 - **Group Membership Tracking:** Maintains per-interface group membership with RFC-compliant timers.

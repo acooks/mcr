@@ -21,6 +21,9 @@ mod log_level_control; // 2 tests: IPC communication for log level control (comm
 #[path = "integration/rule_management.rs"]
 mod rule_management; // 1 test: E2E rule propagation from supervisor to data plane workers
 
+#[path = "integration/rule_lookup.rs"]
+mod rule_lookup; // (S,G) and (*,G) rules on one input: one rule per packet (requires root)
+
 #[path = "integration/test_basic.rs"]
 mod test_basic; // Network integration tests with veth pairs and namespaces (requires root)
 

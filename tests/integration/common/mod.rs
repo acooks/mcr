@@ -35,6 +35,7 @@ macro_rules! require_root {
 pub mod control_client;
 pub mod mcr;
 pub mod network;
+pub mod packet;
 pub mod stats;
 pub mod traffic;
 

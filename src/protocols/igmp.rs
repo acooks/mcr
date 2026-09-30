@@ -26,9 +26,13 @@
 //! | Type | Value | Description |
 //! |------|-------|-------------|
 //! | Membership Query | 0x11 | Sent by querier |
-//! | V1 Membership Report | 0x12 | Legacy (ignored) |
+//! | V1 Membership Report | 0x12 | Host joined group; leaves ignored while a v1 host is present |
 //! | V2 Membership Report | 0x16 | Host joined group |
 //! | Leave Group | 0x17 | Host left group |
+//!
+//! IGMPv3 reports (0x22) are translated into 0x16/0x17 events by the packet
+//! receiver in `supervisor/protocol_state.rs`, keeping group-level membership
+//! only (RFC 3376 §7.3.2).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -47,7 +51,6 @@ pub const DEFAULT_QUERY_INTERVAL: Duration = Duration::from_secs(125);
 pub const DEFAULT_QUERY_RESPONSE_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_ROBUSTNESS_VARIABLE: u8 = 2;
 pub const DEFAULT_LAST_MEMBER_QUERY_INTERVAL: Duration = Duration::from_secs(1);
-pub const DEFAULT_LAST_MEMBER_QUERY_COUNT: u8 = 2;
 
 /// All IGMP routers multicast address (224.0.0.1)
 pub const ALL_HOSTS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
@@ -86,8 +89,6 @@ pub struct IgmpConfig {
     pub robustness_variable: u8,
     /// Time between group-specific queries after Leave
     pub last_member_query_interval: Duration,
-    /// Number of group-specific queries to send after Leave
-    pub last_member_query_count: u8,
 }
 
 impl Default for IgmpConfig {
@@ -97,12 +98,21 @@ impl Default for IgmpConfig {
             query_response_interval: DEFAULT_QUERY_RESPONSE_INTERVAL,
             robustness_variable: DEFAULT_ROBUSTNESS_VARIABLE,
             last_member_query_interval: DEFAULT_LAST_MEMBER_QUERY_INTERVAL,
-            last_member_query_count: DEFAULT_LAST_MEMBER_QUERY_COUNT,
         }
     }
 }
 
 impl IgmpConfig {
+    /// Last Member Query Count: the Robustness Variable (RFC 3376 §8.9)
+    pub fn last_member_query_count(&self) -> u8 {
+        self.robustness_variable
+    }
+
+    /// Last Member Query Time, LMQI × LMQC (RFC 3376 §8.8)
+    pub fn last_member_query_time(&self) -> Duration {
+        self.last_member_query_interval * self.last_member_query_count() as u32
+    }
+
     /// Compute the Group Membership Interval for this config
     pub fn group_membership_interval(&self) -> Duration {
         group_membership_interval(
@@ -163,6 +173,9 @@ pub struct GroupState {
     pub pending_queries: u8,
     /// Timer for group-specific query
     pub query_timer: Option<Instant>,
+    /// Older Host Present timer: until then, an IGMPv1 host is a member and
+    /// leaves are ignored (RFC 2236 §4, RFC 3376 §7.3.2)
+    pub v1_host_until: Option<Instant>,
 }
 
 impl GroupState {
@@ -174,6 +187,7 @@ impl GroupState {
             last_reporter: None,
             pending_queries: 0,
             query_timer: None,
+            v1_host_until: None,
         }
     }
 
@@ -246,8 +260,11 @@ impl InterfaceIgmpState {
     pub fn received_query(&mut self, src_ip: Ipv4Addr, now: Instant) -> Vec<TimerRequest> {
         let mut timers = Vec::new();
 
-        if src_ip == self.interface_ip {
-            // Ignore our own queries
+        // Ignore our own queries, and a query from 0.0.0.0: it comes from a
+        // snooping switch or bridge querying without an address, not from a
+        // multicast router (RFC 4541 §2.1.1), and would win every
+        // lowest-address election while no host treats it as a router.
+        if src_ip == self.interface_ip || src_ip.is_unspecified() {
             return timers;
         }
 
@@ -315,6 +332,22 @@ impl InterfaceIgmpState {
         timers
     }
 
+    /// Handle receiving an IGMPv1 report: a membership report that also
+    /// starts the group's Older Host Present timer, the Older Host Present
+    /// Interval (RFC 3376 §8.13) being the Group Membership Interval.
+    pub fn received_v1_report(
+        &mut self,
+        src_ip: Ipv4Addr,
+        group: Ipv4Addr,
+        now: Instant,
+    ) -> Vec<TimerRequest> {
+        let timers = self.received_report(src_ip, group, now);
+        if let Some(state) = self.groups.get_mut(&group) {
+            state.v1_host_until = Some(now + self.config.group_membership_interval());
+        }
+        timers
+    }
+
     /// Handle receiving a Leave message
     pub fn received_leave(&mut self, group: Ipv4Addr, now: Instant) -> Vec<TimerRequest> {
         let mut timers = Vec::new();
@@ -324,19 +357,39 @@ impl InterfaceIgmpState {
             return timers;
         }
 
-        // Check if we have this group
+        // A v1 host does not answer the queries a leave triggers, so the
+        // leave is ignored while one is present (RFC 2236 §4)
+        if self
+            .groups
+            .get(&group)
+            .and_then(|g| g.v1_host_until)
+            .is_some_and(|until| now < until)
+        {
+            return timers;
+        }
+
+        // RFC 3376 §6.6.3.1: lower the group timer to LMQT, send the first
+        // Group-Specific Query now and the rest every LMQI. The group goes
+        // at LMQT unless a report refreshes it.
         if let Some(state) = self.groups.get_mut(&group) {
-            // Start group-specific query process
-            state.pending_queries = self.config.last_member_query_count;
-            let query_time = now + self.config.last_member_query_interval;
-            state.query_timer = Some(query_time);
+            state.pending_queries = self.config.last_member_query_count();
+            state.query_timer = Some(now);
+            state.expires_at = now + self.config.last_member_query_time();
 
             timers.push(TimerRequest {
                 timer_type: TimerType::IgmpGroupQuery {
                     interface: self.interface.clone(),
                     group,
                 },
-                fire_at: query_time,
+                fire_at: now,
+                replace_existing: true,
+            });
+            timers.push(TimerRequest {
+                timer_type: TimerType::IgmpGroupExpiry {
+                    interface: self.interface.clone(),
+                    group,
+                },
+                fire_at: state.expires_at,
                 replace_existing: true,
             });
         }
@@ -358,8 +411,9 @@ impl InterfaceIgmpState {
                 state.pending_queries -= 1;
                 send_query = true;
 
+                // The group timer was lowered to LMQT at the leave; only the
+                // remaining queries are scheduled here.
                 if state.pending_queries > 0 {
-                    // Schedule next group-specific query
                     let query_time = now + self.config.last_member_query_interval;
                     state.query_timer = Some(query_time);
 
@@ -369,21 +423,6 @@ impl InterfaceIgmpState {
                             group,
                         },
                         fire_at: query_time,
-                        replace_existing: true,
-                    });
-                } else {
-                    // Last query - schedule final expiry check
-                    let expiry = now
-                        + self.config.last_member_query_interval
-                            * self.config.robustness_variable as u32;
-                    state.expires_at = expiry;
-
-                    timers.push(TimerRequest {
-                        timer_type: TimerType::IgmpGroupExpiry {
-                            interface: self.interface.clone(),
-                            group,
-                        },
-                        fire_at: expiry,
                         replace_existing: true,
                     });
                 }
@@ -472,42 +511,72 @@ impl InterfaceIgmpState {
     }
 }
 
-/// Builder for IGMP Membership Query packets
+/// Encode a Max Resp Code or QQIC (RFC 3376 §4.1.1, §4.1.7): values below
+/// 128 as is, larger ones as 1|exp|mant with value = (mant | 0x10) << (exp + 3),
+/// rounded down. Values past the largest code (31744) saturate.
+pub fn encode_igmpv3_code(value: u32) -> u8 {
+    if value < 128 {
+        return value as u8;
+    }
+    for exp in 0..8u32 {
+        let mant = value >> (exp + 3);
+        if mant < 0x20 {
+            return 0x80 | ((exp as u8) << 4) | (mant as u8 & 0x0F);
+        }
+    }
+    0xFF
+}
+
+/// Builder for IGMPv3 Membership Query packets (RFC 3376 §4.1), without
+/// source lists. A host that hears an 8-octet IGMPv2 query drops into IGMPv2
+/// mode and stops reporting sources (§7.2.1), so mcrd sends only these.
 #[derive(Debug)]
 pub struct IgmpQueryBuilder {
-    /// Max response time (in 1/10 seconds)
-    pub max_resp_time: u8,
+    /// Max Resp Time in tenths of a second
+    pub max_resp_tenths: u32,
     /// Group address (0.0.0.0 for general query)
     pub group: Ipv4Addr,
+    /// Suppress Router-Side Processing (§4.1.5)
+    pub suppress: bool,
+    /// Querier's Robustness Variable (§4.1.6)
+    pub qrv: u8,
+    /// Querier's Query Interval in seconds (§4.1.7)
+    pub qqi_secs: u32,
 }
 
 impl IgmpQueryBuilder {
-    /// Create a general query (all groups)
-    pub fn general_query(max_resp_time_tenths: u8) -> Self {
+    /// Create a General Query; Max Resp Time is the Query Response Interval
+    pub fn general_query(config: &IgmpConfig) -> Self {
         Self {
-            max_resp_time: max_resp_time_tenths,
+            max_resp_tenths: (config.query_response_interval.as_millis() / 100) as u32,
             group: Ipv4Addr::UNSPECIFIED,
+            suppress: false,
+            qrv: config.robustness_variable,
+            qqi_secs: config.query_interval.as_secs() as u32,
         }
     }
 
-    /// Create a group-specific query
-    pub fn group_specific_query(group: Ipv4Addr, max_resp_time_tenths: u8) -> Self {
+    /// Create a Group-Specific Query; Max Resp Time is the Last Member Query
+    /// Interval (§8.8)
+    pub fn group_specific_query(group: Ipv4Addr, config: &IgmpConfig, suppress: bool) -> Self {
         Self {
-            max_resp_time: max_resp_time_tenths,
+            max_resp_tenths: (config.last_member_query_interval.as_millis() / 100) as u32,
             group,
+            suppress,
+            qrv: config.robustness_variable,
+            qqi_secs: config.query_interval.as_secs() as u32,
         }
     }
 }
 
 impl PacketBuilder for IgmpQueryBuilder {
     fn build(&self) -> Vec<u8> {
-        let mut packet = Vec::with_capacity(8);
+        let mut packet = Vec::with_capacity(12);
 
         // Type: Membership Query (0x11)
         packet.push(IGMP_MEMBERSHIP_QUERY);
 
-        // Max Response Time
-        packet.push(self.max_resp_time);
+        packet.push(encode_igmpv3_code(self.max_resp_tenths));
 
         // Checksum placeholder
         packet.push(0);
@@ -515,6 +584,14 @@ impl PacketBuilder for IgmpQueryBuilder {
 
         // Group Address
         packet.extend_from_slice(&self.group.octets());
+
+        // Resv | S | QRV; a QRV above 7 is sent as 0 (§4.1.6)
+        let qrv = if self.qrv <= 7 { self.qrv } else { 0 };
+        packet.push(((self.suppress as u8) << 3) | qrv);
+        packet.push(encode_igmpv3_code(self.qqi_secs));
+
+        // Number of Sources: none
+        packet.extend_from_slice(&0u16.to_be_bytes());
 
         // Calculate and insert checksum
         let checksum = self.calculate_checksum(&packet);
@@ -718,6 +795,22 @@ mod tests {
     }
 
     #[test]
+    fn test_unspecified_source_query_is_not_a_querier() {
+        let mut state = InterfaceIgmpState::new(
+            "eth0".to_string(),
+            "192.168.1.10".parse().unwrap(),
+            IgmpConfig::default(),
+        );
+
+        // RFC 4541 §2.1.1: a 0.0.0.0 query is not from a multicast router.
+        let timers = state.received_query(Ipv4Addr::UNSPECIFIED, Instant::now());
+        assert!(state.is_querier);
+        assert!(state.other_querier.is_none());
+        assert!(timers.is_empty());
+        assert_eq!(state.querier_ip(), state.interface_ip);
+    }
+
+    #[test]
     fn test_membership_report() {
         let mut state = InterfaceIgmpState::new(
             "eth0".to_string(),
@@ -756,6 +849,51 @@ mod tests {
         assert!(state.groups.get(&group).unwrap().pending_queries > 0);
     }
 
+    /// Given a leave for a group with members, RFC 3376 §6.6.3.1: the first
+    /// Group-Specific Query is due at once, the group timer is lowered to
+    /// LMQT = LMQI × LMQC (§8.8), and LMQC is the Robustness Variable (§8.9).
+    /// The queries all go before LMQT and do not move the group timer.
+    #[test]
+    fn test_leave_queries_at_once_and_expires_at_lmqt() {
+        let config = IgmpConfig {
+            robustness_variable: 3,
+            ..IgmpConfig::default()
+        };
+        let lmqi = config.last_member_query_interval;
+        let mut state =
+            InterfaceIgmpState::new("eth0".to_string(), "192.168.1.1".parse().unwrap(), config);
+        let now = Instant::now();
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        state.received_report("192.168.1.100".parse().unwrap(), group, now);
+
+        let timers = state.received_leave(group, now);
+        let fire_at = |want: fn(&TimerType) -> bool| {
+            timers
+                .iter()
+                .find(|t| want(&t.timer_type))
+                .map(|t| t.fire_at)
+                .unwrap()
+        };
+        let query_at = fire_at(|t| matches!(t, TimerType::IgmpGroupQuery { .. }));
+        let expiry_at = fire_at(|t| matches!(t, TimerType::IgmpGroupExpiry { .. }));
+        assert_eq!(query_at, now);
+        assert_eq!(expiry_at, now + lmqi * 3);
+
+        let mut at = query_at;
+        let mut sent = 0;
+        loop {
+            let (next, send) = state.group_query_expired(group, at);
+            sent += send as u32;
+            match next.first() {
+                Some(t) => at = t.fire_at,
+                None => break,
+            }
+        }
+        assert_eq!(sent, 3);
+        assert!(at < expiry_at);
+        assert_eq!(state.groups[&group].expires_at, expiry_at);
+    }
+
     #[test]
     fn test_igmp_header_parse() {
         // General query: type=0x11, max_resp=100 (10s), checksum=0, group=0.0.0.0
@@ -779,26 +917,65 @@ mod tests {
         assert_eq!(header.group, "239.1.1.1".parse::<Ipv4Addr>().unwrap());
     }
 
-    #[test]
-    fn test_query_builder_general() {
-        let builder = IgmpQueryBuilder::general_query(100);
-        let packet = builder.build();
-
-        assert_eq!(packet.len(), 8);
-        assert_eq!(packet[0], IGMP_MEMBERSHIP_QUERY);
-        assert_eq!(packet[1], 100);
-        // Group should be 0.0.0.0
-        assert_eq!(&packet[4..8], &[0, 0, 0, 0]);
+    /// Ones'-complement sum over the message; 0xFFFF for a correct checksum.
+    fn igmp_sum(packet: &[u8]) -> u16 {
+        let mut sum: u32 = packet
+            .chunks(2)
+            .map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum > 0xFFFF {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        sum as u16
     }
 
+    /// Given the default config (QRI 10 s, RV 2, QI 125 s), a General Query
+    /// is the 12-octet IGMPv3 form of RFC 3376 §4.1: Max Resp Code 100
+    /// (tenths), group 0.0.0.0, S 0, QRV 2, QQIC 125, no sources, and a
+    /// valid checksum.
+    #[test]
+    fn test_query_builder_general() {
+        let packet = IgmpQueryBuilder::general_query(&IgmpConfig::default()).build();
+
+        assert_eq!(packet.len(), 12);
+        assert_eq!(packet[0], IGMP_MEMBERSHIP_QUERY);
+        assert_eq!(packet[1], 100);
+        assert_eq!(&packet[4..8], &[0, 0, 0, 0]);
+        assert_eq!(packet[8], 0x02);
+        assert_eq!(packet[9], 125);
+        assert_eq!(&packet[10..12], &[0, 0]);
+        assert_eq!(igmp_sum(&packet), 0xFFFF);
+    }
+
+    /// Given the default config, a Group-Specific Query carries the group,
+    /// Max Resp Code = LMQI (1 s, §8.8), and the S flag when asked (§4.1.5).
     #[test]
     fn test_query_builder_group_specific() {
-        let builder = IgmpQueryBuilder::group_specific_query("239.2.2.2".parse().unwrap(), 10);
-        let packet = builder.build();
+        let config = IgmpConfig::default();
+        let group = "239.2.2.2".parse().unwrap();
+        let plain = IgmpQueryBuilder::group_specific_query(group, &config, false).build();
+        let suppressed = IgmpQueryBuilder::group_specific_query(group, &config, true).build();
 
-        assert_eq!(packet.len(), 8);
-        assert_eq!(packet[0], IGMP_MEMBERSHIP_QUERY);
-        assert_eq!(&packet[4..8], &[239, 2, 2, 2]);
+        assert_eq!(plain.len(), 12);
+        assert_eq!(plain[1], 10);
+        assert_eq!(&plain[4..8], &[239, 2, 2, 2]);
+        assert_eq!(plain[8], 0x02);
+        assert_eq!(suppressed[8], 0x0A);
+        assert_eq!(igmp_sum(&suppressed), 0xFFFF);
+    }
+
+    /// RFC 3376 §4.1.1: codes below 128 are the value; from 128 the code is
+    /// 1|exp|mant with value (mant | 0x10) << (exp + 3). 128 is exp 0, mant 0
+    /// (0x80); 31744 = 0x1F << 10 is the largest (0xFF); 136 = 0x11 << 3 is
+    /// 0x81. A value between codes rounds down to the lower one.
+    #[test]
+    fn test_igmpv3_code_encoding() {
+        assert_eq!(encode_igmpv3_code(127), 127);
+        assert_eq!(encode_igmpv3_code(128), 0x80);
+        assert_eq!(encode_igmpv3_code(136), 0x81);
+        assert_eq!(encode_igmpv3_code(143), 0x81);
+        assert_eq!(encode_igmpv3_code(31744), 0xFF);
+        assert_eq!(encode_igmpv3_code(1_000_000), 0xFF);
     }
 
     #[test]
