@@ -232,7 +232,7 @@ mcrctl list
 mcrctl worker-stats
 ```
 
-`packets_received` 0 means nothing arrived on the input interface. `rules_not_matched` rising means it arrived and matched no rule. `fragments_dropped` rising means the datagrams are larger than the input link's MTU; MCR does not relay fragments.
+`packets_received` 0 means nothing arrived on the input interface. `rules_not_matched` rising means it arrived and matched no rule. `fragments_dropped` rising means the datagrams are larger than the input link's MTU; MCR does not relay fragments, and reassembles only ESP that an ESP rule matches.
 
 **Common causes:**
 

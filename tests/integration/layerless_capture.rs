@@ -457,6 +457,51 @@ async fn mcrd_relays_esp_captured_on_layerless_bearer() {
     );
 }
 
+/// The two fragments a sender whose path MTU is below an ESP datagram emits
+/// for it, after encryption (RFC 4303 §3.3.5): the first carries the first
+/// 16 bytes of the 24-byte ESP datagram (its header included) with MF set,
+/// the second the rest at fragment offset 16 / 8 = 2 (RFC 791 §3.1).
+fn build_fragmented_ipv4_esp(spi: u32, dst: [u8; 4]) -> [Vec<u8>; 2] {
+    let whole = build_ipv4_esp(spi, dst);
+    let esp = &whole[20..];
+    let frag = |flags_offset: u16, body: &[u8]| {
+        let mut h = whole[..20].to_vec();
+        h[2..4].copy_from_slice(&((20 + body.len()) as u16).to_be_bytes());
+        h[4..6].copy_from_slice(&0x5151u16.to_be_bytes());
+        h[6..8].copy_from_slice(&flags_offset.to_be_bytes());
+        h[10..12].copy_from_slice(&[0, 0]);
+        let csum = ipv4_checksum(&h);
+        h[10..12].copy_from_slice(&csum.to_be_bytes());
+        h.extend_from_slice(body);
+        h
+    };
+    [frag(0x2000, &esp[..16]), frag(16 / 8, &esp[16..])]
+}
+
+/// Given an ESP datagram that arrives on the layerless link as two
+/// fragments, the worker reassembles it and matches it once. ESP is relayed
+/// from its header onward, so a worker that drops fragments loses every
+/// datagram larger than the sender's path MTU.
+#[tokio::test]
+async fn a_fragmented_esp_datagram_is_reassembled_and_matched() {
+    require_root!();
+
+    let dst = [10, 0, 0, 2];
+    let (rx, matched) = layerless_stats(
+        dst,
+        r#"outputs: [{ interface: "mcrout0", group: "239.0.0.2", port: 6000 }],
+                egress: "forward""#,
+        &build_fragmented_ipv4_esp(0xDEAD_BEEF, dst),
+    )
+    .await;
+
+    assert_eq!(rx, 2 * INJECTED, "every injected fragment must be captured");
+    assert_eq!(
+        matched, INJECTED,
+        "each fragment pair must reassemble into one matched ESP datagram"
+    );
+}
+
 /// Given a Forward rule capturing on a layerless TUN, the device set
 /// admin-down, then deleted and re-created under the same name with the same
 /// ifindex, ESP injected on the new device is captured and matched again.
@@ -909,6 +954,12 @@ async fn a_worker_that_never_sends_still_reports_its_captures() {
 /// to `dst` as inbound, and return `(rx, matched)` from the TUN worker's last
 /// [STATS] line. Panics if that worker wrote none.
 async fn layerless_esp_stats(dst: [u8; 4], rule_tail: &str) -> (u64, u64) {
+    layerless_stats(dst, rule_tail, &[build_ipv4_esp(0xDEAD_BEEF, dst)]).await
+}
+
+/// [`layerless_esp_stats`], injecting each of `pkts` in turn, [`INJECTED`]
+/// times over.
+async fn layerless_stats(dst: [u8; 4], rule_tail: &str, pkts: &[Vec<u8>]) -> (u64, u64) {
     let _ns = NetworkNamespace::enter().expect("enter netns");
     run_cmd(&["link", "set", "lo", "up"]);
 
@@ -971,12 +1022,15 @@ async fn layerless_esp_stats(dst: [u8; 4], rule_tail: &str) -> (u64, u64) {
     // per stats interval (100 ms), so a burst inside one interval leaves only
     // its first packet in a snapshot. One more packet after the interval has
     // passed pushes a snapshot from the receive path that counts all of them.
-    let pkt = build_ipv4_esp(0xDEAD_BEEF, dst);
     for _ in 0..INJECTED - 1 {
-        inject(tun.as_raw_fd(), &pkt);
+        for pkt in pkts {
+            inject(tun.as_raw_fd(), pkt);
+        }
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    inject(tun.as_raw_fd(), &pkt);
+    for pkt in pkts {
+        inject(tun.as_raw_fd(), pkt);
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let log = std::fs::read_to_string(mcr.log_path()).expect("read mcrd log");

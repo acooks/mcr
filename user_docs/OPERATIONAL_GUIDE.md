@@ -58,7 +58,7 @@ The Egress stats line shows how many packets are being sent out.
 **Example:**
 `[STATS:DROP] if=eth0 t_ms=5000 fragments=15`
 
-- **`fragments`**: IPv4 fragments received and dropped. MCR neither reassembles nor relays fragments, so a multicast datagram larger than the input link's MTU is never relayed; each of its fragments counts here. On shutdown the total is logged as `[STATS:Drop FINAL] total: fragments=N`.
+- **`fragments`**: IPv4 fragments received and dropped. MCR does not relay fragments and reassembles only ESP datagrams an ESP rule matches, so any other datagram larger than the input link's MTU is never relayed; each of its fragments counts here. On shutdown the total is logged as `[STATS:Drop FINAL] total: fragments=N`.
 
 ## Troubleshooting & Common Scenarios
 

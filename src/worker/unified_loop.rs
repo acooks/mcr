@@ -283,6 +283,9 @@ fn l2_header_len_for_socket(socket: &Socket) -> usize {
 pub struct UnifiedDataPlane {
     ring: IoUring,
 
+    // Fragmented ESP datagrams awaiting their remaining fragments.
+    esp_reassembly: super::esp_reassembly::EspReassembler,
+
     // Interface this worker captures on, and the ifindex its capture socket
     // was bound to at startup. The pair stops matching when the interface is
     // deleted, or re-created under the same name with another ifindex.
@@ -550,6 +553,7 @@ impl UnifiedDataPlane {
 
         let mut unified = Self {
             ring: IoUring::new(config.queue_depth)?,
+            esp_reassembly: Default::default(),
             interface_name: interface_name.to_string(),
             bound_ifindex,
             capture_down: false,
@@ -1304,11 +1308,29 @@ impl UnifiedDataPlane {
             bytes_received = bytes_received.saturating_sub(VNET_HDR_LEN);
             finish_offloaded_checksum(&hdr, &mut buffer[start..start + bytes_received]);
         }
-        let frame = &buffer[start..start + bytes_received];
+        let mut frame = &buffer[start..start + bytes_received];
 
         if self.config.track_stats {
             self.stats.packets_received += 1;
             self.stats.bytes_received += bytes_received as u64;
+        }
+
+        // A fragment of an ESP datagram a rule wants is held until the
+        // datagram is complete; the reassembled packet is then the frame,
+        // so the payload offsets below are taken from the bytes they index.
+        let reassembled;
+        if self.is_ipv4_fragment(frame) {
+            match self.reassemble_esp(frame) {
+                Some(whole) => {
+                    reassembled = whole;
+                    frame = &reassembled;
+                }
+                None => {
+                    self.maybe_push_stats();
+                    self.recv_buffers.push(buffer);
+                    return Ok(());
+                }
+            }
         }
 
         // Parse packet and lookup rule(s) - populates self.targets for fan-out support
@@ -1675,6 +1697,43 @@ impl UnifiedDataPlane {
         }
         self.maybe_push_stats();
         Ok(())
+    }
+
+    /// Whether `frame` holds an IPv4 fragment (MF set or a nonzero offset).
+    fn is_ipv4_fragment(&self, frame: &[u8]) -> bool {
+        frame.get(self.l2_header_len..).is_some_and(|ip| {
+            ip.len() >= 20 && ip[0] >> 4 == 4 && u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0
+        })
+    }
+
+    /// Hold an ESP fragment for a destination an ESP rule matches until its
+    /// datagram is complete, and return the reassembled packet then. Any
+    /// other fragment, or one that cannot be reassembled, is dropped and
+    /// counted.
+    fn reassemble_esp(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        let ip = packet.get(self.l2_header_len..)?;
+        let wanted = ip.len() >= 20 && ip[9] == 50 && {
+            let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+            let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+            lookup_rule(&self.rules, src, dst, 50, 0).is_some()
+                || lookup_rule(&self.encap_rules, src, dst, 50, 0).is_some()
+        };
+        let offer = if wanted {
+            self.esp_reassembly
+                .offer(packet, self.l2_header_len, std::time::Instant::now())
+        } else {
+            super::esp_reassembly::Offer::Dropped
+        };
+        match offer {
+            super::esp_reassembly::Offer::Complete(whole) => Some(whole),
+            super::esp_reassembly::Offer::Held => None,
+            super::esp_reassembly::Offer::Dropped => {
+                if self.config.track_stats {
+                    self.stats.fragments_dropped += 1;
+                }
+                None
+            }
+        }
     }
 
     /// Process a received packet and determine where to forward it.
