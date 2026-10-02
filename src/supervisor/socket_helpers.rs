@@ -296,18 +296,18 @@ pub(crate) fn get_interface_index(interface_name: &str) -> Result<i32> {
 /// Whether `ifindex` is still the device called `name` in this network
 /// namespace: `name` (its primary name or an altname) resolves to it.
 ///
-/// Deleting a device and re-creating it under the same name gives the name
-/// a new ifindex, and every socket bound to the old one is dead for good.
-/// Admin-down keeps the ifindex. So a bound socket needs re-creating exactly
-/// when this returns false: the name is gone or now resolves to another
-/// index.
+/// Admin-down keeps the ifindex. When this returns false (the name is gone
+/// or resolves to another index), a socket bound to `ifindex` needs
+/// re-creating. True does not prove the socket is live: a device deleted and
+/// re-created under the same name can get the same ifindex (a device created
+/// in a fresh namespace and moved in keeps its index when it is free), and
+/// every socket bound to the old one is dead for good. A worker settles that
+/// from its own socket, whose `getsockname` ifindex the kernel resets to -1
+/// at NETDEV_UNREGISTER.
 ///
 /// The reverse lookup, `if_indextoname(ifindex) == name`, is not used: it
 /// returns only the primary name, so it would call every device the caller
-/// knows by an altname (systemd's enx<MAC> on USB NICs) stale. Nor is
-/// `getsockname`'s `sll_ifindex`: the kernel reports ENETDOWN to a capture
-/// socket at NETDEV_DOWN and resets its ifindex to -1 only later, at
-/// NETDEV_UNREGISTER, with no second error.
+/// knows by an altname (systemd's enx<MAC> on USB NICs) stale.
 pub(crate) fn ifindex_names(name: &str, ifindex: i32) -> bool {
     ifindex > 0 && get_interface_index(name).ok() == Some(ifindex)
 }

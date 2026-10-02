@@ -35,6 +35,9 @@ const IFF_TUN: i16 = 0x0001;
 const IFF_NO_PI: i16 = 0x1000;
 // _IOW('T', 202, int) — TUNSETIFF
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+// _IOW('T', 218, unsigned int) — TUNSETIFINDEX: the ifindex TUNSETIFF registers
+// the new device with
+const TUNSETIFINDEX: libc::c_ulong = 0x4004_54da;
 // SIOCGIFHWADDR — get interface hardware address; ifr_hwaddr.sa_family is the
 // ARPHRD_* type. Unlike /sys/class/net/<if>/type, this ioctl queries the
 // socket's network namespace directly, so it is correct even when sysfs has
@@ -74,10 +77,16 @@ fn arphrd_type(ifname: &str) -> std::io::Result<u32> {
 /// Returns the owned fd. The interface exists for as long as the fd is open;
 /// writing a raw IP packet to it injects an *inbound* packet on the link.
 fn create_tun(name: &str) -> std::io::Result<OwnedFd> {
+    create_tun_at(name, None)
+}
+
+/// [`create_tun`], registering the device with `ifindex` when given.
+fn create_tun_at(name: &str, ifindex: Option<u32>) -> std::io::Result<OwnedFd> {
     assert!(name.len() < 16, "interface name too long");
 
     let path = std::ffi::CString::new("/dev/net/tun").unwrap();
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+    // Close-on-exec: an mcrd spawned later must not hold the device open.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -96,6 +105,14 @@ fn create_tun(name: &str) -> std::io::Result<OwnedFd> {
         *slot = b as libc::c_char;
     }
     ifr.flags = IFF_TUN | IFF_NO_PI;
+
+    if let Some(index) = ifindex {
+        // SAFETY: owned fd is valid; TUNSETIFINDEX reads one unsigned int.
+        let r = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETIFINDEX, &index as *const u32) };
+        if r < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
 
     // SAFETY: owned fd is valid; ifr is a correctly-sized ifreq for TUNSETIFF.
     let r = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSETIFF, &mut ifr as *mut _) };
@@ -438,6 +455,137 @@ async fn mcrd_relays_esp_captured_on_layerless_bearer() {
          rx>0 with matched=0 is exactly the pre-fix sysfs-detection failure — the \
          parser skipped a 14-byte Ethernet header the layerless interface does not have"
     );
+}
+
+/// Given a Forward rule capturing on a layerless TUN, the device set
+/// admin-down, then deleted and re-created under the same name with the same
+/// ifindex, ESP injected on the new device is captured and matched again.
+///
+/// The kernel reports ENETDOWN to the capture socket once, at the admin-down,
+/// while the name still has the ifindex. The deletion resets the socket's
+/// ifindex to -1 with no further error (net/packet/af_packet.c,
+/// packet_notifier), and nothing arrives on it again. Every staleness check
+/// that compares the name's ifindex with the bound one passes once the new
+/// device has the old index, so a worker that only does that keeps the dead
+/// socket for good and this test sees no capture after the replacement. The
+/// supervisor is stopped across the replacement so that its own check of the
+/// removal runs after it, and cannot be what re-binds the worker.
+#[tokio::test]
+async fn capture_resumes_after_its_device_is_replaced_at_the_same_ifindex() {
+    require_root!();
+
+    let _ns = NetworkNamespace::enter().expect("enter netns");
+    run_cmd(&["link", "set", "lo", "up"]);
+    let in_if = "mcrtun0";
+    let tun = create_tun(in_if).expect("create TUN");
+    run_cmd(&["link", "set", in_if, "up"]);
+    let ifindex = unsafe {
+        let cname = std::ffi::CString::new(in_if).unwrap();
+        libc::if_nametoindex(cname.as_ptr())
+    };
+    assert!(ifindex > 0, "if_nametoindex({in_if})");
+    let veth = VethPair::create("mcrout0", "mcrout1")
+        .await
+        .expect("create veth");
+    veth.up().await.expect("veth up");
+
+    let config = r#"{
+        rules: [
+            {
+                name: "esp-relay",
+                input: { interface: "mcrtun0", group: "10.0.0.2", port: 0, protocol: "esp" },
+                outputs: [{ interface: "mcrout0", group: "239.0.0.2", port: 6000 }],
+                egress: "forward"
+            }
+        ]
+    }"#;
+    let mcr = McrInstance::builder()
+        .config_content(config)
+        .num_workers(1)
+        .env("MCR_STATS_INTERVAL_MS", "100")
+        .start_async()
+        .await
+        .expect("start mcrd");
+    let client = ControlClient::new(mcr.control_socket());
+    let mut ready = false;
+    for _ in 0..50 {
+        if matches!(client.list_workers().await, Ok(w) if !w.is_empty()) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "mcrd worker for {in_if} never came up");
+
+    let pkt = build_ipv4_esp(0xDEAD_BEEF, [10, 0, 0, 2]);
+    let (mark, before) = inject_then_stats(&mcr, &pkt, 0, tun.as_raw_fd(), 1, in_if).await;
+    let (pid_before, matched_before) = before.expect("no [STATS] line before the replacement");
+    assert!(matched_before > 0, "no capture before the replacement");
+
+    // Admin-down: the worker's one ENETDOWN, with the name still on ifindex.
+    run_cmd(&["link", "set", in_if, "down"]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Replace the device while the supervisor is stopped, so its link
+    // monitor sees the removal only once the new device has the old index:
+    // the case of a supervisor that is slow, or whose monitor has stopped.
+    // The worker, a separate process, keeps running.
+    let supervisor = nix::unistd::Pid::from_raw(mcr.pid() as i32);
+    nix::sys::signal::kill(supervisor, nix::sys::signal::Signal::SIGSTOP).expect("stop mcrd");
+    run_cmd(&["link", "del", in_if]);
+    drop(tun);
+    let tun = create_tun_at(in_if, Some(ifindex)).expect("re-create TUN at the same ifindex");
+    run_cmd(&["link", "set", in_if, "up"]);
+    nix::sys::signal::kill(supervisor, nix::sys::signal::Signal::SIGCONT).expect("resume mcrd");
+
+    let (_, after) = inject_then_stats(&mcr, &pkt, mark, tun.as_raw_fd(), 5, in_if).await;
+    // Counters are cumulative per worker: the same worker must have matched
+    // more, a new one anything at all.
+    let resumed = match after {
+        Some((pid, matched)) if pid == pid_before => matched > matched_before,
+        Some((_, matched)) => matched > 0,
+        None => false,
+    };
+    assert!(
+        resumed,
+        "no capture in the 5 s after {in_if} was replaced at ifindex {ifindex} \
+         (before: worker {pid_before} matched {matched_before}; after: {after:?}): \
+         the worker kept a capture socket whose device is gone"
+    );
+}
+
+/// Inject `pkt` on `fd` once per 200 ms for `secs`, then return the mcrd
+/// log's length and the [`last_worker_matched`] of its part after byte
+/// `from`.
+async fn inject_then_stats(
+    mcr: &McrInstance,
+    pkt: &[u8],
+    from: usize,
+    fd: RawFd,
+    secs: u64,
+    iface: &str,
+) -> (usize, Option<(u32, u64)>) {
+    for _ in 0..secs * 5 {
+        // A write to a TUN whose device is gone fails; that is expected here.
+        // SAFETY: fd is a TUN fd the caller owns; pkt outlives the call.
+        unsafe { libc::write(fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let log = std::fs::read_to_string(mcr.log_path()).expect("read mcrd log");
+    (log.len(), last_worker_matched(&log[from..], iface))
+}
+
+/// `(worker pid, matched)` from the last `[Worker <pid>] … [STATS] if=<iface>
+/// … matched=N` line of an mcrd log.
+fn last_worker_matched(log: &str, iface: &str) -> Option<(u32, u64)> {
+    let re = regex::Regex::new(&format!(
+        r"\[Worker (\d+)\].*\[STATS\] if={} .*?\bmatched=(\d+)",
+        regex::escape(iface)
+    ))
+    .ok()?;
+    log.lines().rev().find_map(|line| {
+        let c = re.captures(line)?;
+        Some((c[1].parse().ok()?, c[2].parse().ok()?))
+    })
 }
 
 /// A worker whose rule never sends still reports what it captured. With no

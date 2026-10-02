@@ -61,6 +61,7 @@ use std::time::Instant;
 // User data ranges for different operation types
 const SHUTDOWN_USER_DATA: u64 = u64::MAX;
 const COMMAND_USER_DATA: u64 = u64::MAX - 1;
+const CAPTURE_CHECK_USER_DATA: u64 = u64::MAX - 2;
 const RECV_BASE: u64 = 0;
 const RECV_MAX: u64 = 1_000_000;
 const SEND_BASE: u64 = 1_000_001;
@@ -69,6 +70,9 @@ const DECAP_RECV_BASE: u64 = 2_000_001;
 const DECAP_RECV_MAX: u64 = 2_010_000;
 /// Outstanding recvs kept on the decap UDP socket.
 const DECAP_RECV_DEPTH: usize = 4;
+/// How often a capture socket that reported ENETDOWN is checked for having
+/// lost its device, until it receives a frame again.
+const CAPTURE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const ETHERNET_HEADER_LEN: usize = 14;
 
 /// Work item for a pending send operation.
@@ -281,9 +285,18 @@ pub struct UnifiedDataPlane {
 
     // Interface this worker captures on, and the ifindex its capture socket
     // was bound to at startup. The pair stops matching when the interface is
-    // deleted or re-created under the same name.
+    // deleted, or re-created under the same name with another ifindex.
     interface_name: String,
     bound_ifindex: i32,
+
+    // Set by ENETDOWN on the capture socket while its interface still has
+    // the bound ifindex, cleared by the next frame received. While set, the
+    // socket is checked every CAPTURE_CHECK_INTERVAL (see
+    // `capture_socket_bound`); `capture_check_ts` is the timeout the check
+    // waits on, kept here until the ring has read it.
+    capture_down: bool,
+    capture_check_armed: bool,
+    capture_check_ts: types::Timespec,
 
     // Whether each received frame is preceded by a virtio_net_hdr
     // (PACKET_VNET_HDR), which says when the sender left the L4 checksum to
@@ -538,6 +551,9 @@ impl UnifiedDataPlane {
             ring: IoUring::new(config.queue_depth)?,
             interface_name: interface_name.to_string(),
             bound_ifindex,
+            capture_down: false,
+            capture_check_armed: false,
+            capture_check_ts: types::Timespec::from(CAPTURE_CHECK_INTERVAL),
             vnet_hdr,
             l2_header_len,
             recv_socket,
@@ -883,6 +899,7 @@ impl UnifiedDataPlane {
 
             // Replenish receive buffers after processing completions
             self.submit_recv_buffers()?;
+            self.arm_capture_check()?;
 
             // Submit pending sends - keep submitting batches until queue is empty or SQ is full
             while !self.send_queue.is_empty() {
@@ -932,6 +949,52 @@ impl UnifiedDataPlane {
         self.ring.submitter().submit_with_args(1, &args)
     }
 
+    /// Whether the capture socket still captures on the device it was bound
+    /// to: the kernel resets a packet socket's ifindex to -1 when its device
+    /// is unregistered (deleted, or moved to another namespace), and the
+    /// interface name must still have that ifindex. A socket that is not
+    /// AF_PACKET has only the name check.
+    fn capture_socket_bound(&self) -> bool {
+        socket_helpers::ifindex_names(&self.interface_name, self.bound_ifindex)
+            && bound_packet_addr(self.recv_socket.as_raw_fd())
+                .is_none_or(|a| a.sll_ifindex == self.bound_ifindex)
+    }
+
+    fn capture_lost(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "capture socket on '{}' lost its device (ifindex {}); exiting to re-bind",
+            self.interface_name,
+            self.bound_ifindex
+        )
+    }
+
+    /// Queue the next capture check while the capture socket is down.
+    fn arm_capture_check(&mut self) -> Result<()> {
+        if !self.capture_down || self.capture_check_armed {
+            return Ok(());
+        }
+        let timeout = opcode::Timeout::new(&self.capture_check_ts)
+            .build()
+            .user_data(CAPTURE_CHECK_USER_DATA);
+        // SAFETY: the timespec lives in `self` and so outlives the
+        // submission, which is when the kernel reads it.
+        if unsafe { self.ring.submission().push(&timeout) }.is_ok() {
+            self.capture_check_armed = true;
+        } // else the SQ is full; the next loop pass tries again
+        Ok(())
+    }
+
+    /// A capture check's timeout fired: exit to re-bind if the socket lost
+    /// its device; the main loop re-arms the check while the socket stays
+    /// down.
+    fn handle_capture_check_completion(&mut self) -> Result<()> {
+        self.capture_check_armed = false;
+        if self.capture_down && !self.capture_socket_bound() {
+            return Err(self.capture_lost());
+        }
+        Ok(())
+    }
+
     /// Process all available completions
     fn process_completions(&mut self) -> Result<()> {
         self.completions.clear();
@@ -957,6 +1020,7 @@ impl UnifiedDataPlane {
             let (user_data, result) = self.completions[i];
             match user_data {
                 COMMAND_USER_DATA => self.handle_command_completion(result)?,
+                CAPTURE_CHECK_USER_DATA => self.handle_capture_check_completion()?,
                 SHUTDOWN_USER_DATA => self.handle_shutdown_completion(result)?,
                 RECV_BASE..=RECV_MAX => self.handle_recv_completion(user_data, result)?,
                 SEND_BASE..=SEND_MAX => self.handle_send_completion(user_data, result)?,
@@ -1212,20 +1276,23 @@ impl UnifiedDataPlane {
             self.recv_buffers.push(buffer);
             // The kernel reports ENETDOWN once when the capture device goes
             // down, whether it was set admin-down (the socket resumes on up)
-            // or is being deleted (the socket is dead for good, and a device
-            // re-created under the name has a new ifindex). Exit on the
-            // second so the supervisor respawns this worker on the name.
-            if -result == libc::ENETDOWN
-                && !socket_helpers::ifindex_names(&self.interface_name, self.bound_ifindex)
-            {
-                return Err(anyhow::anyhow!(
-                    "capture interface '{}' no longer has ifindex {}; exiting to re-bind",
-                    self.interface_name,
-                    self.bound_ifindex
-                ));
+            // or is being deleted (the socket is dead for good). A deleted
+            // device whose name is already gone or names another ifindex is
+            // stale now. One whose name still has the bound ifindex is not
+            // settled yet: the removal may not have unlisted the name, and a
+            // device re-created under the name can get the same ifindex (one
+            // created in a fresh namespace and moved in keeps its index when
+            // it is free). Either way nothing more arrives on this socket, so
+            // it is checked until it receives a frame again.
+            if -result == libc::ENETDOWN {
+                if !self.capture_socket_bound() {
+                    return Err(self.capture_lost());
+                }
+                self.capture_down = true;
             }
             return Ok(());
         }
+        self.capture_down = false;
 
         let mut bytes_received = result as usize;
         let mut start = 0;
@@ -4393,6 +4460,36 @@ mod tests {
         // Other receive errors are counted, never fatal.
         assert!(recv_completion(&mut dp, -libc::EIO).is_ok());
         assert_eq!(dp.stats.recv_errors, 3);
+    }
+
+    /// Given ENETDOWN on a capture interface whose name still has the bound
+    /// ifindex, the socket is checked until a frame arrives: a check that
+    /// finds the device gone exits, and a received frame ends the checks.
+    /// The test socket is not AF_PACKET, so only the name half of the check
+    /// runs here; the socket half (the kernel's -1 ifindex after an
+    /// unregister) is exercised against a real device by the root
+    /// integration test `capture_resumes_after_its_device_is_replaced_at_the_same_ifindex`.
+    #[test]
+    fn an_enetdown_capture_socket_is_checked_until_a_frame_arrives() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.interface_name = "lo".to_string();
+        dp.bound_ifindex = 1;
+
+        assert!(recv_completion(&mut dp, -libc::ENETDOWN).is_ok());
+        dp.arm_capture_check().unwrap();
+        assert!(dp.capture_check_armed, "a check is queued after ENETDOWN");
+        assert!(dp.handle_capture_check_completion().is_ok());
+        dp.bound_ifindex = i32::MAX;
+        assert!(
+            dp.handle_capture_check_completion().is_err(),
+            "a check that finds the device gone exits to re-bind"
+        );
+
+        dp.bound_ifindex = 1;
+        assert!(recv_completion(&mut dp, 64).is_ok());
+        dp.capture_check_armed = false;
+        dp.arm_capture_check().unwrap();
+        assert!(!dp.capture_check_armed, "no check once a frame has arrived");
     }
 
     #[test]
