@@ -197,7 +197,7 @@ pub struct UnifiedStats {
     pub packets_filtered: u64,  // Non-UDP packets (ARP, IPv6, TCP, etc.)
     pub fragments_dropped: u64, // IPv4 fragments: not reassembled or relayed
     pub buffer_pool_exhaustion: u64, // Buffer pool exhaustion events
-    pub stats_pipe_errors: u64, // Errors writing to supervisor stats pipe
+    pub stats_pipe_errors: u64, // Stats reports not delivered: write error, or the reader lagged
     // Capacity metrics
     pub rules_rejected: u64,         // Rules rejected due to max_rules limit
     pub flow_counters_evicted: u64,  // Flow counters evicted due to max_flow_counters limit
@@ -381,8 +381,8 @@ pub struct UnifiedDataPlane {
     /// is bounded so a worker that falls quiet still reports them.
     pushed_stats: UnifiedStats,
 
-    // Stats pipe for reporting to supervisor (FD 4)
-    stats_pipe: Option<std::fs::File>,
+    // Stats pipe for reporting to supervisor (FD 4), written without waiting
+    stats_pipe: Option<super::stats_writer::StatsWriter>,
 }
 
 /// Rule storage key: (input_source, input_group, input_protocol, input_port).
@@ -486,7 +486,8 @@ impl UnifiedDataPlane {
                             Ok(_) => {
                                 // FD is valid, open it as a File
                                 // SAFETY: FD is valid (we just checked), and supervisor gave us ownership
-                                Some(unsafe { std::fs::File::from_raw_fd(stats_fd) })
+                                let pipe = unsafe { std::fs::File::from_raw_fd(stats_fd) };
+                                super::stats_writer::StatsWriter::new(pipe).ok()
                             }
                             Err(_) => None, // FD is invalid
                         }
@@ -1525,12 +1526,7 @@ impl UnifiedDataPlane {
         };
         if let Some(ref mut pipe) = self.stats_pipe {
             if let Ok(json) = serde_json::to_string(&report) {
-                use std::io::Write;
-                let write_result = writeln!(pipe, "{}", json);
-                let flush_result = pipe.flush();
-                if write_result.is_err() || flush_result.is_err() {
-                    self.stats.stats_pipe_errors += 1;
-                }
+                self.stats.stats_pipe_errors += pipe.push(&json);
             }
         }
     }
@@ -2504,10 +2500,8 @@ impl UnifiedDataPlane {
         };
         if let Some(ref mut pipe) = self.stats_pipe {
             if let Ok(json) = serde_json::to_string(&report) {
-                use std::io::Write;
-                // Best-effort write - don't block shutdown on pipe errors
-                let _ = writeln!(pipe, "{}", json);
-                let _ = pipe.flush();
+                // Best effort: shutdown does not wait for the reader either.
+                pipe.push(&json);
             }
         }
     }

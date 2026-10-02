@@ -11,6 +11,7 @@ pub mod buffer_pool;
 pub mod command_reader;
 pub mod data_plane_integrated;
 pub mod packet_parser;
+pub mod stats_writer;
 pub mod tap_filter;
 pub mod unified_loop;
 
