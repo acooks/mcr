@@ -2215,11 +2215,36 @@ pub async fn run(
             // instead of waiting for the next health check tick + backoff delay.
             Some(event) = netlink_rx.recv() => {
                 match event {
-                netlink_monitor::InterfaceEvent::Up(interface) => {
-                    // Check if we have pending spawns for this interface
-                    let pending_for_interface: Vec<worker_manager::ExitedWorkerInfo> = {
+                event @ (netlink_monitor::InterfaceEvent::Up(_)
+                | netlink_monitor::InterfaceEvent::Resync) => {
+                    // Pending spawns for the interface that came up. After lost
+                    // link events (Resync), removals among them, every worker
+                    // is first re-checked against the interfaces as they are
+                    // now, and the pending spawns of every present interface
+                    // are retried.
+                    let (interface, pending_for_interface) = {
                         let mut mgr = worker_manager.lock().unwrap();
-                        mgr.drain_pending_spawns_for_interface(&interface)
+                        match event {
+                            netlink_monitor::InterfaceEvent::Up(interface) => {
+                                let pending = mgr.drain_pending_spawns_for_interface(&interface);
+                                (interface, pending)
+                            }
+                            _ => {
+                                mgr.stop_stale_workers(None, None);
+                                let present = nix::net::if_::if_nameindex()
+                                    .map(|l| {
+                                        l.iter()
+                                            .map(|i| i.name().to_string_lossy().into_owned())
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                let pending = present
+                                    .iter()
+                                    .flat_map(|name| mgr.drain_pending_spawns_for_interface(name))
+                                    .collect::<Vec<_>>();
+                                ("every present interface".to_string(), pending)
+                            }
+                        }
                     };
 
                     if !pending_for_interface.is_empty() {

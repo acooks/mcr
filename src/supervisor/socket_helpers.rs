@@ -489,6 +489,13 @@ impl InterfaceCache {
         *last_refresh = Instant::now();
     }
 
+    /// Mark the cache stale, so the next lookup refreshes it. Cheaper than
+    /// [`Self::refresh`] for a caller that sees many interface changes at
+    /// once: one refresh serves every change since.
+    pub fn invalidate(&self) {
+        *self.last_refresh.write().unwrap() = Instant::now() - self.ttl * 2;
+    }
+
     /// Get interface index by name (O(1) lookup)
     ///
     /// Automatically refreshes the cache if stale.

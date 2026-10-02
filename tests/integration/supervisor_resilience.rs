@@ -1098,52 +1098,36 @@ async fn test_input_by_altname_readd_keeps_worker_recreate_recovers() -> Result<
     rig.expect_one_respawn(got, pid0).await
 }
 
-/// (A) with the supervisor's netlink monitor dead, so the worker's own
+/// (A) with the supervisor unable to act on the removal, so the worker's own
 /// capture-ENETDOWN exit is the only path that can recover (no rule re-add,
-/// so EnsureWorkers never runs). The monitor is killed the way it can die in
-/// production: its RTMGRP_LINK socket overruns (ENOBUFS)
-/// while the supervisor is stopped, and it exits on that receive error.
+/// so EnsureWorkers never runs). The supervisor is stopped across the
+/// replacement, which re-creates `in0` at its old ifindex: when it resumes,
+/// the removal it reads names an ifindex the interface has again, so its
+/// check finds nothing stale. (This test used to kill the supervisor's link
+/// monitor with a receive-queue overrun; the monitor now survives one.)
 #[tokio::test]
 async fn test_ingress_recreate_worker_path_alone_recovers() -> Result<()> {
     require_root!();
     let (rig, pid0) = Rig::start(false).await?;
+    let in0_index = nix::net::if_::if_nametoindex("in0")?.to_string();
     let sup = Pid::from_raw(rig.mcr.pid() as i32);
     kill(sup, Signal::SIGSTOP)?;
-    let batch: String = (0..150)
-        .map(|i| format!("link add fl{i} type veth peer name flp{i}\n"))
-        .collect();
-    let mut child = Command::new("ip")
-        .args(["-batch", "-"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()?;
-    {
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(batch.as_bytes())?;
-    }
-    let flood = child.wait()?;
+    let replaced = (|| {
+        ip(&["link", "del", "src"])?;
+        std::thread::sleep(Duration::from_secs(1));
+        ip(&[
+            "link", "add", "src", "address", MAC_SRC, "type", "veth", "peer", "name", "in0",
+            "address", MAC_IN0, "index", &in0_index,
+        ])?;
+        ip(&["link", "set", "src", "up"])?;
+        ip(&["link", "set", "in0", "up"])
+    })();
     kill(sup, Signal::SIGCONT)?;
-    anyhow::ensure!(flood.success(), "ip -batch flood failed");
-    let mut dead = false;
-    for _ in 0..30 {
-        sleep(Duration::from_millis(100)).await;
-        let log = std::fs::read_to_string(rig.mcr.log_path()).unwrap_or_default();
-        if log.contains("Netlink monitor exited with error") {
-            dead = true;
-            break;
-        }
-    }
-    anyhow::ensure!(
-        dead,
-        "precondition: the netlink monitor did not exit on the overrun"
-    );
-
-    ip(&["link", "del", "src"])?;
-    sleep(Duration::from_secs(1)).await;
-    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    replaced?;
     sleep(RB_SETTLE).await;
     let got = trial("src", "sink", Flow::Unicast, 2_000)?;
     let n_stops = stops(&rig.mcr);
-    println!("[TEST] supervisor stops with the monitor dead: {n_stops}");
+    println!("[TEST] supervisor stops across the replacement: {n_stops}");
     assert_eq!(
         n_stops, 0,
         "a supervisor stop fired, so the worker path was not alone"

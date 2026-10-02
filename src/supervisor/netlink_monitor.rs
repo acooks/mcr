@@ -4,8 +4,8 @@
 //!
 //! This module provides real-time detection of network interface changes
 //! (add, remove, up, down) using Linux netlink sockets. When changes are
-//! detected, the global interface cache is refreshed immediately rather
-//! than waiting for the TTL to expire.
+//! detected, the global interface cache is marked stale, so the next lookup
+//! refreshes it rather than waiting for the TTL to expire.
 //!
 //! Interface events are also sent to the supervisor via a channel, enabling
 //! immediate retry of pending worker spawns when interfaces come up.
@@ -72,6 +72,10 @@ pub enum InterfaceEvent {
     /// had: the supervisor uses it to find the workers bound to the removed
     /// device, whatever name (primary or altname) their rules use.
     Down { name: String, ifindex: i32 },
+    /// The monitor's receive queue overran and link events were lost: the
+    /// supervisor re-checks every worker and pending spawn against the
+    /// interfaces as they are now.
+    Resync,
 }
 
 /// Newtype so we can impl `AsRawFd` for `AsyncFd`.
@@ -312,7 +316,11 @@ async fn run_netlink_monitor(
                     );
                     continue;
                 }
-                for event in parse_netlink_events(&buf[..n]) {
+                let events = parse_netlink_events(&buf[..n]);
+                if !events.is_empty() {
+                    global_interface_cache().invalidate();
+                }
+                for event in events {
                     match &event {
                         InterfaceEvent::Up(name) => {
                             logger.debug(
@@ -332,14 +340,25 @@ async fn run_netlink_monitor(
                                 ),
                             );
                         }
+                        InterfaceEvent::Resync => {}
                     }
-                    global_interface_cache().refresh();
                     let _ = tx.send(event).await;
                 }
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
                 // EINTR — signal interrupted recv(), just retry
                 continue;
+            }
+            Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                // The kernel dropped link events that did not fit the
+                // receive queue. The socket stays usable; what was lost is
+                // recovered from the interfaces' current state.
+                logger.warning(
+                    Facility::Supervisor,
+                    "Netlink monitor: receive queue overran, link events lost; resynchronising",
+                );
+                global_interface_cache().invalidate();
+                let _ = tx.send(InterfaceEvent::Resync).await;
             }
             Ok(Err(e)) => {
                 return Err(Box::new(e));

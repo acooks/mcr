@@ -574,6 +574,119 @@ async fn inject_then_stats(
     (log.len(), last_worker_matched(&log[from..], iface))
 }
 
+/// Given a link-event flood that overruns the supervisor's netlink monitor
+/// (2000 dummy devices added while the supervisor is stopped), a later removal of a capture device is still acted on: the
+/// worker bound to it is stopped, and when the device returns a new worker
+/// captures on it.
+///
+/// The worker is SIGSTOPped across the removal so that its own ENETDOWN
+/// handling cannot be what re-binds it; only the supervisor, which learns of
+/// the removal from the monitor, can stop it. A monitor that ends on the
+/// overrun (ENOBUFS from recv) leaves the stopped worker in place.
+#[tokio::test]
+async fn a_removal_after_a_link_event_overrun_still_stops_its_worker() {
+    require_root!();
+
+    let _ns = NetworkNamespace::enter().expect("enter netns");
+    run_cmd(&["link", "set", "lo", "up"]);
+    let in_if = "mcrtun0";
+    let tun = create_tun(in_if).expect("create TUN");
+    run_cmd(&["link", "set", in_if, "up"]);
+    let veth = VethPair::create("mcrout0", "mcrout1")
+        .await
+        .expect("create veth");
+    veth.up().await.expect("veth up");
+    let config = r#"{
+        rules: [
+            {
+                name: "esp-relay",
+                input: { interface: "mcrtun0", group: "10.0.0.2", port: 0, protocol: "esp" },
+                outputs: [{ interface: "mcrout0", group: "239.0.0.2", port: 6000 }],
+                egress: "forward"
+            }
+        ]
+    }"#;
+    let mcr = McrInstance::builder()
+        .config_content(config)
+        .num_workers(1)
+        .env("MCR_STATS_INTERVAL_MS", "100")
+        .start_async()
+        .await
+        .expect("start mcrd");
+    // The worker capturing on the TUN, named by its own [STATS] lines.
+    let pkt = build_ipv4_esp(0xDEAD_BEEF, [10, 0, 0, 2]);
+    let mut worker = None;
+    for _ in 0..10 {
+        if let (_, Some((pid, matched))) =
+            inject_then_stats(&mcr, &pkt, 0, tun.as_raw_fd(), 1, in_if).await
+        {
+            if matched > 0 {
+                worker = Some(pid);
+                break;
+            }
+        }
+    }
+    let worker = worker.expect("no worker captured on mcrtun0");
+
+    let batch = std::env::temp_dir().join(format!("mcr-link-flood-{}", std::process::id()));
+    let mut cmds = String::new();
+    // Adds only: a deletion waits out an RCU grace period, so thousands of
+    // them take tens of seconds. The namespace takes the devices with it.
+    for i in 0..2000 {
+        cmds.push_str(&format!("link add mcrfl{i} type dummy\n"));
+    }
+    std::fs::write(&batch, cmds).expect("write ip batch");
+    // Stopped, the supervisor reads none of the flood, so its monitor's
+    // receive queue overruns for certain.
+    let supervisor = nix::unistd::Pid::from_raw(mcr.pid() as i32);
+    nix::sys::signal::kill(supervisor, nix::sys::signal::Signal::SIGSTOP).expect("stop mcrd");
+    run_cmd(&["-batch", batch.to_str().unwrap()]);
+    nix::sys::signal::kill(supervisor, nix::sys::signal::Signal::SIGCONT).expect("resume mcrd");
+    let _ = std::fs::remove_file(&batch);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let log = std::fs::read_to_string(mcr.log_path()).expect("read mcrd log");
+    // Either monitor reports the overrun: the one under test logs it and
+    // goes on, the one it replaces logged the ENOBUFS it exited on.
+    assert!(
+        log.contains("receive queue overran") || log.contains("No buffer space available"),
+        "the flood did not overrun the link monitor, so this test proves nothing"
+    );
+
+    let worker_pid = nix::unistd::Pid::from_raw(worker as i32);
+    nix::sys::signal::kill(worker_pid, nix::sys::signal::Signal::SIGSTOP).expect("stop worker");
+    run_cmd(&["link", "del", in_if]);
+    drop(tun);
+    let mut stopped = false;
+    for _ in 0..30 {
+        // Gone, or a zombie waiting for the supervisor's reap.
+        let state = std::fs::read_to_string(format!("/proc/{worker}/stat")).unwrap_or_default();
+        if state.is_empty() || state.split_whitespace().nth(2) == Some("Z") {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !stopped {
+        let _ = nix::sys::signal::kill(worker_pid, nix::sys::signal::Signal::SIGCONT);
+    }
+    assert!(
+        stopped,
+        "worker {worker} still runs 3 s after {in_if} was removed: the supervisor \
+         never acted on the removal after the overrun"
+    );
+
+    let tun = create_tun(in_if).expect("re-create TUN");
+    run_cmd(&["link", "set", in_if, "up"]);
+    let log_len = std::fs::read_to_string(mcr.log_path())
+        .map(|l| l.len())
+        .unwrap_or(0);
+    let (_, after) = inject_then_stats(&mcr, &pkt, log_len, tun.as_raw_fd(), 3, in_if).await;
+    assert!(
+        matches!(after, Some((pid, matched)) if pid != worker && matched > 0),
+        "no new worker captured on the returned {in_if}: {after:?}"
+    );
+}
+
 /// `(worker pid, matched)` from the last `[Worker <pid>] … [STATS] if=<iface>
 /// … matched=N` line of an mcrd log.
 fn last_worker_matched(log: &str, iface: &str) -> Option<(u32, u64)> {
