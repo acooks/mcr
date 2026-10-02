@@ -687,6 +687,100 @@ async fn a_removal_after_a_link_event_overrun_still_stops_its_worker() {
     );
 }
 
+/// Given an mcrd whose stderr is never read and whose worker logs [STATS]
+/// every 5 ms, a Forward rule keeps relaying: 400 ESP packets injected over
+/// 8 s on a layerless TUN reach the output veth's peer.
+///
+/// A worker's stderr is a pipe to its supervisor, whose own stderr goes to
+/// whatever started mcrd. Once both pipes are full (64 KiB each on Linux),
+/// a worker that writes its log lines to stderr itself blocks in write(2)
+/// inside its forwarding loop, and relays nothing until stderr is read
+/// again.
+#[tokio::test]
+async fn forwarding_does_not_wait_for_stderr_to_be_read() {
+    require_root!();
+
+    let _ns = NetworkNamespace::enter().expect("enter netns");
+    run_cmd(&["link", "set", "lo", "up"]);
+    let in_if = "mcrtun0";
+    let tun = create_tun(in_if).expect("create TUN");
+    run_cmd(&["link", "set", in_if, "up"]);
+    let veth = VethPair::create("mcrout0", "mcrout1")
+        .await
+        .expect("create veth");
+    veth.up().await.expect("veth up");
+
+    let dir = std::env::temp_dir().join(format!("mcr-stderr-unread-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config = dir.join("mcr.json5");
+    std::fs::write(
+        &config,
+        r#"{
+        rules: [
+            {
+                name: "esp-relay",
+                input: { interface: "mcrtun0", group: "239.1.1.1", port: 0, protocol: "esp" },
+                outputs: [{ interface: "mcrout0", group: "239.1.1.1", port: 6000 }],
+                egress: "forward"
+            }
+        ]
+    }"#,
+    )
+    .expect("write config");
+    let socket = dir.join("mcr.sock");
+    // stderr is piped and never read.
+    let mut mcrd = Command::new(crate::common::binary_path("mcrd"))
+        .args(["--log-json", "supervisor", "--config"])
+        .arg(&config)
+        .arg("--control-socket-path")
+        .arg(&socket)
+        .args(["--num-workers", "1"])
+        .env("MCR_STATS_INTERVAL_MS", "5")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mcrd");
+
+    let rx_packets = |dev: &str| -> u64 {
+        let out = Command::new("ip")
+            .args(["-s", "-j", "link", "show", dev])
+            .output()
+            .expect("ip -s link");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ip json");
+        v[0]["stats64"]["rx"]["packets"].as_u64().unwrap_or(0)
+    };
+    let pkt = build_ipv4_esp(0xDEAD_BEEF, [239, 1, 1, 1]);
+    // Up: the first packets come through.
+    let start = rx_packets("mcrout1");
+    let mut up = false;
+    for _ in 0..50 {
+        inject(tun.as_raw_fd(), &pkt);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if rx_packets("mcrout1") > start {
+            up = true;
+            break;
+        }
+    }
+    assert!(up, "mcrd never relayed a packet");
+
+    let before = rx_packets("mcrout1");
+    const SENT: u64 = 400;
+    for _ in 0..SENT {
+        inject(tun.as_raw_fd(), &pkt);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let relayed = rx_packets("mcrout1") - before;
+
+    let _ = mcrd.kill();
+    let _ = mcrd.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        relayed >= SENT * 9 / 10,
+        "{relayed} of {SENT} packets relayed while stderr went unread"
+    );
+}
+
 /// `(worker pid, matched)` from the last `[Worker <pid>] … [STATS] if=<iface>
 /// … matched=N` line of an mcrd log.
 fn last_worker_matched(log: &str, iface: &str) -> Option<(u32, u64)> {

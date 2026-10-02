@@ -201,14 +201,27 @@ fn main() -> Result<()> {
                 .build()
                 .expect("Failed to create tokio runtime");
             runtime.block_on(async {
-                if let Err(e) = worker::run_data_plane(config, worker::DefaultWorkerLifecycle).await
-                {
-                    log_error!(
-                        log_json,
-                        "DataPlane",
-                        "Data Plane worker process failed: {}",
-                        e
-                    );
+                let result = worker::run_data_plane(config, worker::DefaultWorkerLifecycle).await;
+                // The worker's lines reach stderr through a queue that never
+                // waits for stderr's reader; this one does not wait either,
+                // so a worker exiting to re-bind exits even when its stderr
+                // is not being read.
+                if let Err(e) = &result {
+                    let msg = format!("Data Plane worker process failed: {e}");
+                    multicast_relay::logging::stderr_line(if log_json {
+                        serde_json::json!({
+                            "timestamp": multicast_relay::logging::rfc3339_utc(),
+                            "level": "Error",
+                            "facility": "DataPlane",
+                            "message": msg,
+                        })
+                        .to_string()
+                    } else {
+                        msg
+                    });
+                }
+                multicast_relay::logging::flush_stderr_lines(std::time::Duration::from_millis(500));
+                if result.is_err() {
                     std::process::exit(1);
                 }
             });
