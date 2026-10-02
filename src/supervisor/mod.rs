@@ -2231,13 +2231,7 @@ pub async fn run(
                             }
                             _ => {
                                 mgr.stop_stale_workers(None, None);
-                                let present = nix::net::if_::if_nameindex()
-                                    .map(|l| {
-                                        l.iter()
-                                            .map(|i| i.name().to_string_lossy().into_owned())
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
+                                let present = interface_names();
                                 let pending = present
                                     .iter()
                                     .flat_map(|name| mgr.drain_pending_spawns_for_interface(name))
@@ -2623,8 +2617,43 @@ pub async fn run(
     Ok(())
 }
 
+/// The names of the interfaces in this network namespace, from
+/// if_nameindex(3); empty if the call fails. libc's binding, because nix
+/// offers no wrapper for it on Android.
+fn interface_names() -> Vec<String> {
+    // SAFETY: if_nameindex returns NULL or an array ending in an entry with
+    // index 0 and a NULL name; each name is a NUL-terminated string the
+    // array owns until if_freenameindex, which is called exactly once.
+    unsafe {
+        let head = libc::if_nameindex();
+        if head.is_null() {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        let mut entry = head;
+        while (*entry).if_index != 0 && !(*entry).if_name.is_null() {
+            names.push(
+                std::ffi::CStr::from_ptr((*entry).if_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            entry = entry.add(1);
+        }
+        libc::if_freenameindex(head);
+        names
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Every network namespace has a loopback device (net/core/dev.c
+    /// registers `lo` per namespace), so the list is never empty here and
+    /// names it.
+    #[test]
+    fn interface_names_lists_the_loopback() {
+        assert!(super::interface_names().iter().any(|n| n == "lo"));
+    }
+
     use super::*;
     use crate::logging::{MPSCRingBuffer, Severity};
     use crate::protocols::TimerType;

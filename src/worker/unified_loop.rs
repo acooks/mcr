@@ -59,6 +59,10 @@ use crate::ForwardingRule;
 use std::time::Instant;
 
 // User data ranges for different operation types
+/// `PACKET_VNET_HDR` from linux/if_packet.h. libc defines it for Linux
+/// targets but not for Android, whose kernel takes the same value.
+const PACKET_VNET_HDR: libc::c_int = 15;
+
 const SHUTDOWN_USER_DATA: u64 = u64::MAX;
 const COMMAND_USER_DATA: u64 = u64::MAX - 1;
 const CAPTURE_CHECK_USER_DATA: u64 = u64::MAX - 2;
@@ -533,7 +537,7 @@ impl UnifiedDataPlane {
                 libc::setsockopt(
                     recv_socket.as_raw_fd(),
                     libc::SOL_PACKET,
-                    libc::PACKET_VNET_HDR,
+                    PACKET_VNET_HDR,
                     &on as *const _ as *const libc::c_void,
                     std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                 )
