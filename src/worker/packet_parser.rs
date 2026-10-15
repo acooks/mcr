@@ -291,6 +291,18 @@ pub enum ParsedPacket {
 }
 
 impl ParsedPacket {
+    /// The IPv4 header's whole TOS byte: DSCP in the upper six bits, ECN in
+    /// the lower two.
+    pub fn tos(&self) -> u8 {
+        let ipv4 = match self {
+            ParsedPacket::Udp(h) => &h.ipv4,
+            ParsedPacket::Esp { ipv4, .. } => ipv4,
+            ParsedPacket::Igmp { ipv4, .. } => ipv4,
+            ParsedPacket::Pim { ipv4, .. } => ipv4,
+        };
+        (ipv4.dscp << 2) | ipv4.ecn
+    }
+
     /// Get the source IP address
     pub fn src_ip(&self) -> Ipv4Addr {
         match self {

@@ -78,9 +78,11 @@ const DECAP_RECV_DEPTH: usize = 4;
 /// lost its device, until it receives a frame again.
 const CAPTURE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const ETHERNET_HEADER_LEN: usize = 14;
+/// The two ECN bits of an IPv4 TOS byte (RFC 3168).
+const ECN_MASK: u8 = 0x03;
 
 /// Work item for a pending send operation.
-// NOTE: SendWorkItem and ForwardingTarget share 9 fields; extract common struct if adding more.
+// NOTE: SendWorkItem and ForwardingTarget share 10 fields; extract common struct if adding more.
 struct SendWorkItem {
     payload: Arc<[u8]>, // Shared payload for zero-copy fan-out
     dest_addr: SocketAddr,
@@ -96,15 +98,65 @@ struct SendWorkItem {
     ttl_policy: crate::TtlPolicy,
     /// Explicit destination MAC for Forward mode (bypasses RFC 1112 derivation)
     dst_mac: Option<[u8; 6]>,
+    /// TOS byte of a Republish send's IP header; Forward sends the frame's
+    /// own header and ignores it
+    tos: u8,
 }
 
 /// A send in flight: the buffer io_uring reads from, and the output it was
 /// sent on, so a failed completion can tell a dead socket from a down one.
 struct InFlightSend {
     _payload: Arc<[u8]>,
+    /// The msghdr a Republish send points the kernel at; None for Forward
+    _msg: Option<Box<TosMsg>>,
     interface: Arc<str>,
     /// Ifindex the sending socket is bound to (0 if it could not be read)
     ifindex: i32,
+}
+
+/// The msghdr of a Republish send. It carries the packet's TOS byte as
+/// IP_TOS ancillary data, so one connected socket per output serves every
+/// TOS value: the byte comes from the captured packet, and a socket per
+/// value would let a sender choose how many sockets the worker opens.
+/// Boxed, because the kernel reads it through raw pointers until the send
+/// completes; `iov` points at the payload its `InFlightSend` holds.
+struct TosMsg {
+    msg: libc::msghdr,
+    iov: libc::iovec,
+    /// One cmsghdr and its c_int, u64-aligned as CMSG_* expects
+    control: [u64; 4],
+}
+
+impl TosMsg {
+    fn new(payload: &[u8], tos: u8) -> Box<Self> {
+        // SAFETY: an all-zero msghdr is valid (no name, no iov, no control).
+        let mut m = Box::new(TosMsg {
+            msg: unsafe { std::mem::zeroed() },
+            iov: libc::iovec {
+                iov_base: payload.as_ptr() as *mut libc::c_void,
+                iov_len: payload.len(),
+            },
+            control: [0; 4],
+        });
+        let int_len = std::mem::size_of::<libc::c_int>() as u32;
+        // SAFETY: CMSG_SPACE/CMSG_LEN are arithmetic on a length.
+        let (space, len) = unsafe { (libc::CMSG_SPACE(int_len), libc::CMSG_LEN(int_len)) };
+        assert!(space as usize <= std::mem::size_of_val(&m.control));
+        m.msg.msg_iov = &mut m.iov;
+        m.msg.msg_iovlen = 1;
+        m.msg.msg_control = m.control.as_mut_ptr().cast();
+        m.msg.msg_controllen = space as _;
+        // SAFETY: msg_control points at `control`, which holds `space` bytes,
+        // so CMSG_FIRSTHDR is non-null and its header and data fit.
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&m.msg);
+            (*c).cmsg_level = libc::IPPROTO_IP;
+            (*c).cmsg_type = libc::IP_TOS;
+            (*c).cmsg_len = len as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>(), tos as libc::c_int);
+        }
+        m
+    }
 }
 
 /// Metadata about where to forward a packet
@@ -128,6 +180,9 @@ struct ForwardingTarget {
     ttl_policy: crate::TtlPolicy,
     /// Explicit destination MAC for Forward mode (bypasses RFC 1112 derivation)
     dst_mac: Option<[u8; 6]>,
+    /// TOS byte of a Republish send's IP header; Forward sends the frame's
+    /// own header and ignores it
+    tos: u8,
 }
 
 /// Configuration for the unified data plane
@@ -1376,6 +1431,7 @@ impl UnifiedDataPlane {
                     egress: self.targets[i].egress,
                     ttl_policy: self.targets[i].ttl_policy,
                     dst_mac: self.targets[i].dst_mac,
+                    tos: self.targets[i].tos,
                 });
             }
         }
@@ -1674,6 +1730,7 @@ impl UnifiedDataPlane {
                         egress: self.targets[i].egress,
                         ttl_policy: self.targets[i].ttl_policy,
                         dst_mac: self.targets[i].dst_mac,
+                        tos: self.targets[i].tos,
                     });
                 }
                 forked = true;
@@ -1696,6 +1753,7 @@ impl UnifiedDataPlane {
                     egress: crate::EgressMode::Forward,
                     ttl_policy: fallback_ttl_policy,
                     dst_mac,
+                    tos: 0,
                 });
             }
         }
@@ -1871,6 +1929,7 @@ impl UnifiedDataPlane {
                         egress: crate::EgressMode::Forward,
                         ttl_policy: rule.ttl_policy,
                         dst_mac: output.dst_mac,
+                        tos: 0,
                     });
                 }
                 if self.config.track_stats {
@@ -1940,6 +1999,9 @@ impl UnifiedDataPlane {
                         egress: rule.egress,
                         ttl_policy: rule.ttl_policy,
                         dst_mac: output.dst_mac,
+                        // Republish rebuilds this packet's own header, so
+                        // it keeps the whole byte, ECN included.
+                        tos: parsed.tos(),
                     });
                 }
 
@@ -1998,6 +2060,11 @@ impl UnifiedDataPlane {
             buf.extend_from_slice(&vni.to_be_bytes());
             buf.extend_from_slice(&packet_data[ip_off..ip_off + ip_total]);
             let shim_payload: Arc<[u8]> = Arc::from(buf);
+            // The wrapper carries the captured packet's DSCP. Its ECN stays
+            // Not-ECT: decap re-emits the inner frame without folding an
+            // outer CE into it, so a CE marked on the wrapper would be lost
+            // (RFC 6040 compatibility mode).
+            let shim_tos = parsed.tos() & !ECN_MASK;
 
             for output in &er.outputs {
                 // MTU guard: outer IP(20) + UDP(8) + shim + frame
@@ -2024,6 +2091,7 @@ impl UnifiedDataPlane {
                     egress: crate::EgressMode::Republish,
                     ttl_policy: er.ttl_policy,
                     dst_mac: None,
+                    tos: shim_tos,
                 });
             }
         }
@@ -2341,6 +2409,7 @@ impl UnifiedDataPlane {
                     user_data,
                     InFlightSend {
                         _payload: frame,
+                        _msg: None,
                         interface: Arc::clone(&item.interface_name),
                         ifindex: out_ifindex,
                     },
@@ -2447,13 +2516,10 @@ impl UnifiedDataPlane {
                 self.next_send_user_data = SEND_BASE;
             }
 
-            let send_op = opcode::Send::new(
-                types::Fd(socket_fd.as_raw_fd()),
-                item.payload.as_ptr(),
-                item.payload.len() as u32,
-            )
-            .build()
-            .user_data(user_data);
+            let msg = TosMsg::new(&item.payload, item.tos);
+            let send_op = opcode::SendMsg::new(types::Fd(socket_fd.as_raw_fd()), &msg.msg)
+                .build()
+                .user_data(user_data);
 
             unsafe {
                 self.ring.submission().push(&send_op)?;
@@ -2463,6 +2529,7 @@ impl UnifiedDataPlane {
                 user_data,
                 InFlightSend {
                     _payload: item.payload,
+                    _msg: Some(msg),
                     interface: item.interface_name,
                     ifindex,
                 },
@@ -4483,6 +4550,7 @@ mod tests {
     fn in_flight(payload: Vec<u8>, interface: &str, ifindex: i32) -> InFlightSend {
         InFlightSend {
             _payload: Arc::from(payload.as_slice()),
+            _msg: None,
             interface: Arc::from(interface),
             ifindex,
         }
@@ -5034,5 +5102,247 @@ mod tests {
         .unwrap();
         assert_eq!(dp.rules.len(), 1);
         assert_eq!(dp.encap_rules.len(), 1);
+    }
+
+    // === TOS carry ===
+
+    /// `packet` (Ethernet + IPv4) with its IPv4 TOS byte set to `tos`.
+    fn with_tos(mut packet: Vec<u8>, tos: u8) -> Vec<u8> {
+        use crate::worker::packet_parser::calculate_ip_checksum;
+        packet[15] = tos;
+        packet[24] = 0;
+        packet[25] = 0;
+        let ip_checksum = calculate_ip_checksum(&packet[14..34]);
+        packet[24] = (ip_checksum >> 8) as u8;
+        packet[25] = (ip_checksum & 0xFF) as u8;
+        packet
+    }
+
+    /// Given a captured group ESP packet marked EF with ECT(1) (0xb9) and
+    /// both a Republish relay rule and an encap rule for its group, the
+    /// relayed copy keeps the whole byte and the wrapped copy keeps only the
+    /// DSCP. Republish rebuilds the header of the same packet, so the DS
+    /// field passes unchanged as at any router (RFC 2474 §3, RFC 3168 §5).
+    /// The wrapper is a new outer header whose decap does not fold an outer
+    /// CE into the inner frame, so it must stay Not-ECT (RFC 6040
+    /// compatibility mode).
+    #[test]
+    fn republish_keeps_the_tos_byte_and_encap_keeps_only_the_dscp() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_esp_rule("esp-rep", "239.0.0.42"))
+            .unwrap();
+        dp.add_rule(create_encap_rule(
+            "enc-1",
+            "239.0.0.42",
+            42,
+            &[[10, 9, 0, 9]],
+        ))
+        .unwrap();
+
+        let packet = with_tos(make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1]), 0xb9);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..packet.len()].copy_from_slice(&packet);
+        dp.in_flight_recvs.insert(RECV_BASE + 1, buffer);
+        dp.handle_recv_completion(RECV_BASE + 1, packet.len() as i32)
+            .unwrap();
+
+        let tos_of = |protocol: u8| -> Vec<u8> {
+            dp.send_queue
+                .iter()
+                .filter(|i| i.egress == crate::EgressMode::Republish && i.protocol == protocol)
+                .map(|i| i.tos)
+                .collect()
+        };
+        assert_eq!(tos_of(50), vec![0xb9], "relayed ESP copy");
+        assert_eq!(tos_of(17), vec![0xb8], "encap copy: EF, Not-ECT");
+    }
+
+    /// Given a captured UDP datagram marked AF41 with ECT(0) (0x8a) and a
+    /// Republish rule for its group, the relayed copy keeps the whole byte,
+    /// as for ESP (RFC 2474 §3, RFC 3168 §5).
+    #[test]
+    fn udp_republish_keeps_the_tos_byte() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_test_rule("udp-rep", "239.0.0.43", 5000))
+            .unwrap();
+        let packet = with_tos(make_udp_packet([239, 0, 0, 43], 5000, [10, 0, 0, 1]), 0x8a);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..packet.len()].copy_from_slice(&packet);
+        dp.in_flight_recvs.insert(RECV_BASE + 1, buffer);
+        dp.handle_recv_completion(RECV_BASE + 1, packet.len() as i32)
+            .unwrap();
+        let tos: Vec<u8> = dp.send_queue.iter().map(|i| i.tos).collect();
+        assert_eq!(tos, vec![0x8a]);
+    }
+
+    /// Given an unwrapped inner ESP frame marked 0xb9 that re-forks through
+    /// a Republish relay rule and an encap rule, the relayed copy keeps the
+    /// inner frame's whole byte and the re-wrap keeps its DSCP only, as for
+    /// a captured packet (same authorities as above).
+    #[test]
+    fn decap_refork_keeps_the_inner_tos_byte() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.l2_header_len = 0; // layerless ingress (ARPHRD_NONE)
+        dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
+        let mut relay = create_esp_rule("relay-1", "239.0.0.42");
+        relay.input_source = Some("10.0.0.1".parse().unwrap());
+        dp.add_rule(relay).unwrap();
+        let mut enc = create_encap_rule("enc-1", "239.0.0.42", 42, &[[10, 9, 9, 9]]);
+        enc.input_source = Some("10.0.0.1".parse().unwrap());
+        dp.add_rule(enc).unwrap();
+
+        let inner = with_tos(make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1]), 0xb9)[14..].to_vec();
+        let mut dgram = Vec::new();
+        dgram.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
+        dgram.push(crate::ENCAP_SHIM_VERSION);
+        dgram.push(0);
+        dgram.extend_from_slice(&42u32.to_be_bytes());
+        dgram.extend_from_slice(&inner);
+        let mut buffer = dp.buffer_pool.acquire(BufferSize::Small).unwrap();
+        buffer[..dgram.len()].copy_from_slice(&dgram);
+        dp.in_flight_decap_recvs.insert(DECAP_RECV_BASE + 1, buffer);
+        dp.handle_decap_recv_completion(DECAP_RECV_BASE + 1, dgram.len() as i32)
+            .unwrap();
+
+        let tos_of = |protocol: u8| -> Vec<u8> {
+            dp.send_queue
+                .iter()
+                .filter(|i| i.egress == crate::EgressMode::Republish && i.protocol == protocol)
+                .map(|i| i.tos)
+                .collect()
+        };
+        assert_eq!(tos_of(50), vec![0xb9], "relayed inner ESP");
+        assert_eq!(tos_of(17), vec![0xb8], "re-wrap: EF, Not-ECT");
+    }
+
+    /// Given Republish sends queued with two TOS values on each of the two
+    /// egress socket kinds (raw ESP to a group, connected UDP to a peer),
+    /// each packet leaves with its own TOS byte, read off the wire by an
+    /// all-protocol packet tap. The two sends of a kind share one cached
+    /// socket, so the byte must travel with the send. The expected values
+    /// are the bytes queued: an IP_TOS control message sets the whole byte
+    /// of that datagram's header (ip(7); the kernel's ip_cmsg_send takes
+    /// 0..=255 unmasked).
+    ///
+    /// Needs CAP_NET_ADMIN and CAP_SYS_ADMIN for a private network
+    /// namespace: `unshare -Urn <test binary> --ignored <name>`, or root.
+    #[test]
+    #[ignore]
+    fn republish_sends_put_their_own_tos_byte_on_the_wire() {
+        let seen = std::thread::spawn(|| {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            // A network namespace of this thread's own; the `ip` children
+            // fork from it and inherit it.
+            // SAFETY: unshare(2) with a flag constant.
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+            assert_eq!(
+                rc,
+                0,
+                "unshare(CLONE_NEWNET): {}",
+                std::io::Error::last_os_error()
+            );
+            for cmd in [
+                "ip link add tos0 type dummy",
+                "ip addr add 10.77.0.1/24 dev tos0",
+                "ip link set tos0 up",
+                "ip neigh add 10.77.0.2 lladdr 02:00:00:00:00:02 nud permanent dev tos0",
+            ] {
+                let out = std::process::Command::new("sh")
+                    .args(["-c", cmd])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{cmd}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let ifindex = socket_helpers::get_interface_index("tos0").unwrap();
+            // ETH_P_ALL: transmitted frames reach only all-protocol taps.
+            let eth_p_all = (libc::ETH_P_ALL as u16).to_be();
+            // SAFETY: socket(2); the fd is owned by `tap` from here on.
+            let tap = unsafe {
+                let fd = libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, eth_p_all as i32);
+                assert!(fd >= 0, "AF_PACKET: {}", std::io::Error::last_os_error());
+                OwnedFd::from_raw_fd(fd)
+            };
+            // SAFETY: a zeroed sockaddr_ll is valid; bind and setsockopt read
+            // only the sizes given.
+            unsafe {
+                let mut sll: libc::sockaddr_ll = std::mem::zeroed();
+                sll.sll_family = libc::AF_PACKET as u16;
+                sll.sll_protocol = eth_p_all;
+                sll.sll_ifindex = ifindex;
+                let rc = libc::bind(
+                    tap.as_raw_fd(),
+                    &sll as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_ll>() as u32,
+                );
+                assert_eq!(rc, 0, "bind tap: {}", std::io::Error::last_os_error());
+                let tv = libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 200_000,
+                };
+                libc::setsockopt(
+                    tap.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    &tv as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::timeval>() as u32,
+                );
+            }
+
+            let (mut dp, _sup) = create_test_data_plane();
+            let item = |dest: &str, protocol: u8, tos: u8, body: &[u8]| SendWorkItem {
+                payload: Arc::from(body),
+                dest_addr: dest.parse().unwrap(),
+                interface_name: Arc::from("tos0"),
+                multicast_ttl: 4,
+                source_ip: None,
+                protocol,
+                egress: crate::EgressMode::Republish,
+                ttl_policy: crate::TtlPolicy::Decrement,
+                dst_mac: None,
+                tos,
+            };
+            let esp = [0u8, 0, 1, 0, 0, 0, 0, 1, 0xaa, 0xbb];
+            dp.send_queue.push_back(item("239.1.2.3:0", 50, 0xb9, &esp));
+            dp.send_queue.push_back(item("239.1.2.3:0", 50, 0x28, &esp));
+            dp.send_queue
+                .push_back(item("10.77.0.2:45000", 17, 0xb8, b"shim"));
+            dp.send_queue
+                .push_back(item("10.77.0.2:45000", 17, 0x48, b"shim"));
+            assert_eq!(dp.submit_send_batch().unwrap(), 4);
+            assert_eq!(dp.egress_sockets.len(), 2, "one socket per output");
+
+            let (mut esp_tos, mut udp_tos) = (Vec::new(), Vec::new());
+            let mut buf = [0u8; 2048];
+            for _ in 0..20 {
+                // SAFETY: recv writes at most buf.len() bytes into buf.
+                let n =
+                    unsafe { libc::recv(tap.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+                if n < 0 {
+                    break;
+                }
+                let p = &buf[..n as usize];
+                if p.len() < 24 || p[0] >> 4 != 4 {
+                    continue;
+                }
+                match p[9] {
+                    50 if p[16..20] == [239, 1, 2, 3] => esp_tos.push(p[1]),
+                    17 if u16::from_be_bytes([p[22], p[23]]) == 45000 => udp_tos.push(p[1]),
+                    _ => {}
+                }
+                if esp_tos.len() + udp_tos.len() == 4 {
+                    break;
+                }
+            }
+            (esp_tos, udp_tos)
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(seen.0, vec![0xb9, 0x28], "raw ESP to the group");
+        assert_eq!(seen.1, vec![0xb8, 0x48], "connected UDP to the peer");
     }
 }
