@@ -219,13 +219,13 @@ run_mcr_test() {
     echo "[4] Parsing MCR statistics..."
     local ingress_matched=$(grep "STATS:Ingress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'matched=\K[0-9]+' || echo 0)
     local egress_sent=$(grep "STATS:Egress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'sent=\K[0-9]+' || echo 0)
-    local buffer_exhaustion=$(grep "STATS:Ingress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'buf_exhaust=\K[0-9]+' || echo 0)
+    local oversize=$(grep "STATS:Ingress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'oversize=\K[0-9]+' || echo 0)
 
     # Write results to file
     cat > "$MCR_RESULTS_FILE" <<EOF
 MCR_INGRESS=$ingress_matched
 MCR_EGRESS=$egress_sent
-MCR_BUF_EXHAUST=$buffer_exhaustion
+MCR_OVERSIZE=$oversize
 EOF
 
     echo "[INFO] MCR test complete: $egress_sent packets forwarded"
@@ -352,7 +352,7 @@ echo ""
 echo "--- MCR Results ---"
 echo "  Ingress Matched: $(printf "%'d" $MCR_INGRESS)"
 echo "  Egress Sent:     $(printf "%'d" $MCR_EGRESS)"
-echo "  Buffer Exhaust:  $(printf "%'d" $MCR_BUF_EXHAUST)"
+echo "  Oversize:        $(printf "%'d" $MCR_OVERSIZE)"
 echo "  Packet Loss:     $(printf "%'d" $mcr_loss) ($mcr_loss_pct%)"
 
 if (( $(echo "$mcr_loss_pct < 1.0" | bc -l) )); then

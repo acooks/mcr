@@ -1,0 +1,15 @@
+[package]
+name = "relay-cost"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Not a member of the mcr workspace: built on its own by run.sh.
+[workspace]
+
+[dependencies]
+io-uring = "0.7.11"
+libc = "0.2"
+
+[profile.release]
+debug = 1
