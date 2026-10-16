@@ -89,13 +89,13 @@ mod privileged {
         // Print results
         println!("\n=== MCR-1 Results ===");
         println!(
-            "Ingress: recv={} matched={} egr_sent={} filtered={} no_match={} buf_exhaust={}",
+            "Ingress: recv={} matched={} egr_sent={} filtered={} no_match={} oversize={}",
             stats1.ingress.recv,
             stats1.ingress.matched,
             stats1.ingress.egr_sent,
             stats1.ingress.filtered,
             stats1.ingress.no_match,
-            stats1.ingress.buf_exhaust
+            stats1.ingress.oversize
         );
         println!(
             "Egress: sent={} submitted={} ch_recv={} errors={} bytes={}",
@@ -108,13 +108,13 @@ mod privileged {
 
         println!("\n=== MCR-2 Results ===");
         println!(
-            "Ingress: recv={} matched={} egr_sent={} filtered={} no_match={} buf_exhaust={}",
+            "Ingress: recv={} matched={} egr_sent={} filtered={} no_match={} oversize={}",
             stats2.ingress.recv,
             stats2.ingress.matched,
             stats2.ingress.egr_sent,
             stats2.ingress.filtered,
             stats2.ingress.no_match,
-            stats2.ingress.buf_exhaust
+            stats2.ingress.oversize
         );
         println!(
             "Egress: sent={} submitted={} ch_recv={} errors={} bytes={}",

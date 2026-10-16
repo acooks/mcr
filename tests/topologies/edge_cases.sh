@@ -5,7 +5,7 @@
 # Validates MCR behavior with boundary conditions:
 # - Minimum UDP packet size (8 bytes payload + headers)
 # - Maximum MTU packet size (1500 - headers)
-# - Large packet count without buffer exhaustion
+# - Large packet count at a high rate
 #
 # Topology: Traffic Generator -> MCR -> Sink
 #
@@ -115,9 +115,9 @@ else
 fi
 
 #############################################
-# TEST 3: Buffer Exhaustion Under Load
+# TEST 3: Receive Under Load
 #############################################
-log_section 'Test 3: Buffer Pool Under High Load'
+log_section 'Test 3: Receive Under High Load'
 
 # Start fresh MCR
 rm -f /tmp/mcr_edge3.sock /tmp/mcr_edge3.log
@@ -134,8 +134,8 @@ sleep 1
 add_rule /tmp/mcr_edge3.sock veth-mcr 239.1.1.1 5001 '239.2.2.2:5002:lo'
 sleep 1
 
-# Send high volume of traffic to stress buffer pool
-log_info "Sending 100000 packets at 150k pps to stress buffer pool..."
+# Send a high volume of traffic
+log_info "Sending 100000 packets at 150k pps..."
 ip netns exec "$NETNS" "$TRAFFIC_GENERATOR_BINARY" \
     --interface 10.0.0.1 \
     --group 239.1.1.1 \
@@ -151,12 +151,12 @@ kill -TERM "$MCR_PID" 2>/dev/null || true
 sleep 2
 
 # Validate: expect 80% of 100000 packets matched (realistic for 150k pps stress)
-# and buffer exhaustion <= 5%
+# and no 1400-byte packet dropped as oversize
 TEST3_PASSED=0
 if ! validate_stat_percent /tmp/mcr_edge3.log 'STATS:Ingress' 'matched' 100000 80 "Test 3 packet matching"; then
     TEST3_PASSED=1
 fi
-if ! validate_stat_max /tmp/mcr_edge3.log 'STATS:Ingress' 'buf_exhaust' 5000 "Test 3 buffer exhaustion (<=5%)"; then
+if ! validate_stat_max /tmp/mcr_edge3.log 'STATS:Ingress' 'oversize' 0 "Test 3 oversize drops"; then
     TEST3_PASSED=1
 fi
 
@@ -213,7 +213,7 @@ TOTAL_FAILURES=$((TEST1_PASSED + TEST2_PASSED + TEST3_PASSED + TEST4_PASSED))
 
 if [ $TEST1_PASSED -eq 0 ]; then log_info "Test 1 (Min Packet Size): PASSED"; else log_error "Test 1 (Min Packet Size): FAILED"; fi
 if [ $TEST2_PASSED -eq 0 ]; then log_info "Test 2 (Max Packet Size): PASSED"; else log_error "Test 2 (Max Packet Size): FAILED"; fi
-if [ $TEST3_PASSED -eq 0 ]; then log_info "Test 3 (Buffer Pool): PASSED"; else log_error "Test 3 (Buffer Pool): FAILED"; fi
+if [ $TEST3_PASSED -eq 0 ]; then log_info "Test 3 (Receive Under Load): PASSED"; else log_error "Test 3 (Receive Under Load): FAILED"; fi
 if [ $TEST4_PASSED -eq 0 ]; then log_info "Test 4 (Min Valid UDP): PASSED"; else log_error "Test 4 (Min Valid UDP): FAILED"; fi
 
 echo ""

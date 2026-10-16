@@ -506,7 +506,7 @@ extract_stat() {
         fi
 
         # Try new unified stats format [STATS]
-        if [[ "$field" == "matched" || "$field" == "buf_exhaust" || "$field" == "rx" || "$field" == "not_matched" ]]; then
+        if [[ "$field" == "matched" || "$field" == "oversize" || "$field" == "rx" || "$field" == "not_matched" ]]; then
             # Use word boundary \b to ensure exact field match (e.g., "matched" not "not_matched")
             final_value=$(grep "\[STATS\]" "$log_file" | tail -1 | grep -oP "\b$field=\K[0-9]+" || echo "")
             if [ -n "$final_value" ]; then

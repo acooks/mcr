@@ -20,7 +20,7 @@ pub struct IngressStats {
     pub egr_sent: u64,
     pub filtered: u64,
     pub no_match: u64,
-    pub buf_exhaust: u64,
+    pub oversize: u64,
     pub default_dropped: u64,
 }
 
@@ -81,7 +81,7 @@ impl Stats {
                 egr_sent: caps[3].parse().unwrap(),
                 filtered: caps[4].parse().unwrap(),
                 no_match: caps[5].parse().unwrap(),
-                buf_exhaust: caps[6].parse().unwrap(),
+                oversize: caps[6].parse().unwrap(),
                 default_dropped: caps
                     .get(7)
                     .and_then(|m| m.as_str().parse().ok())
@@ -92,14 +92,14 @@ impl Stats {
     fn parse_ingress_final(content: &str) -> Option<IngressStats> {
         Self::parse_ingress(
             content,
-            r"\[STATS:Ingress FINAL\] total: recv=(\d+) matched=(\d+) egr_sent=(\d+) filtered=(\d+) no_match=(\d+) buf_exhaust=(\d+)(?:\s+default_dropped=(\d+))?",
+            r"\[STATS:Ingress FINAL\] total: recv=(\d+) matched=(\d+) egr_sent=(\d+) filtered=(\d+) no_match=(\d+) oversize=(\d+)(?:\s+default_dropped=(\d+))?",
         )
     }
 
     fn parse_ingress_last(content: &str) -> Option<IngressStats> {
         Self::parse_ingress(
             content,
-            r"\[STATS:Ingress\] total: recv=(\d+) matched=(\d+) egr_sent=(\d+) filtered=(\d+) no_match=(\d+) buf_exhaust=(\d+)(?:\s+default_dropped=(\d+))?",
+            r"\[STATS:Ingress\] total: recv=(\d+) matched=(\d+) egr_sent=(\d+) filtered=(\d+) no_match=(\d+) oversize=(\d+)(?:\s+default_dropped=(\d+))?",
         )
     }
 
@@ -140,9 +140,9 @@ mod tests {
     #[test]
     fn test_parse_final_stats() {
         let log = r#"
-[STATS:Ingress] total: recv=100 matched=100 egr_sent=100 filtered=0 no_match=0 buf_exhaust=0 | interval: +100 recv, +100 matched (100/100 pps)
+[STATS:Ingress] total: recv=100 matched=100 egr_sent=100 filtered=0 no_match=0 oversize=0 | interval: +100 recv, +100 matched (100/100 pps)
 [STATS:Egress] total: sent=100 submitted=100 ch_recv=100 errors=0 bytes=140000 | interval: +100 pkts (100 pps)
-[STATS:Ingress FINAL] total: recv=200 matched=200 egr_sent=200 filtered=0 no_match=0 buf_exhaust=0
+[STATS:Ingress FINAL] total: recv=200 matched=200 egr_sent=200 filtered=0 no_match=0 oversize=0
 "#;
 
         let stats = Stats::from_log_content(log).unwrap();
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn test_parse_final_stats_with_default_dropped() {
         let log = r#"
-[STATS:Ingress FINAL] total: recv=300 matched=280 egr_sent=250 filtered=10 no_match=0 buf_exhaust=0 default_dropped=30
+[STATS:Ingress FINAL] total: recv=300 matched=280 egr_sent=250 filtered=10 no_match=0 oversize=0 default_dropped=30
 [STATS:Egress FINAL] total: sent=250 submitted=250 ch_recv=250 errors=0 bytes=350000
 "#;
 
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn test_parse_periodic_stats() {
         let log = r#"
-[STATS:Ingress] total: recv=50 matched=50 egr_sent=50 filtered=0 no_match=0 buf_exhaust=0 | interval: +50 recv, +50 matched (50/50 pps)
+[STATS:Ingress] total: recv=50 matched=50 egr_sent=50 filtered=0 no_match=0 oversize=0 | interval: +50 recv, +50 matched (50/50 pps)
 [STATS:Egress] total: sent=50 submitted=50 ch_recv=50 errors=0 bytes=70000 | interval: +50 pkts (50 pps)
 "#;
 

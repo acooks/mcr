@@ -162,23 +162,11 @@ These environment variables can be used to fine-tune the data plane's performanc
 
 | Variable                   | Default Value    | Description                                                              |
 | :------------------------- | :--------------- | :----------------------------------------------------------------------- |
-| `MCR_SOCKET_SNDBUF`        | `4194304` (4 MB) | Sets the `SO_SNDBUF` (send buffer) size in bytes for egress UDP sockets. |
-| `MCR_BUFFER_POOL_SMALL`    | `1000`           | Number of small buffers (up to 2KB) to pre-allocate.                     |
-| `MCR_BUFFER_POOL_STANDARD` | `500`            | Number of standard buffers (up to 4KB) to pre-allocate.                  |
-| `MCR_BUFFER_POOL_JUMBO`    | `200`            | Number of jumbo buffers (9KB each) to pre-allocate.                      |
-| `MCR_NUM_RECV_BUFFERS`     | `32`             | Number of receive buffers to pre-post in the io_uring submission queue.  |
 | `MCR_STATS_INTERVAL_MS`    | `10000` (10s)    | Stats reporting interval in milliseconds. Workers push stats to the supervisor at this interval. Set to a lower value (e.g., `100`) for more responsive stats during debugging. |
 
 **Note:** The number of data plane workers is configured via the `--num-workers` flag on the supervisor command, not via an environment variable.
 
-**⚠️ Known Limitation:** Jumbo buffers are currently 9KB (9216 bytes), which holds exactly one jumbo frame. This may limit batching efficiency for high-throughput scenarios. The original design specified 64KB buffers to enable multi-packet batching. This sizing should be re-evaluated for performance optimization.
-
-**Example:**
-
-```bash
-# Run MCR with an 8 MB socket buffer and 4 worker threads
-MCR_SOCKET_SNDBUF=8388608 sudo ./target/release/mcrd supervisor --num-workers 4
-```
+Buffer sizes are fixed, not tuned: each worker reads into 64 receive buffers of 2048 bytes (a longer frame is dropped and counted as `oversize`), and every egress socket gets a 416 KB send buffer, past which copies to that output are dropped and counted as `egress_full`.
 
 ---
 
@@ -388,7 +376,7 @@ Returns JSON with per-flow metrics: `packets_relayed`, `bytes_relayed`, `packets
 
 Statistics are aggregated across all workers and reported every 10,000 packets.
 
-A flow appears in `stats` only once a packet of it has been relayed, so an empty result cannot tell "nothing arrived" from "arrived and dropped". `mcrctl worker-stats` returns each worker's counters as of its latest report: `packets_received`, `rules_matched`, `rules_not_matched`, `packets_filtered`, `fragments_dropped`, `rules_default_dropped`, `ttl_expired_dropped`, `buffer_pool_exhaustion`, the error counters and the encap/decap set. A worker that has not reported yet has no row.
+A flow appears in `stats` only once a packet of it has been relayed, so an empty result cannot tell "nothing arrived" from "arrived and dropped". `mcrctl worker-stats` returns each worker's counters as of its latest report: `packets_received`, `rules_matched`, `rules_not_matched`, `packets_filtered`, `fragments_dropped`, `rules_default_dropped`, `ttl_expired_dropped`, `capture_dropped`, `oversize_dropped`, `egress_full_dropped`, the error counters and the encap/decap set. A worker that has not reported yet has no row.
 
 ### 5.5. Log Levels
 

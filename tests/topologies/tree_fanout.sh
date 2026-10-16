@@ -60,13 +60,6 @@ set -euo pipefail
 # Source common functions
 source $SCRIPT_DIR/common.sh
 
-# Buffer pool sizing for 3x amplification scenario
-# Default: 1000 small buffers (sized for 1:1 forwarding)
-# Amplification: Need 4x capacity (ingress + 3x egress copies)
-export MCR_BUFFER_POOL_SMALL=4000    # 4x default (1400-byte packets)
-export MCR_BUFFER_POOL_STANDARD=2000  # 4x default
-export MCR_BUFFER_POOL_JUMBO=800      # 4x default
-
 # Set up cleanup trap
 trap 'graceful_cleanup_unshare mcr1_PID mcr2_PID mcr3_PID mcr4_PID' EXIT
 

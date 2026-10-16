@@ -53,13 +53,13 @@ mod privileged {
         // Validate results
         println!("\n=== Results ===");
         println!(
-            "Ingress: recv={} matched={} egr_sent={} filtered={} no_match={} buf_exhaust={}",
+            "Ingress: recv={} matched={} egr_sent={} filtered={} no_match={} oversize={}",
             stats.ingress.recv,
             stats.ingress.matched,
             stats.ingress.egr_sent,
             stats.ingress.filtered,
             stats.ingress.no_match,
-            stats.ingress.buf_exhaust
+            stats.ingress.oversize
         );
         println!(
             "Egress: sent={} submitted={} ch_recv={} errors={} bytes={}",
@@ -104,10 +104,7 @@ mod privileged {
         );
 
         // Validate no errors
-        assert_eq!(
-            stats.ingress.buf_exhaust, 0,
-            "Should have no buffer exhaustion"
-        );
+        assert_eq!(stats.ingress.oversize, 0, "Should drop no oversize frame");
         assert_eq!(stats.egress.errors, 0, "Should have no egress errors");
 
         println!("\n=== ✅ Test passed ===\n");
@@ -175,7 +172,7 @@ mod privileged {
         assert_eq!(stats.egress.sent, stats.egress.ch_recv);
 
         // No errors
-        assert_eq!(stats.ingress.buf_exhaust, 0);
+        assert_eq!(stats.ingress.oversize, 0);
         assert_eq!(stats.egress.errors, 0);
 
         println!("\n=== ✅ Test passed ===\n");
@@ -247,7 +244,7 @@ mod privileged {
         );
 
         // No errors
-        assert_eq!(stats.ingress.buf_exhaust, 0);
+        assert_eq!(stats.ingress.oversize, 0);
         assert_eq!(stats.egress.errors, 0);
 
         println!("\n=== ✅ Test passed ===\n");

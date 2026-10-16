@@ -784,19 +784,32 @@ pub fn finish_offloaded_checksum(hdr: &[u8; VNET_HDR_LEN], frame: &mut [u8]) -> 
     if at + 2 > frame.len() {
         return false;
     }
-    let mut sum: u32 = 0;
-    for chunk in frame[start..].chunks(2) {
-        sum += u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]) as u32;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let checksum = match !(sum as u16) {
+    let checksum = match !ones_complement_sum(&frame[start..]) {
         0 => 0xffff,
         c => c,
     };
     frame[at..at + 2].copy_from_slice(&checksum.to_be_bytes());
     true
+}
+
+/// The one's-complement sum of `data` read as 16-bit big-endian words, a
+/// last odd byte padded with zero (RFC 1071), folded to 16 bits. It adds
+/// native-endian 32-bit words and converts the folded sum to network order:
+/// the sum does not depend on byte order (RFC 1071 §2(B)), and 2^16 is 1
+/// modulo 0xffff, so a 32-bit word adds its two 16-bit halves.
+fn ones_complement_sum(data: &[u8]) -> u16 {
+    let mut sum: u64 = 0;
+    let mut words = data.chunks_exact(4);
+    for w in &mut words {
+        sum += u32::from_ne_bytes([w[0], w[1], w[2], w[3]]) as u64;
+    }
+    let mut tail = [0u8; 4];
+    tail[..words.remainder().len()].copy_from_slice(words.remainder());
+    sum += u32::from_ne_bytes(tail) as u64;
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    u16::from_be(sum as u16)
 }
 
 /// Calculate IPv4 header checksum
@@ -915,7 +928,7 @@ mod tests {
     /// over the pseudo-header and the datagram independently.
     #[test]
     fn finish_offloaded_checksum_yields_the_rfc_768_checksum() {
-        for payload_len in [0, 1, 200, 1471] {
+        for payload_len in (0..=9).chain([200, 1471]) {
             let (mut frame, pseudo) = udp_frame(payload_len);
             let mut whole = pseudo.clone();
             whole.extend_from_slice(&frame[34..]);
@@ -1085,18 +1098,6 @@ mod tests {
 
         // Should not match wrong port
         assert!(!headers.matches(Ipv4Addr::new(239, 255, 0, 1), 9000));
-    }
-
-    #[test]
-    fn test_buffer_size_for_payload() {
-        use crate::worker::buffer_pool::BufferSize;
-
-        let packet = create_test_packet();
-        let headers = parse_packet(&packet, false).unwrap();
-
-        // 16-byte payload should use Small buffer
-        let size = BufferSize::for_payload(headers.payload_len);
-        assert_eq!(size, Some(BufferSize::Small));
     }
 
     #[test]

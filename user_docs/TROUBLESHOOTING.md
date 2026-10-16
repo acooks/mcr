@@ -5,7 +5,7 @@ This guide helps diagnose and resolve common issues with MCR (Multicast Relay).
 ## Table of Contents
 
 - [Permission Errors](#permission-errors)
-- [Buffer Exhaustion](#buffer-exhaustion)
+- [Dropped Packets](#dropped-packets)
 - [Performance Tuning](#performance-tuning)
 - [Connection Issues](#connection-issues)
 - [Common Error Messages](#common-error-messages)
@@ -103,67 +103,27 @@ Error: Connection refused (os error 111)
 
 ---
 
-## Buffer Exhaustion
+## Dropped Packets
 
-### Understanding buf_exhaust
-
-The `buf_exhaust` counter in statistics output indicates how many packets were dropped because internal memory buffers were temporarily unavailable.
-
-**Example stats line:**
+Every drop is counted. The worker logs them in `[STATS:DROP]`:
 
 ```text
-[STATS:Ingress] recv=1000000 matched=950000 ... buf_exhaust=50000
+[STATS:DROP] if=eth0 t_ms=5000 fragments=0 capture=1200 oversize=0 egress_full=35
 ```
 
-### When buf_exhaust > 0 is Normal
-
-Buffer exhaustion is **expected and healthy** when:
-
-- Traffic rate exceeds system capacity
-- Brief traffic bursts occur
-- The system is operating at maximum throughput
-
-This indicates MCR's back-pressure mechanism is working correctly, protecting system stability by dropping excess packets at ingress.
-
-### When buf_exhaust > 0 is a Problem
-
-Buffer exhaustion indicates a problem when:
-
-- It occurs at low traffic rates
-- `errors > 0` in egress stats (downstream bottleneck)
-- The ratio of `buf_exhaust / recv` is very high (>50%)
-
-### Reducing Buffer Exhaustion
-
-#### 1. Increase buffer pool sizes
-
-```bash
-# Set via environment variables before starting mcrd
-export MCR_BUFFER_POOL_SMALL=2000    # Default: 1000 (for packets ≤2KB)
-export MCR_BUFFER_POOL_STANDARD=1000 # Default: 500 (for packets ≤9KB)
-export MCR_BUFFER_POOL_JUMBO=400     # Default: 200 (for jumbo frames)
-
-mcrd supervisor
-```
-
-Or in systemd:
-
-```ini
-[Service]
-Environment="MCR_BUFFER_POOL_SMALL=2000"
-Environment="MCR_BUFFER_POOL_STANDARD=1000"
-```
-
-#### 2. Increase socket send buffer
-
-```bash
-export MCR_SOCKET_SNDBUF=8388608  # 8 MB (default: 4 MB)
-mcrd supervisor
-```
-
-#### 3. Check for downstream bottlenecks
-
-If `errors > 0` in egress stats, the problem is downstream (network switch, receiving host). Increasing buffers won't help - fix the downstream issue.
+- **`capture`**: frames the kernel dropped because the capture socket's queue
+  (16 MB) was full: the worker could not keep up with the input. This is
+  where overload shows. Fewer outputs per packet, or more workers on the
+  interface (`--num-workers`), raise the rate it can take.
+- **`egress_full`**: copies dropped because an output's socket send buffer
+  was full: that output's interface (or its qdisc) is slower than the
+  traffic sent to it. The packet's other copies still go. A persistent count
+  on one output points at that link.
+- **`oversize`**: frames longer than a receive buffer (2048 bytes), dropped
+  rather than relayed short. Input links with an MTU above 1500 carry frames
+  MCR cannot relay.
+- **`fragments`**: IPv4 fragments that are not part of an ESP datagram an
+  ESP rule matches.
 
 ---
 
@@ -173,28 +133,10 @@ If `errors > 0` in egress stats, the problem is downstream (network switch, rece
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MCR_BUFFER_POOL_SMALL` | 1000 | Number of small buffers (≤2KB packets) |
-| `MCR_BUFFER_POOL_STANDARD` | 500 | Number of standard buffers (≤9KB packets) |
-| `MCR_BUFFER_POOL_JUMBO` | 200 | Number of jumbo buffers (>9KB packets) |
-| `MCR_SOCKET_SNDBUF` | 4194304 | Socket send buffer size in bytes (4 MB) |
-| `MCR_NUM_RECV_BUFFERS` | 32 | Number of receive buffers for io_uring |
-| `MCR_STATS_INTERVAL_MS` | 0 | Stats reporting interval (0 = packet-count based) |
+| `MCR_STATS_INTERVAL_MS` | 10000 | Stats reporting interval in milliseconds |
 
-### High-Throughput Configuration
-
-For sustained high packet rates (>200k pps):
-
-```bash
-# Increase buffer pools
-export MCR_BUFFER_POOL_SMALL=4000
-export MCR_BUFFER_POOL_STANDARD=2000
-
-# Increase socket buffer (8 MB)
-export MCR_SOCKET_SNDBUF=8388608
-
-# Start supervisor
-mcrd supervisor
-```
+Buffer sizes are fixed: 64 receive buffers per worker, a 16 MB capture queue
+and a 416 KB send buffer per output socket.
 
 ### System-Level Tuning
 
@@ -336,7 +278,7 @@ dmesg | tail -50
 
 **Common causes:**
 
-1. **Out of memory** - Increase system RAM or reduce buffer pool sizes
+1. **Out of memory** - Increase system RAM, or run fewer workers (each holds a 16 MB capture queue)
 2. **io_uring issue** - Ensure kernel version is 5.10+ LTS
 3. **Bug** - Report with reproduction steps
 

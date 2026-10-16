@@ -23,7 +23,7 @@ sudo ./tests/data_plane_pipeline_veth.sh
 Look for these lines in the output:
 
 ```text
-[STATS:Ingress FINAL] total: recv=X matched=X egr_sent=X ... buf_exhaust=X
+[STATS:Ingress FINAL] total: recv=X matched=X egr_sent=X ... oversize=X
 [STATS:Egress FINAL] total: sent=X submitted=X ch_recv=X errors=X bytes=X
 ```
 
@@ -32,7 +32,7 @@ Key metrics:
 - `recv` - packets received
 - `matched` - packets matching rules
 - `sent` - packets successfully forwarded
-- `buf_exhaust` - should be 0 (indicates backpressure)
+- `oversize` - should be 0 (frames longer than 2048 bytes)
 - `errors` - should be 0
 
 ## Troubleshooting
@@ -57,8 +57,5 @@ sudo ./scripts/setup_kernel_tuning.sh
 
 ### Low performance
 
-Try increasing socket buffer:
-
-```bash
-MCR_SOCKET_SNDBUF=8388608 sudo ./tests/data_plane_pipeline_veth.sh
-```
+Check `[STATS:DROP]`: `capture` counts input the worker could not keep up
+with, `egress_full` copies an output was too slow to take.

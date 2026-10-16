@@ -159,14 +159,16 @@ The MCR data plane uses a **single-threaded, unified event loop model** with a *
 
 - **Core Affinity:** For an interface with a `pinning` entry, the supervisor spawns one data plane worker per listed core and pins it there. Other workers carry a core number as their identity only and are placed by the scheduler; pinning them to cores counted from 0 would put every interface's first worker on the same core.
 
-- **Unified `io_uring` Instance:** Each worker process uses a **single `io_uring` instance** to manage all asynchronous I/O operations for both ingress and egress. This provides a unified, highly efficient event queue.
+- **Unified `io_uring` Instance:** Each worker process uses a **single `io_uring` instance** as its event queue: readiness of its sockets, the supervisor's command stream, and its timers.
 
 **Event Loop Architecture:**
 
-1. **Ingress (`AF_PACKET`):** The worker submits multiple `Recv` operations to the `io_uring` for its `AF_PACKET` socket.
-2. **Egress (`AF_INET`):** When a received packet is processed and ready to be forwarded, the worker submits one or more `Send` operations to the _same_ `io_uring` instance for the appropriate `AF_INET` egress sockets.
-3. **Unified Completion:** The worker makes a single blocking call (`submit_and_wait()`) that waits for _any_ type of event to complete—a packet being received, a packet having been sent, or a command arriving from the supervisor.
-4. **Processing:** When the loop wakes, it processes all available completion events, frees buffers from sent packets, forwards newly received packets, and then submits new I/O operations to the ring.
+1. **Readiness:** An io_uring poll on the `AF_PACKET` capture socket (and on the decap listener) completes when it is readable. It is multishot where the kernel has it (Linux 5.13), so it stays armed; on older kernels the worker re-arms a single-shot poll after each completion.
+2. **Ingress:** For each readable socket the worker reads up to 64 packets with one non-blocking `recvmmsg` into its own fixed buffers. A full batch leaves the socket marked readable: the loop handles its other completions without blocking and reads again, so a socket that never empties cannot hold off commands or timers.
+3. **Egress:** Each copy of a packet is sent with a non-blocking `send`/`sendmsg` straight from the receive buffer before the next packet is handled. A copy whose socket buffer is full is dropped and counted (`egress_full_dropped`).
+4. **Waiting:** When no socket is readable the worker makes its one blocking call, `submit_and_wait()`, until any completion arrives.
+
+Per wakeup this is one `recvmmsg`, and per copy one send: the kernel's send path (about 1 µs per copy) sets the cost at fan-out, and batching sends through io_uring measured the same as direct calls.
 
 ### Data Plane Packet Flow
 
@@ -174,7 +176,7 @@ The MCR data plane uses a **single-threaded, unified event loop model** with a *
 flowchart LR
     subgraph "Worker Thread (Unified `io_uring`)"
         NIC[NIC Hardware Filter] --> AF[AF_PACKET Socket];
-        AF --> RECV[Recv Batch];
+        AF --> RECV[recvmmsg Batch];
         RECV --> PARSE[Parse Headers];
         PARSE --> LOOKUP{Rule Lookup};
         LOOKUP -- Match --> MODE{Egress Mode};
@@ -186,20 +188,12 @@ flowchart LR
         UDP --> OUT[Output Interface];
         RAW --> OUT;
     end
-
-    subgraph "Buffer Pool"
-        BP[Core-Local Buffer Pool]
-    end
-
-    BP -- Allocate --> RECV;
-    UDP -- Free --> BP;
-    RAW -- Free --> BP;
 ```
 
 - **Benefits of this Model:**
   - **No Inter-Thread Communication:** This architecture completely eliminates the need for complex, performance-sapping cross-thread communication mechanisms.
-  - **Simplified Buffer Management:** The buffer pool is owned and accessed by a single thread, removing the need for `Arc<Mutex>` or other synchronization primitives.
-  - **Natural Batching:** The single event loop naturally batches both receive and send operations, maximizing `io_uring`'s efficiency.
+  - **Simplified Buffer Management:** The receive buffers are a fixed array owned by the one thread, and every copy is sent before they are reused.
+  - **Receive Batching:** One system call reads every packet that queued while the worker was busy, up to 64.
 
 - **Filtering and Demultiplexing:**
   - **Hardware Filtering:** The primary filtering is done by the NIC hardware. For each multicast group we need to receive, a standard `AF_INET` "helper" socket is created solely to trigger the kernel to send an IGMP Join and program the NIC's MAC address filter.
@@ -207,7 +201,7 @@ flowchart LR
   - **Unfinished Checksums:** A local sender with TX checksum offload leaves the L4 checksum for the device to finish, and a veth or tap passes the frame on unfinished. The tap is opened with `PACKET_VNET_HDR`, so each frame arrives after a `virtio_net_hdr`; when it says the checksum is still needed, the worker finishes it at `csum_start + csum_offset` before any egress mode copies the frame. For VXLAN from an offloading device the unfinished checksum is the inner one, which Republish would otherwise carry on verbatim.
   - **Userspace Demultiplexing:** The `AF_PACKET` socket receives all relevant multicast frames. The unified event loop inspects the headers of each packet to identify its destination group/port and looks up the corresponding `ForwardingRule` in a hash map.
 
-- **Egress Path and Zero-Copy Fan-Out:** MCR now supports high-performance, multi-output "fan-out." When a packet needs to be forwarded to multiple destinations, the payload of the single received packet is wrapped in a reference-counted pointer (`Arc<[u8]>`). This allows the same memory to be queued for sending on multiple egress sockets without any memory copying, which is critical for scalable performance. This also applies to single-output forwarding, eliminating the previous `memcpy` overhead.
+- **Egress Path and Fan-Out:** Every copy of a packet is sent from the one receive buffer, which is never written per copy. An output that needs its own header (Forward's Ethernet and rewritten IP header, encap's shim) builds it on the stack and sends it gathered in front of the packet. Nothing is allocated or copied in userspace per packet; the kernel copies each send into its own buffer.
 
   The application utilizes four distinct egress paths:
   1. **Control Interface:** Uses `AF_UNIX` sockets for local IPC. MTU is not applicable.
@@ -215,7 +209,7 @@ flowchart LR
   3. **Republish Data Path:** Uses `AF_INET`/`SOCK_DGRAM` sockets managed by the data plane workers. MCR creates a new UDP datagram from the extracted payload. The kernel handles routing, ARP, and fragmentation.
   4. **Forward Data Path:** Uses `AF_INET`/`SOCK_RAW` (`IPPROTO_RAW`/`IP_HDRINCL`) sockets managed by the data plane workers. MCR sends the original IP packet verbatim. Used for transit relay (source IP preservation) and non-UDP protocols (ESP). No kernel fragmentation — MTU must be consistent across the path.
 
-- **Egress Error Handling:** The application will use a "Drop and Count" strategy for transient egress errors. Packets that fail to send due to transient errors will be dropped immediately, with no retry mechanism, to preserve low latency and prevent head-of-line blocking. A new metric, `egress_errors_total`, will be tracked on a per-output-destination basis and exposed via the control interface to provide immediate visibility into egress failures.
+- **Egress Error Handling:** "Drop and Count": a copy that fails to send is dropped with no retry, to preserve low latency and prevent head-of-line blocking. A full socket send buffer counts in `egress_full_dropped`, other failures in `send_errors`. Every egress socket requests a 212992-byte send buffer (416 KB as the kernel doubles it, about 185 copies of a 1300-byte packet): the burst a slow output absorbs before its copies are dropped. A send that finds the output's device gone exits the worker so its replacement re-binds.
 
 - **IP Reassembly for ESP only:** The data plane inspects the IP header of every incoming packet to identify fragments. A fragment of an ESP (protocol 50) datagram whose source and destination an ESP rule matches is held until the datagram is complete, then relayed whole (`src/worker/esp_reassembly.rs`); the table holds at most 64 datagrams for at most 2 s, and an overlapping or inconsistent fragment discards its datagram. ESP is the exception because Forward mode re-emits it from a fresh IP header, so a fragment cannot be relayed as a fragment, and a sender below its path MTU fragments ESP after encryption (RFC 4303 §3.3.5). Every other fragment (first, middle, or last) is dropped and counted in `fragments_dropped`: a UDP fragment past the first carries no port to match a rule on.
 
@@ -520,9 +514,8 @@ The statistics reporting system must respect critical fast path constraints to m
 
 ## 10. Memory Management
 
-- **Core-Local Buffer Pools:** To avoid the performance penalty of dynamic memory allocation, the application uses a core-local buffer pool strategy. Each core-pinned data plane thread pre-allocates and manages its own independent set of fixed-size memory buffers. These buffers are organized into multiple pools based on common packet sizes (e.g., Small, Standard, Jumbo). Runtime "allocations" are fast, lock-free operations that acquire a buffer from the appropriate pool.
-
-- **Buffer Pool Observability:** The system is designed to handle buffer pool exhaustion by dropping packets rather than falling back to slow, dynamic allocation. To make this manageable, the monitoring system exposes detailed, per-core, per-pool metrics, including the total size of each pool, the current number of buffers in use, and a counter for exhaustion events.
+- **Fixed Receive Buffers:** Each worker allocates 64 receive buffers of 2048 bytes once, at start. Relaying a packet allocates nothing: headers an output needs are built on the stack. The exception is a fragmented ESP datagram, which is reassembled into a heap buffer before it is relayed.
+- **Oversize Frames:** A frame longer than a receive buffer arrives truncated (`MSG_TRUNC`); it is dropped and counted in `oversize_dropped`, never relayed short.
 
 ## 11. Reliability and Resilience
 

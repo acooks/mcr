@@ -18,6 +18,8 @@ use crate::logging::{Facility, Logger};
 // define them from the stable linux/if_packet.h UAPI values (identical on glibc).
 const PACKET_FANOUT_CPU: u32 = 2;
 const PACKET_FANOUT: libc::c_int = 18;
+const PACKET_FANOUT_FLAG_IGNORE_OUTGOING: u32 = 0x4000;
+const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 const PACKET_AUXDATA: libc::c_int = 8;
 
 // ============================================================================
@@ -192,7 +194,8 @@ pub(crate) fn create_af_packet_socket(
     // Default system buffer (~212KB) can only hold ~150 packets at 1400 bytes each.
     // At 100k pps, that's only 1.5ms of buffering - not enough for io_uring latency.
     // We request 16MB which gives ~11k packets / ~110ms of burst tolerance.
-    // Note: Actual size may be limited by net.core.rmem_max sysctl.
+    // SO_RCVBUF alone is clamped to net.core.rmem_max, which defaults to
+    // that same ~212KB, so set_recv_buffer_size forces it past the sysctl.
     const RECV_BUFFER_SIZE: i32 = 16 * 1024 * 1024; // 16MB
     set_recv_buffer_size(recv_socket.as_raw_fd(), RECV_BUFFER_SIZE, Some(logger));
 
@@ -228,9 +231,27 @@ pub(crate) fn create_af_packet_socket(
         }
     }
 
+    // Frames this host sends on the interface, the worker's own copies
+    // among them, are not cloned to the tap at all: its BPF filter would
+    // drop them anyway. A socket in a fanout group gets this from the
+    // group's flag instead (Linux 6.2; older kernels ignore the flag and
+    // clone them as before). Best effort: on failure only the clones stay.
+    let on: libc::c_int = 1;
+    // SAFETY: `on` outlives the call and its size is passed.
+    unsafe {
+        libc::setsockopt(
+            recv_socket.as_raw_fd(),
+            libc::SOL_PACKET,
+            PACKET_IGNORE_OUTGOING,
+            &on as *const _ as *const _,
+            std::mem::size_of::<libc::c_int>() as _,
+        );
+    }
+
     // Configure PACKET_FANOUT if fanout_group_id is non-zero
     if fanout_group_id > 0 {
-        let fanout_arg: u32 = (fanout_group_id as u32) | (PACKET_FANOUT_CPU << 16);
+        let fanout_arg: u32 = (fanout_group_id as u32)
+            | ((PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING) << 16);
 
         // SAFETY: libc::setsockopt is safe when:
         // - The socket fd is valid (guaranteed by socket2::Socket)
@@ -920,6 +941,10 @@ pub fn join_multicast_group(
 
 /// Set receive buffer size on a socket
 ///
+/// Tries SO_RCVBUFFORCE first: it ignores net.core.rmem_max but needs
+/// CAP_NET_ADMIN, and without that it falls back to SO_RCVBUF, which the
+/// kernel clamps to rmem_max.
+///
 /// Returns the actual buffer size set by the kernel (may be different from requested).
 /// Logs a warning if the requested size couldn't be set.
 pub fn set_recv_buffer_size(
@@ -927,15 +952,19 @@ pub fn set_recv_buffer_size(
     requested_size: i32,
     logger: Option<&crate::logging::Logger>,
 ) -> i32 {
-    let result = unsafe {
+    let set = |option| unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
+            option,
             &requested_size as *const _ as *const libc::c_void,
             std::mem::size_of::<i32>() as libc::socklen_t,
         )
     };
+    let mut result = set(libc::SO_RCVBUFFORCE);
+    if result < 0 {
+        result = set(libc::SO_RCVBUF);
+    }
 
     if result < 0 {
         if let Some(log) = logger {
@@ -1206,6 +1235,22 @@ mod tests {
         let actual = set_recv_buffer_size(fd.as_raw_fd(), 1024 * 1024, None);
         // Should return a non-zero value (kernel may adjust the size)
         assert!(actual > 0, "Expected positive buffer size, got {}", actual);
+    }
+
+    /// socket(7): SO_RCVBUFFORCE lets a CAP_NET_ADMIN caller go past
+    /// net.core.rmem_max, and the kernel doubles the value it stores.
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN (run with: cargo test -- --ignored)"]
+    fn a_privileged_recv_buffer_is_sized_past_rmem_max() {
+        let rmem_max: i32 = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let requested = rmem_max + 1024 * 1024;
+        let fd = create_ioctl_socket().unwrap();
+        let actual = set_recv_buffer_size(fd.as_raw_fd(), requested, None);
+        assert_eq!(actual, 2 * requested);
     }
 
     #[test]
