@@ -112,12 +112,13 @@ Every drop is counted. The worker logs them in `[STATS:DROP]`:
 ```
 
 - **`capture`**: frames the kernel dropped because the capture socket's queue
-  (16 MB) was full: the worker could not keep up with the input. This is
+  (1 MB requested, 2 MB as the kernel doubles it) was full: the worker could not keep up with the input. This is
   where overload shows. Fewer outputs per packet, or more workers on the
   interface (`--num-workers`), raise the rate it can take.
 - **`egress_full`**: copies dropped because an output's socket send buffer
-  was full: that output's interface (or its qdisc) is slower than the
-  traffic sent to it. The packet's other copies still go. A persistent count
+  was full, or, for a Forward output, because its qdisc dropped the frame:
+  that output's interface (or its qdisc) is slower than the traffic sent to
+  it. The packet's other copies still go. A persistent count
   on one output points at that link.
 - **`oversize`**: frames longer than a receive buffer (2048 bytes), dropped
   rather than relayed short. Input links with an MTU above 1500 carry frames
@@ -135,8 +136,9 @@ Every drop is counted. The worker logs them in `[STATS:DROP]`:
 |----------|---------|-------------|
 | `MCR_STATS_INTERVAL_MS` | 10000 | Stats reporting interval in milliseconds |
 
-Buffer sizes are fixed: 64 receive buffers per worker, a 16 MB capture queue
-and a 416 KB send buffer per output socket.
+Buffer sizes are fixed: 64 receive buffers per worker, a 2 MB capture queue
+and a 416 KB send buffer per output socket (on a 64-bit kernel; a 32-bit
+kernel before Linux 6.18 can clamp it lower).
 
 ### System-Level Tuning
 
@@ -278,7 +280,7 @@ dmesg | tail -50
 
 **Common causes:**
 
-1. **Out of memory** - Increase system RAM, or run fewer workers (each holds a 16 MB capture queue)
+1. **Out of memory** - Increase system RAM, or run fewer workers (each holds a 2 MB capture queue)
 2. **io_uring issue** - Ensure kernel version is 5.10+ LTS
 3. **Bug** - Report with reproduction steps
 

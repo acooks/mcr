@@ -190,13 +190,15 @@ pub(crate) fn create_af_packet_socket(
     let recv_socket = Socket::new(Domain::PACKET, Type::RAW, Some(Protocol::from(0x0003)))
         .context("Failed to create AF_PACKET socket")?;
 
-    // Set large receive buffer to prevent drops during traffic bursts.
-    // Default system buffer (~212KB) can only hold ~150 packets at 1400 bytes each.
-    // At 100k pps, that's only 1.5ms of buffering - not enough for io_uring latency.
-    // We request 16MB which gives ~11k packets / ~110ms of burst tolerance.
-    // SO_RCVBUF alone is clamped to net.core.rmem_max, which defaults to
-    // that same ~212KB, so set_recv_buffer_size forces it past the sysctl.
-    const RECV_BUFFER_SIZE: i32 = 16 * 1024 * 1024; // 16MB
+    // The queue covers the time the worker is off its CPU, and no more:
+    // under overload a fuller queue only adds standing delay (queue / drain
+    // rate). 1 MB, doubled by the kernel to 2 MB, holds about 900 packets of
+    // 1300 bytes (each charged ~2304 bytes): 9 ms at 1 Gbit/s line rate
+    // (~100k pps), and ~1 ms of standing delay on a worker that drains
+    // 0.9M pps. The ~212 KB default lost up to 9% at 100k pps on a loaded
+    // host. SO_RCVBUF alone is clamped to net.core.rmem_max, which defaults
+    // to ~212 KB, so set_recv_buffer_size forces it past the sysctl.
+    const RECV_BUFFER_SIZE: i32 = 1024 * 1024;
     set_recv_buffer_size(recv_socket.as_raw_fd(), RECV_BUFFER_SIZE, Some(logger));
 
     // Get interface index

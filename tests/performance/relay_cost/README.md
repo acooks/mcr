@@ -7,14 +7,25 @@ under the same harness:
   packet. The data plane exists to do better than this.
 - `pollrelay`: a multishot io_uring poll on the capture socket, a
   non-blocking `recvmmsg` of up to 64 packets per wakeup into fixed buffers,
-  and a direct `send()` per copy (`URING_POLL_SINGLE=1`: single-shot poll).
-  It is the design mcrd's data plane follows, in about 90 lines.
+  and a direct `send()` per copy, in about 90 lines. `URING_POLL_SINGLE=1`
+  makes the poll single-shot, which is what mcrd's data plane does.
 
 Each trial sends ESP packets of 1300 bytes from a generator on a veth into
 the relay, which republishes them as raw ESP to `RELAY_FANOUT` groups on a
-dummy device. It reports the relay's CPU per input packet and, from perf, its
-system calls, io_uring poll arms and context switches per input packet.
-`MALLOC=1` adds a uprobe count of `malloc` calls.
+dummy device. It reports the relay's CPU per input packet, from `/proc/<pid>/stat` ticks
+(at 100 ticks a second over 50,000 packets, one tick is 200 ns a packet).
+Options, all off by default:
+
+- `COUNTS=1`: from perf, its system calls, io_uring poll arms and context
+  switches per input packet. Tracing adds its own cost to every system call,
+  so a counted trial's CPU is not comparable with an uncounted one.
+- `INSNS=1`: instructions and cycles per input packet, user and kernel, from
+  hardware counters. These move far less with host load than CPU time does.
+  Ignored when `COUNTS` or `MALLOC` is set: one perf counts at a time.
+- `MALLOC=1`: a uprobe count of `malloc` calls (implies `COUNTS`).
+- `RULE=forward|encap` (mcrd only): the Forward or encap egress instead of
+  Republish.
+- `PROF=<file>`: also record a call graph (`PROF_EVENT` picks the event).
 
 ## The arrival shape matters
 

@@ -217,7 +217,7 @@ jobs:
         echo "Timestamp: $(date -u)" >> sustained-metrics.txt
         echo "Commit: ${{ github.sha }}" >> sustained-metrics.txt
         echo "" >> sustained-metrics.txt
-        grep -E "FINAL|matched|sent|buf_exhaust" /tmp/mcr*.log 2>/dev/null >> sustained-metrics.txt || echo "No metrics found"
+        grep -E "FINAL|matched|sent|capture=|egress_full=" /tmp/mcr*.log 2>/dev/null >> sustained-metrics.txt || echo "No metrics found"
         cat sustained-metrics.txt
 
     - name: Upload sustained performance results

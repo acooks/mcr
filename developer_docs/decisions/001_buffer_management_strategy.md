@@ -53,10 +53,10 @@ premise was never measured below saturation.
   arrivals each `Recv` found the socket empty and armed an internal poll
   (`io_arm_apoll`, 37% of the worker at 100k pps). Measured against a relay
   doing one blocking `recv()` and one `send()` per packet, the worker cost
-  1.4 to 4.6 times the CPU per packet.
+  1.4 to 4.1 times the CPU per packet (untraced).
 
-What the data plane does now: an io_uring poll (multishot where the kernel
-has it) says when the capture socket is readable, and one non-blocking
+What the data plane does now: a single-shot io_uring poll says when the
+capture socket is readable, and one non-blocking
 `recvmmsg` reads up to 64 packets into the worker's own fixed buffers. The
 kernel's copy into those buffers is the only one. Each output gets a
 non-blocking `send`/`sendmsg` straight from the buffer, with any header the

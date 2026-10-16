@@ -8,17 +8,21 @@
 //!
 //! ## Receive
 //!
-//! An io_uring poll on each socket (the AF_PACKET capture socket and the
-//! decap listener) says when it is readable, and the worker then reads up to
-//! [`RECV_BATCH`] packets with one non-blocking `recvmmsg` into its own fixed
-//! buffers. The poll is multishot where the kernel has it (5.13), so it stays
-//! armed; a single-shot poll is re-armed after each completion. Either way
-//! receiving costs one system call per wakeup, not one request per packet.
+//! A single-shot io_uring poll on each socket (the AF_PACKET capture socket
+//! and the decap listener) says when it is readable, and the worker then
+//! reads up to [`RECV_BATCH`] packets with one non-blocking `recvmmsg` into
+//! its own fixed buffers. Receiving costs one system call per wakeup, not
+//! one request per packet.
 //!
 //! One pass of the event loop reads one batch from each readable socket. A
 //! full batch leaves the socket marked readable, and the loop handles its
 //! other completions (commands, timers) without blocking and reads again, so
-//! a capture queue that never empties cannot hold them off.
+//! a capture queue that never empties cannot hold them off. A poll is armed
+//! only once a batch comes back short. A multishot poll would stay armed
+//! while the worker drains, and under a flood every arrival would then wake
+//! it, queue task work and interrupt the worker's CPU: 15 to 18% of its CPU
+//! at saturation in the 2026-10 measurements. Single-shot polls also work on
+//! every kernel with io_uring.
 //!
 //! ## Send
 //!
@@ -31,7 +35,7 @@
 //! held.
 
 use anyhow::{Context, Result};
-use io_uring::{cqueue, opcode, types, IoUring};
+use io_uring::{opcode, types, IoUring};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -59,6 +63,7 @@ const COMMAND_USER_DATA: u64 = u64::MAX - 1;
 const CAPTURE_CHECK_USER_DATA: u64 = u64::MAX - 2;
 const CAPTURE_POLL_USER_DATA: u64 = u64::MAX - 3;
 const POLL_REMOVE_USER_DATA: u64 = u64::MAX - 4;
+const STATS_TIMER_USER_DATA: u64 = u64::MAX - 5;
 /// A decap listener's poll carries this plus the listener's generation, so a
 /// completion of a replaced listener's poll is told from the current one's.
 const DECAP_POLL_BASE: u64 = 1 << 32;
@@ -75,7 +80,9 @@ const RECV_BUF_LEN: usize = 2048;
 /// 416 KB, about 185 copies of a 1300-byte packet as the kernel charges them
 /// (2304 B on veth). A full buffer drops the copy, so this is the burst a
 /// slow output absorbs: nearly three receive batches. 212992 is the untuned
-/// `wmem_max`, the most a worker running as nobody can set.
+/// `wmem_max` of a 64-bit kernel (256 x SKB_TRUESIZE(256)), the most a
+/// worker running as nobody can set there; a 32-bit kernel's default is
+/// lower and clamps the request to it.
 const EGRESS_SNDBUF: usize = 212_992;
 /// How often a capture socket that reported ENETDOWN is checked for having
 /// lost its device, until it receives a frame again.
@@ -108,7 +115,7 @@ struct ForwardingTarget {
     /// other target.
     shim: Option<[u8; crate::ENCAP_SHIM_LEN]>,
     dest_addr: SocketAddr,
-    interface_name: Arc<str>,
+    iface: IfaceId,
     multicast_ttl: u8,
     /// Explicit source IP for egress, if specified in the rule
     source_ip: Option<Ipv4Addr>,
@@ -195,7 +202,7 @@ pub struct UnifiedStats {
     pub encap_mtu_dropped: u64,   // Encap outputs skipped: shim+frame exceeds egress MTU
     pub decap_packets: u64,       // Shim datagrams successfully decapsulated
     pub decap_bad_shim: u64,      // Shim datagrams dropped: bad magic/version/length
-    pub egress_full_dropped: u64, // Copies dropped: the output socket's send buffer was full
+    pub egress_full_dropped: u64, // Copies dropped: send buffer full, or (Forward) the qdisc dropped it
     pub oversize_dropped: u64,    // Received frames dropped: longer than a receive buffer
     pub capture_dropped: u64,     // Frames the kernel dropped: the capture socket's queue was full
 }
@@ -211,8 +218,152 @@ struct FlowCounters {
     last_snapshot_time: Option<Instant>,
 }
 
+/// rustc's FxHash: one rotate, xor and multiply per word. On the few-word
+/// keys of the per-packet lookups, replacing the std SipHash with it took
+/// hashing from about 7% of a relaying worker's CPU to 3% (2026-10 profile).
+/// It does not resist chosen collisions, so it keys only maps whose entries
+/// come from the rules and their outputs. Under a wildcard-port rule the
+/// packet chooses part of the `flow_counters` and `egress_sockets` keys:
+/// those use [`SeededMap`].
+#[derive(Default, Clone, Copy)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut b = [0u8; 8];
+            b[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+/// std's randomly keyed SipHash, run once over the key's bytes in `finish`
+/// instead of once per field. On the egress socket key that costs about 200
+/// instructions a copy more than FxHash, against about 490 for SipHash fed
+/// field by field (fan-out 8, 2026-10). Keys longer than the buffer stream
+/// through.
+struct PackedSip {
+    sip: std::collections::hash_map::DefaultHasher,
+    buf: [u8; 48],
+    len: usize,
+}
+
+impl std::hash::Hasher for PackedSip {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        if end <= self.buf.len() {
+            self.buf[self.len..end].copy_from_slice(bytes);
+            self.len = end;
+        } else {
+            self.sip.write(&self.buf[..self.len]);
+            self.sip.write(bytes);
+            self.len = 0;
+        }
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut sip = self.sip.clone();
+        sip.write(&self.buf[..self.len]);
+        sip.finish()
+    }
+}
+
+#[derive(Clone, Default)]
+struct PackedSipState(std::collections::hash_map::RandomState);
+
+impl std::hash::BuildHasher for PackedSipState {
+    type Hasher = PackedSip;
+    #[inline]
+    fn build_hasher(&self) -> PackedSip {
+        PackedSip {
+            sip: self.0.build_hasher(),
+            buf: [0; 48],
+            len: 0,
+        }
+    }
+}
+
+type SeededMap<K, V> = HashMap<K, V, PackedSipState>;
+
 /// Key for the egress socket cache: (interface, dest_addr, ttl, source_ip, protocol)
-type EgressSocketKey = (Arc<str>, SocketAddr, u8, Ipv4Addr, u8);
+type EgressSocketKey = (IfaceId, SocketAddr, u8, Ipv4Addr, u8);
+
+/// Index of an output interface in the worker's interface table.
+type IfaceId = u32;
+
+/// An output interface the worker has seen, by [`IfaceId`], with what it
+/// has resolved about it. Names are interned when a rule is installed and
+/// kept: a worker sees few distinct interfaces.
+struct Iface {
+    name: Arc<str>,
+    /// Source address for Republish and encap sends without an explicit one.
+    ip: Option<Ipv4Addr>,
+    /// Forward egress: ifindex and MAC.
+    info: Option<(i32, [u8; 6])>,
+    /// Encap oversize guard: the MTU (None when it cannot be read), once read.
+    mtu: Option<Option<u16>>,
+}
+
+impl Iface {
+    fn forget_resolved(&mut self) {
+        self.ip = None;
+        self.info = None;
+        self.mtu = None;
+    }
+}
+
+/// A rule as the worker holds it, with the interface id of each output in
+/// output order, so a packet's copies carry an id instead of the name:
+/// cloning and dropping an `Arc` name per copy, and hashing it for the
+/// socket and address lookups, was most of a copy's user-space cost
+/// (2026-10 profile).
+struct Installed {
+    rule: ForwardingRule,
+    ifaces: Box<[IfaceId]>,
+}
 
 /// Unified single-threaded data plane loop
 /// `ARPHRD_NONE` — a layerless interface with no L2 header (e.g. a WireGuard
@@ -270,10 +421,7 @@ fn l2_header_len_for_socket(socket: &Socket) -> usize {
 
 pub struct UnifiedDataPlane {
     ring: IoUring,
-    // RECV_BATCH buffers of RECV_BUF_LEN bytes, filled by one recvmmsg.
-    recv_bufs: Box<[u8]>,
-    // Multishot polls; cleared once the kernel refuses one (before 5.13).
-    poll_multishot: bool,
+    recv_batch: RecvBatch,
     capture_poll_armed: bool,
     // Readable as last seen: a poll completion, or a full batch read.
     capture_readable: bool,
@@ -321,7 +469,7 @@ pub struct UnifiedDataPlane {
 
     // Forwarding rules keyed by (input_source, input_group, input_protocol, input_port).
     // input_source=None for source-agnostic rules; Some(ip) for per-source rules.
-    rules: HashMap<RuleKey, ForwardingRule>,
+    rules: FastMap<RuleKey, Installed>,
 
     // Encap rules, keyed identically but stored separately: an encap
     // rule COEXISTS with the normal ESP relay rule for the same capture tuple
@@ -330,26 +478,23 @@ pub struct UnifiedDataPlane {
     // map would clobber one with the other. Several encap rules can share a
     // key (the same flow wrapped toward different interfaces); every one
     // wraps, so each key holds a list.
-    encap_rules: HashMap<RuleKey, Vec<ForwardingRule>>,
+    encap_rules: FastMap<RuleKey, Vec<Installed>>,
 
-    // Cache interface name → MTU for the encap oversize guard. Interfaces
-    // whose MTU cannot be read are cached as None (no limit enforced).
-    interface_mtu_cache: HashMap<Arc<str>, Option<u16>>,
+    // Output interfaces by IfaceId, and their ids by name.
+    ifaces: Vec<Iface>,
+    iface_ids: FastMap<Arc<str>, IfaceId>,
 
     // Per-flow counters for stats reporting (keyed by input_group, input_protocol, input_port)
-    flow_counters: HashMap<(Ipv4Addr, u8, u16), FlowCounters>,
+    flow_counters: SeededMap<(Ipv4Addr, u8, u16), FlowCounters>,
 
     // Egress (keyed by interface, dest, TTL, source_ip, protocol)
     // Value: the socket and the ifindex of the device it is bound to.
-    egress_sockets: HashMap<EgressSocketKey, (OwnedFd, i32)>,
-    // Cache interface name → IPv4 address to avoid getifaddrs() syscall per packet
-    interface_ip_cache: HashMap<Arc<str>, Ipv4Addr>,
-    // Cache interface name → (ifindex, MAC) for AF_PACKET Forward-mode egress
-    interface_info_cache: HashMap<Arc<str>, (i32, [u8; 6])>,
-    // Per-output AF_PACKET sockets for Forward-mode io_uring sends (keyed by ifindex).
+    egress_sockets: SeededMap<EgressSocketKey, (OwnedFd, i32)>,
+    // Per-output AF_PACKET sockets for Forward-mode sends (keyed by ifindex).
     // Each socket is bound to its output interface so send() targets that interface.
-    forward_sockets: HashMap<i32, OwnedFd>,
+    forward_sockets: FastMap<i32, OwnedFd>,
     // Count Forward ESP packets per (SPI, src_ip, dst_ip) for diagnostics.
+    // SipHash: packets alone choose these keys.
     forward_esp_counts: HashMap<(u32, u32, u32), u64>,
 
     // Control
@@ -359,7 +504,7 @@ pub struct UnifiedDataPlane {
     cmd_reader: crate::worker::command_reader::CommandReader,
 
     // Pre-allocated scratch buffers for hot-path loops (avoid per-iteration heap alloc)
-    completions: Vec<(u64, i32, u32)>,
+    completions: Vec<(u64, i32)>,
     targets: Vec<ForwardingTarget>,
 
     // Stats and config
@@ -368,9 +513,12 @@ pub struct UnifiedDataPlane {
     logger: Logger,
     start_time: Instant,
     last_stats_time: Instant,
-    /// The counters as last pushed; while `stats` differs, the loop's wait
-    /// is bounded so a worker that falls quiet still reports them.
+    /// The counters as last pushed; while `stats` differs, a timeout is
+    /// armed for when the next push is due, so a worker that falls quiet
+    /// still reports them. Pushes otherwise ride on packets.
     pushed_stats: UnifiedStats,
+    stats_timer_armed: bool,
+    stats_timer_ts: types::Timespec,
 
     // Stats pipe for reporting to supervisor (FD 4), written without waiting
     stats_pipe: Option<super::stats_writer::StatsWriter>,
@@ -392,8 +540,8 @@ type RuleKey = (Option<Ipv4Addr>, Ipv4Addr, u8, u16);
 /// 4. Source-agnostic wildcard: (None, dst, proto, 0)
 /// 5. Source-specific default:  (Some(src), 0.0.0.0, proto, 0)
 /// 6. Source-agnostic default:  (None, 0.0.0.0, proto, 0)
-fn lookup_rule<V>(
-    rules: &HashMap<RuleKey, V>,
+fn lookup_rule<V, S: std::hash::BuildHasher>(
+    rules: &HashMap<RuleKey, V, S>,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     protocol: u8,
@@ -534,8 +682,7 @@ impl UnifiedDataPlane {
 
         let mut unified = Self {
             ring: IoUring::new(config.queue_depth)?,
-            recv_bufs: vec![0u8; RECV_BATCH * RECV_BUF_LEN].into_boxed_slice(),
-            poll_multishot: true,
+            recv_batch: RecvBatch::new(),
             capture_poll_armed: false,
             capture_readable: false,
             decap_poll_armed: false,
@@ -551,14 +698,13 @@ impl UnifiedDataPlane {
             l2_header_len,
             recv_socket,
             decap_socket: None,
-            rules: HashMap::new(),
-            encap_rules: HashMap::new(),
-            interface_mtu_cache: HashMap::new(),
-            flow_counters: HashMap::new(),
-            egress_sockets: HashMap::new(),
-            interface_ip_cache: HashMap::new(),
-            interface_info_cache: HashMap::new(),
-            forward_sockets: HashMap::new(),
+            rules: FastMap::default(),
+            encap_rules: FastMap::default(),
+            ifaces: Vec::new(),
+            iface_ids: FastMap::default(),
+            flow_counters: SeededMap::default(),
+            egress_sockets: SeededMap::default(),
+            forward_sockets: FastMap::default(),
             forward_esp_counts: HashMap::new(),
             shutdown_requested: false,
             cmd_stream_fd,
@@ -572,6 +718,8 @@ impl UnifiedDataPlane {
             start_time: Instant::now(),
             last_stats_time: Instant::now(),
             pushed_stats: UnifiedStats::default(),
+            stats_timer_armed: false,
+            stats_timer_ts: types::Timespec::new(),
             stats_pipe,
             #[cfg(test)]
             sent: Vec::new(),
@@ -623,7 +771,8 @@ impl UnifiedDataPlane {
         } else {
             let is_decap = matches!(rule.egress, crate::EgressMode::Decap);
             let port = rule.input_port;
-            self.rules.insert(key, rule);
+            let installed = self.install(rule);
+            self.rules.insert(key, installed);
             if is_decap {
                 self.ensure_decap_socket(port);
             }
@@ -679,8 +828,8 @@ impl UnifiedDataPlane {
         let port = self
             .rules
             .values()
-            .find(|r| matches!(r.egress, crate::EgressMode::Decap))
-            .map(|r| r.input_port);
+            .find(|r| matches!(r.rule.egress, crate::EgressMode::Decap))
+            .map(|r| r.rule.input_port);
         match port {
             Some(p) => self.ensure_decap_socket(p),
             None => {
@@ -705,7 +854,7 @@ impl UnifiedDataPlane {
         let key_to_remove = self
             .rules
             .iter()
-            .find(|(_, rule)| rule.rule_id == rule_id)
+            .find(|(_, installed)| installed.rule.rule_id == rule_id)
             .map(|(key, _)| *key);
         if let Some(key) = key_to_remove {
             self.rules.remove(&key);
@@ -713,7 +862,7 @@ impl UnifiedDataPlane {
             return Ok(true);
         }
         for (key, rules) in self.encap_rules.iter_mut() {
-            if let Some(i) = rules.iter().position(|rule| rule.rule_id == rule_id) {
+            if let Some(i) = rules.iter().position(|r| r.rule.rule_id == rule_id) {
                 rules.remove(i);
                 if rules.is_empty() {
                     let key = *key;
@@ -728,11 +877,41 @@ impl UnifiedDataPlane {
     /// Add an encap rule beside any others with the same key; one with the
     /// same id is replaced.
     fn insert_encap_rule(&mut self, key: RuleKey, rule: ForwardingRule) {
+        let installed = self.install(rule);
         let rules = self.encap_rules.entry(key).or_default();
-        match rules.iter_mut().find(|r| r.rule_id == rule.rule_id) {
-            Some(existing) => *existing = rule,
-            None => rules.push(rule),
+        match rules
+            .iter_mut()
+            .find(|r| r.rule.rule_id == installed.rule.rule_id)
+        {
+            Some(existing) => *existing = installed,
+            None => rules.push(installed),
         }
+    }
+
+    /// `rule` with the id of each output's interface.
+    fn install(&mut self, rule: ForwardingRule) -> Installed {
+        let ifaces = rule
+            .outputs
+            .iter()
+            .map(|o| self.intern(&o.interface))
+            .collect();
+        Installed { rule, ifaces }
+    }
+
+    /// The id of the interface `name`, given one if it has none.
+    fn intern(&mut self, name: &Arc<str>) -> IfaceId {
+        if let Some(&id) = self.iface_ids.get(&**name) {
+            return id;
+        }
+        let id = self.ifaces.len() as IfaceId;
+        self.ifaces.push(Iface {
+            name: Arc::clone(name),
+            ip: None,
+            info: None,
+            mtu: None,
+        });
+        self.iface_ids.insert(Arc::clone(name), id);
+        id
     }
 
     /// Rebuild the tap's BPF filter from the current rules, so the kernel
@@ -741,7 +920,8 @@ impl UnifiedDataPlane {
         let prog = super::tap_filter::program(
             self.rules
                 .values()
-                .chain(self.encap_rules.values().flatten()),
+                .chain(self.encap_rules.values().flatten())
+                .map(|installed| &installed.rule),
         );
         if let Err(e) = super::tap_filter::attach(self.recv_socket.as_raw_fd(), &prog) {
             self.logger.warning(
@@ -762,18 +942,16 @@ impl UnifiedDataPlane {
             ));
         }
 
-        // Atomically replace entire ruleset. Clear interface caches so
-        // stale ifindex/MAC/IP values are re-resolved for the new ruleset.
-        // NOTE: forward_sockets and egress_sockets are intentionally NOT
-        // cleared — io_uring sends may be in-flight referencing those fds.
-        // Closing them would cause EBADF or fd-reuse corruption. Orphaned
-        // sockets are harmless and bounded (forward by interface count,
-        // egress by max_egress_sockets eviction).
+        // Atomically replace entire ruleset. Forget what was resolved about
+        // each interface so stale ifindex/MAC/IP/MTU values are re-resolved
+        // for the new ruleset. Sockets are kept: one made with an address
+        // that has since changed matches no key and goes unused (bounded by
+        // max_egress_sockets eviction).
         self.rules.clear();
         self.encap_rules.clear();
-        self.interface_info_cache.clear();
-        self.interface_ip_cache.clear();
-        self.interface_mtu_cache.clear();
+        for iface in &mut self.ifaces {
+            iface.forget_resolved();
+        }
         for rule in rules {
             let key: RuleKey = (
                 rule.input_source,
@@ -784,7 +962,8 @@ impl UnifiedDataPlane {
             if matches!(rule.egress, crate::EgressMode::Encap { .. }) {
                 self.insert_encap_rule(key, rule);
             } else {
-                self.rules.insert(key, rule);
+                let installed = self.install(rule);
+                self.rules.insert(key, installed);
             }
         }
         self.reconcile_decap_socket();
@@ -875,6 +1054,9 @@ impl UnifiedDataPlane {
 
         self.arm_polls();
         self.arm_capture_check()?;
+        // On a busy pass too: a flooded worker never waits, and the timeout
+        // is what pushes its stats.
+        self.arm_stats_timer();
 
         if self.capture_readable || self.decap_readable {
             // A full batch: more is queued. Handle what completed meanwhile
@@ -894,25 +1076,23 @@ impl UnifiedDataPlane {
 
         // Submit what was queued and wait for at least one completion: the
         // only place the loop blocks.
-        match self.submit_and_wait_for_stats() {
-            Ok(_) => (),                                           // At least one event ready
-            Err(e) if e.raw_os_error() == Some(libc::EINTR) => (), // Interrupted
-            Err(e) if e.raw_os_error() == Some(libc::ETIME) => {
-                self.maybe_push_stats(); // quiet since the last change
-            }
-            Err(e) => return Err(e.into()), // Real error
+        match self.ring.submit_and_wait(1) {
+            Ok(_) => (),
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => (),
+            Err(e) => return Err(e.into()),
         }
         Ok(true)
     }
 
-    /// Keep a poll armed on the capture socket and on the decap listener.
+    /// Arm a poll on the capture socket and on the decap listener, each
+    /// unless one is armed or the socket is known to be readable.
     fn arm_polls(&mut self) {
-        if !self.capture_poll_armed {
+        if !self.capture_poll_armed && !self.capture_readable {
             let fd = self.recv_socket.as_raw_fd();
             self.capture_poll_armed = self.push_poll(fd, CAPTURE_POLL_USER_DATA);
         }
         if let Some((_, sock)) = &self.decap_socket {
-            if !self.decap_poll_armed {
+            if !self.decap_poll_armed && !self.decap_readable {
                 let fd = sock.as_raw_fd();
                 let user_data = DECAP_POLL_BASE + u64::from(self.decap_generation);
                 self.decap_poll_armed = self.push_poll(fd, user_data);
@@ -924,7 +1104,6 @@ impl UnifiedDataPlane {
     /// loop pass tries again).
     fn push_poll(&mut self, fd: RawFd, user_data: u64) -> bool {
         let poll = opcode::PollAdd::new(types::Fd(fd), libc::POLLIN as u32)
-            .multi(self.poll_multishot)
             .build()
             .user_data(user_data);
         // SAFETY: a poll names no memory, and the ring holds its own
@@ -953,24 +1132,29 @@ impl UnifiedDataPlane {
         self.decap_readable = false;
     }
 
-    /// `submit_and_wait(1)`, but while there are counters not yet pushed,
-    /// give up (ETIME) when the stats interval is due: pushes otherwise ride
-    /// on packet events, so the last interval before traffic stops would
-    /// never reach the supervisor.
-    fn submit_and_wait_for_stats(&mut self) -> std::io::Result<usize> {
+    /// While there are counters not yet pushed, queue a timeout for when
+    /// the next push is due, unless one is queued. A timeout armed once per
+    /// interval, not a bound on every wait: a timed wait starts a kernel
+    /// timer each time, about 400 ns per packet at 50k evenly spaced packets
+    /// a second (2026-10 measurements).
+    fn arm_stats_timer(&mut self) {
         if self.config.stats_interval_ms == 0
+            || self.stats_timer_armed
             || self.stats == self.pushed_stats
-            || !self.ring.params().is_feature_ext_arg()
         {
-            return self.ring.submit_and_wait(1);
+            return;
         }
         let interval = std::time::Duration::from_millis(self.config.stats_interval_ms);
         let due = interval.saturating_sub(self.last_stats_time.elapsed());
-        // One extra millisecond so the push is due when the wait ends.
-        let wait = due + std::time::Duration::from_millis(1);
-        let ts = types::Timespec::from(wait);
-        let args = types::SubmitArgs::new().timespec(&ts);
-        self.ring.submitter().submit_with_args(1, &args)
+        // One extra millisecond so the push is due when the timeout fires.
+        self.stats_timer_ts = types::Timespec::from(due + std::time::Duration::from_millis(1));
+        let timeout = opcode::Timeout::new(&self.stats_timer_ts)
+            .build()
+            .user_data(STATS_TIMER_USER_DATA);
+        // SAFETY: the timespec lives in `self`, is not rewritten while the
+        // timeout is queued, and the kernel reads it at submission, in this
+        // loop pass.
+        self.stats_timer_armed = unsafe { self.ring.submission().push(&timeout) }.is_ok();
     }
 
     /// Whether the capture socket still captures on the device it was bound
@@ -1025,8 +1209,7 @@ impl UnifiedDataPlane {
         {
             let mut cq = self.ring.completion();
             for cqe in &mut cq {
-                self.completions
-                    .push((cqe.user_data(), cqe.result(), cqe.flags()));
+                self.completions.push((cqe.user_data(), cqe.result()));
             }
             // Sync to mark completions as consumed
             cq.sync();
@@ -1041,38 +1224,38 @@ impl UnifiedDataPlane {
 
         // Iterate by index to avoid borrow conflict with self
         for i in 0..self.completions.len() {
-            let (user_data, result, flags) = self.completions[i];
-            self.handle_completion(user_data, result, flags)?;
+            let (user_data, result) = self.completions[i];
+            self.handle_completion(user_data, result)?;
         }
         Ok(())
     }
 
-    fn handle_completion(&mut self, user_data: u64, result: i32, flags: u32) -> Result<()> {
+    fn handle_completion(&mut self, user_data: u64, result: i32) -> Result<()> {
         match user_data {
             COMMAND_USER_DATA => self.handle_command_completion(result)?,
             CAPTURE_CHECK_USER_DATA => self.handle_capture_check_completion()?,
             SHUTDOWN_USER_DATA => self.handle_shutdown_completion(result)?,
             CAPTURE_POLL_USER_DATA => {
-                if !cqueue::more(flags) {
-                    self.capture_poll_armed = false;
-                }
+                self.capture_poll_armed = false;
                 if result >= 0 {
                     self.capture_readable = true;
                 } else {
-                    self.handle_poll_error(result, "capture socket")?;
+                    self.handle_poll_error("capture socket", result)?;
                 }
             }
             POLL_REMOVE_USER_DATA => {}
+            STATS_TIMER_USER_DATA => {
+                self.stats_timer_armed = false;
+                self.maybe_push_stats();
+            }
             DECAP_POLL_BASE..=DECAP_POLL_MAX => {
                 // A replaced listener's poll ends here too, and is ignored.
                 if user_data == DECAP_POLL_BASE + u64::from(self.decap_generation) {
-                    if !cqueue::more(flags) {
-                        self.decap_poll_armed = false;
-                    }
+                    self.decap_poll_armed = false;
                     if result >= 0 {
                         self.decap_readable = true;
                     } else {
-                        self.handle_poll_error(result, "decap listener")?;
+                        self.handle_poll_error("decap listener", result)?;
                     }
                 }
             }
@@ -1117,7 +1300,8 @@ impl UnifiedDataPlane {
                         self.refresh_tap_filter();
 
                         // Log ruleset hash for drift detection
-                        let ruleset_hash = crate::compute_ruleset_hash(self.rules.values());
+                        let ruleset_hash =
+                            crate::compute_ruleset_hash(self.rules.values().map(|i| &i.rule));
                         self.logger.debug(
                             Facility::DataPlane,
                             &format!(
@@ -1140,7 +1324,9 @@ impl UnifiedDataPlane {
                                 );
 
                                 // Log ruleset hash for drift detection
-                                let ruleset_hash = crate::compute_ruleset_hash(self.rules.values());
+                                let ruleset_hash = crate::compute_ruleset_hash(
+                                    self.rules.values().map(|i| &i.rule),
+                                );
                                 self.logger.debug(
                                     Facility::DataPlane,
                                     &format!(
@@ -1302,22 +1488,9 @@ impl UnifiedDataPlane {
         Ok(())
     }
 
-    /// A poll that ended with an error. A kernel before 5.13 refuses the
-    /// multishot flag here, in the poll's completion: poll single-shot from
-    /// then on. The main loop re-arms the poll.
-    fn handle_poll_error(&mut self, result: i32, socket: &str) -> Result<()> {
+    /// A poll that ended with an error; the main loop re-arms it.
+    fn handle_poll_error(&mut self, socket: &str, result: i32) -> Result<()> {
         match -result {
-            libc::EINVAL if self.poll_multishot => {
-                self.poll_multishot = false;
-                self.logger.info(
-                    Facility::DataPlane,
-                    &format!(
-                        "interface {}: no multishot poll; polling single-shot",
-                        self.interface_name
-                    ),
-                );
-                Ok(())
-            }
             libc::ECANCELED | libc::EINTR => Ok(()),
             errno => Err(anyhow::anyhow!(
                 "poll on the {socket} failed: {}",
@@ -1328,13 +1501,12 @@ impl UnifiedDataPlane {
 
     /// Read one batch from the capture socket and relay it.
     fn drain_capture(&mut self) -> Result<()> {
-        let mut got = [(0, false); RECV_BATCH];
-        let mut bufs = std::mem::take(&mut self.recv_bufs);
-        let handled = match recv_batch(self.recv_socket.as_raw_fd(), &mut bufs, &mut got) {
+        let mut batch = std::mem::take(&mut self.recv_batch);
+        let handled = match batch.recv(self.recv_socket.as_raw_fd()) {
             Ok(n) => {
                 self.capture_readable = n == RECV_BATCH;
                 let mut handled = Ok(());
-                for (buf, &(len, truncated)) in bufs.chunks_mut(RECV_BUF_LEN).zip(&got[..n]) {
+                for (buf, len, truncated) in batch.datagrams(n) {
                     handled = if truncated {
                         self.count_oversize();
                         Ok(())
@@ -1352,7 +1524,7 @@ impl UnifiedDataPlane {
                 self.handle_recv_error(-e.raw_os_error().unwrap_or(libc::EIO))
             }
         };
-        self.recv_bufs = bufs;
+        self.recv_batch = batch;
         handled
     }
 
@@ -1362,13 +1534,12 @@ impl UnifiedDataPlane {
             self.decap_readable = false;
             return Ok(());
         };
-        let mut got = [(0, false); RECV_BATCH];
-        let mut bufs = std::mem::take(&mut self.recv_bufs);
+        let mut batch = std::mem::take(&mut self.recv_batch);
         let mut handled = Ok(());
-        match recv_batch(fd, &mut bufs, &mut got) {
+        match batch.recv(fd) {
             Ok(n) => {
                 self.decap_readable = n == RECV_BATCH;
-                for (buf, &(len, truncated)) in bufs.chunks(RECV_BUF_LEN).zip(&got[..n]) {
+                for (buf, len, truncated) in batch.datagrams(n) {
                     if truncated {
                         self.count_oversize();
                     } else {
@@ -1386,7 +1557,7 @@ impl UnifiedDataPlane {
                 }
             }
         }
-        self.recv_bufs = bufs;
+        self.recv_batch = batch;
         handled
     }
 
@@ -1473,7 +1644,7 @@ impl UnifiedDataPlane {
                     frame = &reassembled;
                 }
                 None => {
-                    self.maybe_push_stats();
+                    self.push_stats_by_count();
                     return Ok(());
                 }
             }
@@ -1487,11 +1658,7 @@ impl UnifiedDataPlane {
         }
         let sent = self.send_targets(frame);
 
-        // Also drive periodic stats from the receive path: a worker whose rules
-        // never send (decap-only, drop/count rules) would otherwise never log
-        // [STATS] at all. After the match is counted, so a snapshot includes
-        // the packet that triggered it. maybe_push_stats rate-limits itself.
-        self.maybe_push_stats();
+        self.push_stats_by_count();
         sent
     }
 
@@ -1509,8 +1676,16 @@ impl UnifiedDataPlane {
         sent
     }
 
+    /// With no stats interval, stats are pushed by packet count, checked
+    /// here per packet. With one, the stats timeout pushes them (see
+    /// `arm_stats_timer`), and a packet reads no clock.
+    fn push_stats_by_count(&mut self) {
+        if self.config.stats_interval_ms == 0 {
+            self.maybe_push_stats();
+        }
+    }
+
     /// Periodic stats push: log summary + per-flow stats and write to supervisor pipe.
-    /// Called from both io_uring send completions and Forward-mode inline sends.
     fn maybe_push_stats(&mut self) {
         let now = Instant::now();
         let should_log_stats = if self.config.stats_interval_ms > 0 {
@@ -1641,7 +1816,7 @@ impl UnifiedDataPlane {
         if !self
             .rules
             .values()
-            .any(|r| matches!(r.egress, crate::EgressMode::Decap) && r.input_port == port)
+            .any(|r| matches!(r.rule.egress, crate::EgressMode::Decap) && r.rule.input_port == port)
         {
             return Ok(());
         }
@@ -1684,18 +1859,17 @@ impl UnifiedDataPlane {
             // No matching rule (or Ethernet-framed worker): plain re-emission
             // on the decap rule's outputs so local delivery still happens.
             let inner_dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
-            if let Some(rule) = self
-                .rules
-                .values()
-                .find(|r| matches!(r.egress, crate::EgressMode::Decap) && r.input_port == port)
-            {
-                for output in &rule.outputs {
+            if let Some(installed) = self.rules.values().find(|r| {
+                matches!(r.rule.egress, crate::EgressMode::Decap) && r.rule.input_port == port
+            }) {
+                let rule = &installed.rule;
+                for (output, &iface) in rule.outputs.iter().zip(&installed.ifaces) {
                     self.targets.push(ForwardingTarget {
                         payload_offset: 0,
                         payload_len: inner.len(),
                         shim: None,
                         dest_addr: SocketAddr::new(inner_dst.into(), 0),
-                        interface_name: Arc::clone(&output.interface),
+                        iface,
                         multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
                         source_ip: None,
                         protocol: inner[9],
@@ -1708,7 +1882,7 @@ impl UnifiedDataPlane {
             }
         }
         let sent = self.send_targets(inner);
-        self.maybe_push_stats();
+        self.push_stats_by_count();
         sent
     }
 
@@ -1801,7 +1975,7 @@ impl UnifiedDataPlane {
         // An encap rule COEXISTS with the normal ESP relay rule for
         // the same capture tuple (native forward + wrapped unicast copies),
         // so it is looked up independently and both fire for one packet.
-        let encap_rules = if protocol == 50 {
+        let encap_rules = if protocol == 50 && !self.encap_rules.is_empty() {
             lookup_rule(&self.encap_rules, src_ip, dst_ip, protocol, port)
         } else {
             None
@@ -1838,7 +2012,8 @@ impl UnifiedDataPlane {
         // keys (None, group, proto, port). A matched rule's input_source is
         // guaranteed compatible with the packet's src_ip by construction.
 
-        if let Some(rule) = rule {
+        if let Some(installed) = rule {
+            let rule = &installed.rule;
             if matches!(rule.egress, crate::EgressMode::Decap) {
                 // unwrap: validate the shim, then re-emit the inner
                 // IP frame at L2 on each output. Malformed shims are dropped
@@ -1864,7 +2039,7 @@ impl UnifiedDataPlane {
                     return Ok(());
                 }
                 let inner_dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
-                for output in &rule.outputs {
+                for (output, &iface) in rule.outputs.iter().zip(&installed.ifaces) {
                     self.targets.push(ForwardingTarget {
                         payload_offset: inner_off,
                         payload_len: inner_total,
@@ -1873,7 +2048,7 @@ impl UnifiedDataPlane {
                         // Forward send path derives the multicast MAC from
                         // the frame actually being emitted.
                         dest_addr: SocketAddr::new(inner_dst.into(), 0),
-                        interface_name: Arc::clone(&output.interface),
+                        iface,
                         multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
                         source_ip: None,
                         protocol,
@@ -1923,7 +2098,7 @@ impl UnifiedDataPlane {
 
                 // Create forwarding targets for ALL outputs (fan-out support)
                 // For protocol-learned routes (port=0), preserve the original packet's port
-                for output in &rule.outputs {
+                for (output, &iface) in rule.outputs.iter().zip(&installed.ifaces) {
                     let dest_port = if protocol == 50 {
                         0 // ESP has no port
                     } else if output.port == 0 {
@@ -1943,7 +2118,7 @@ impl UnifiedDataPlane {
                         payload_len: fwd_payload_len,
                         shim: None,
                         dest_addr: SocketAddr::new(dest_ip.into(), dest_port),
-                        interface_name: Arc::clone(&output.interface),
+                        iface,
                         multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
                         source_ip: output.source_ip,
                         protocol,
@@ -1961,8 +2136,8 @@ impl UnifiedDataPlane {
                     let flow_key = (dst_ip, protocol, port);
                     // TODO(perf): LRU or min-heap for O(1) eviction at high flow counts
                     if self.config.max_flow_counters > 0
-                        && !self.flow_counters.contains_key(&flow_key)
                         && self.flow_counters.len() >= self.config.max_flow_counters
+                        && !self.flow_counters.contains_key(&flow_key)
                     {
                         // Evict the flow with the lowest packet count (least active)
                         if let Some(key_to_evict) = self
@@ -1988,7 +2163,8 @@ impl UnifiedDataPlane {
         if encap_rules.is_some() && self.config.track_stats {
             self.stats.encap_packets += 1;
         }
-        for er in encap_rules.into_iter().flatten() {
+        for installed in encap_rules.into_iter().flatten() {
+            let er = &installed.rule;
             let crate::EgressMode::Encap { vni } = er.egress else {
                 unreachable!("encap_rules holds only Encap-mode rules");
             };
@@ -2013,11 +2189,11 @@ impl UnifiedDataPlane {
             // (RFC 6040 compatibility mode).
             let shim_tos = parsed.tos() & !ECN_MASK;
 
-            for output in &er.outputs {
+            for (output, &iface) in er.outputs.iter().zip(&installed.ifaces) {
                 // MTU guard: outer IP(20) + UDP(8) + shim + frame
                 // must fit the link — refuse (drop and count) rather than
                 // fragment; delivery falls back to the catchall tier.
-                if let Some(mtu) = interface_mtu(&mut self.interface_mtu_cache, &output.interface) {
+                if let Some(mtu) = interface_mtu(&mut self.ifaces[iface as usize]) {
                     if crate::ENCAP_SHIM_LEN + ip_total + 28 > mtu as usize {
                         if self.config.track_stats {
                             self.stats.encap_mtu_dropped += 1;
@@ -2030,7 +2206,7 @@ impl UnifiedDataPlane {
                     payload_len: ip_total,
                     shim: Some(shim),
                     dest_addr: SocketAddr::new(output.group.into(), output.port),
-                    interface_name: Arc::clone(&output.interface),
+                    iface,
                     multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
                     source_ip: output.source_ip,
                     // Plain connected-UDP unicast send (Republish path).
@@ -2048,12 +2224,14 @@ impl UnifiedDataPlane {
 
     /// Resolve output interface name to (ifindex, MAC address).
     /// Caches results to avoid repeated ioctl syscalls.
-    fn resolve_output_interface(&mut self, interface_name: &str) -> Result<(i32, [u8; 6])> {
-        if let Some(&info) = self.interface_info_cache.get(interface_name) {
+    fn resolve_output_interface(&mut self, iface: IfaceId) -> Result<(i32, [u8; 6])> {
+        let entry = &self.ifaces[iface as usize];
+        if let Some(info) = entry.info {
             return Ok(info);
         }
-        let ifindex = socket_helpers::get_interface_index(interface_name)?;
-        let mac = get_interface_mac(interface_name)?;
+        let interface_name = Arc::clone(&entry.name);
+        let ifindex = socket_helpers::get_interface_index(&interface_name)?;
+        let mac = get_interface_mac(&interface_name)?;
         self.logger.info(
             Facility::Egress,
             &format!(
@@ -2063,14 +2241,13 @@ impl UnifiedDataPlane {
                 format_mac(&mac),
             ),
         );
-        self.interface_info_cache
-            .insert(Arc::from(interface_name), (ifindex, mac));
+        self.ifaces[iface as usize].info = Some((ifindex, mac));
         Ok((ifindex, mac))
     }
 
     /// Get or create an AF_PACKET socket bound to the given output interface.
-    /// Used by Forward mode for io_uring sends — send() on a bound AF_PACKET
-    /// socket targets the bound interface without needing sendto()/sockaddr_ll.
+    /// Used by Forward mode: send() on a bound AF_PACKET socket targets the
+    /// bound interface without needing sendto()/sockaddr_ll.
     fn get_forward_socket(&mut self, ifindex: i32) -> Result<std::os::fd::RawFd> {
         if let Some(fd) = self.forward_sockets.get(&ifindex) {
             return Ok(fd.as_raw_fd());
@@ -2147,7 +2324,7 @@ impl UnifiedDataPlane {
         self.sent.push(SentCopy {
             payload: [target.shim.as_ref().map_or(&[][..], |s| &s[..]), payload].concat(),
             dest_addr: target.dest_addr,
-            interface_name: Arc::clone(&target.interface_name),
+            interface_name: Arc::clone(&self.ifaces[target.iface as usize].name),
             protocol: target.protocol,
             egress: target.egress,
             tos: target.tos,
@@ -2159,98 +2336,94 @@ impl UnifiedDataPlane {
         // Determine source IP: use explicit source_ip if provided, otherwise derive from interface.
         // Resolution failure (e.g. an unnumbered WireGuard interface and no explicit source) is a
         // drop-and-count, not worker-fatal — one bad output must not kill the data plane.
-        let source_ip = match target.source_ip {
+        let iface = &mut self.ifaces[target.iface as usize];
+        let source_ip = match target.source_ip.or(iface.ip) {
             Some(ip) => ip,
-            None => {
-                if let Some(&cached) = self.interface_ip_cache.get(&target.interface_name) {
-                    cached
-                } else {
-                    match get_interface_ip(&target.interface_name) {
-                        Ok(ip) => {
-                            self.interface_ip_cache
-                                .insert(target.interface_name.clone(), ip);
-                            ip
-                        }
-                        Err(e) => {
-                            self.stats.send_errors += 1;
-                            self.logger.warning(
-                                Facility::Egress,
-                                &format!(
-                                    "Dropping send on {}: no usable source IP ({})",
-                                    target.interface_name, e
-                                ),
-                            );
-                            return Ok(());
-                        }
-                    }
+            None => match get_interface_ip(&iface.name) {
+                Ok(ip) => {
+                    iface.ip = Some(ip);
+                    ip
                 }
-            }
+                Err(e) => {
+                    self.stats.send_errors += 1;
+                    self.logger.warning(
+                        Facility::Egress,
+                        &format!(
+                            "Dropping send on {}: no usable source IP ({})",
+                            iface.name, e
+                        ),
+                    );
+                    return Ok(());
+                }
+            },
         };
 
         // Get or create egress socket (keyed by interface, dest, TTL, source IP, protocol)
         let key = (
-            target.interface_name.clone(),
+            target.iface,
             target.dest_addr,
             target.multicast_ttl,
             source_ip,
             target.protocol,
         );
-        if !self.egress_sockets.contains_key(&key) {
-            // Check if we need to evict old sockets
-            if self.config.max_egress_sockets > 0
-                && self.egress_sockets.len() >= self.config.max_egress_sockets
-            {
-                // Evict an arbitrary socket (first one found)
-                // Note: A more sophisticated approach would track last-use time
-                if let Some(key_to_evict) = self.egress_sockets.keys().next().cloned() {
-                    self.egress_sockets.remove(&key_to_evict);
-                    self.stats.egress_sockets_evicted += 1;
-                }
-            }
-
-            let socket_result = if target.protocol == 50 {
-                create_raw_esp_socket(
-                    source_ip,
-                    target.dest_addr,
-                    target.multicast_ttl,
-                    &target.interface_name,
-                    target.source_ip.is_some(),
-                )
-            } else {
-                create_connected_udp_socket(
-                    source_ip,
-                    target.dest_addr,
-                    target.multicast_ttl,
-                    &target.interface_name,
-                    target.source_ip.is_some(),
-                )
-            };
-            match socket_result {
-                Ok(socket) => {
-                    let ifindex =
-                        socket_helpers::get_interface_index(&target.interface_name).unwrap_or(0);
-                    self.egress_sockets.insert(key.clone(), (socket, ifindex));
-                }
-                Err(e) => {
-                    // Drop-and-count: egress socket setup failure must not kill the worker.
-                    self.stats.send_errors += 1;
-                    self.logger.warning(
-                        Facility::Egress,
-                        &format!(
-                            "Dropping send on {} to {}: socket setup failed ({})",
-                            target.interface_name, target.dest_addr, e
-                        ),
-                    );
-                    return Ok(());
-                }
+        if let Some((socket_fd, ifindex)) = self.egress_sockets.get(&key) {
+            let (fd, ifindex) = (socket_fd.as_raw_fd(), *ifindex);
+            let prefix = target.shim.as_ref().map_or(&[][..], |s| &s[..]);
+            let sent = send_from(fd, prefix, payload, target.tos);
+            return self.count_send(sent, target.iface, ifindex);
+        }
+        let name = Arc::clone(&self.ifaces[target.iface as usize].name);
+        // Check if we need to evict old sockets
+        if self.config.max_egress_sockets > 0
+            && self.egress_sockets.len() >= self.config.max_egress_sockets
+        {
+            // Evict an arbitrary socket (first one found)
+            // Note: A more sophisticated approach would track last-use time
+            if let Some(key_to_evict) = self.egress_sockets.keys().next().cloned() {
+                self.egress_sockets.remove(&key_to_evict);
+                self.stats.egress_sockets_evicted += 1;
             }
         }
 
-        let (socket_fd, ifindex) = self.egress_sockets.get(&key).unwrap();
-        let (fd, ifindex) = (socket_fd.as_raw_fd(), *ifindex);
-        let prefix = target.shim.as_ref().map_or(&[][..], |s| &s[..]);
-        let sent = send_from(fd, prefix, payload, target.tos);
-        self.count_send(sent, &target.interface_name, ifindex)
+        let socket_result = if target.protocol == 50 {
+            create_raw_esp_socket(
+                source_ip,
+                target.dest_addr,
+                target.multicast_ttl,
+                &name,
+                target.source_ip.is_some(),
+            )
+        } else {
+            create_connected_udp_socket(
+                source_ip,
+                target.dest_addr,
+                target.multicast_ttl,
+                &name,
+                target.source_ip.is_some(),
+            )
+        };
+        match socket_result {
+            Ok(socket) => {
+                let ifindex = socket_helpers::get_interface_index(&name).unwrap_or(0);
+                let fd = socket.as_raw_fd();
+                self.egress_sockets.insert(key, (socket, ifindex));
+                let prefix = target.shim.as_ref().map_or(&[][..], |s| &s[..]);
+                let sent = send_from(fd, prefix, payload, target.tos);
+                self.count_send(sent, target.iface, ifindex)
+            }
+            Err(e) => {
+                // Drop-and-count: egress socket setup failure must not kill the worker.
+                self.stats.send_errors += 1;
+                self.logger.warning(
+                    Facility::Egress,
+                    &format!(
+                        "Dropping send on {} to {}: socket setup failed ({})",
+                        name, target.dest_addr, e
+                    ),
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Forward mode: AF_PACKET L2 egress. The packet keeps its own IP header
@@ -2262,14 +2435,14 @@ impl UnifiedDataPlane {
         }
 
         // Resolve output interface (ifindex + MAC) — cached after first lookup
-        let (out_ifindex, src_mac) = match self.resolve_output_interface(&target.interface_name) {
+        let (out_ifindex, src_mac) = match self.resolve_output_interface(target.iface) {
             Ok(info) => info,
             Err(e) => {
                 self.logger.warning(
                     Facility::Egress,
                     &format!(
                         "Forward egress: interface '{}' lookup failed: {}",
-                        target.interface_name, e
+                        self.ifaces[target.iface as usize].name, e
                     ),
                 );
                 return Ok(());
@@ -2290,7 +2463,7 @@ impl UnifiedDataPlane {
                         Facility::Egress,
                         &format!(
                             "Forward egress: no dst_mac for unicast {} on '{}'",
-                            other, target.interface_name
+                            other, self.ifaces[target.iface as usize].name
                         ),
                     );
                     return Ok(());
@@ -2345,7 +2518,7 @@ impl UnifiedDataPlane {
         };
         let ihl = header_len - ETHERNET_HEADER_LEN;
         let sent = send_from(forward_fd, &header[..header_len], &ip[ihl..], 0);
-        self.count_send(sent, &target.interface_name, out_ifindex)
+        self.count_send(sent, target.iface, out_ifindex)
     }
 
     /// Count a send's result. A socket bound to a deleted ifindex fails every
@@ -2357,7 +2530,7 @@ impl UnifiedDataPlane {
     fn count_send(
         &mut self,
         sent: std::io::Result<usize>,
-        interface: &str,
+        iface: IfaceId,
         ifindex: i32,
     ) -> Result<()> {
         let errno = match sent {
@@ -2373,11 +2546,14 @@ impl UnifiedDataPlane {
             Err(e) => e.raw_os_error().unwrap_or(0),
         };
         if errno == libc::EAGAIN || errno == libc::ENOBUFS {
-            // The output's send buffer is full (its qdisc is backed up):
-            // this copy is dropped, and the packet's other copies still go.
+            // The output's send buffer is full (EAGAIN), or, from a Forward
+            // AF_PACKET socket, its qdisc dropped the frame (ENOBUFS:
+            // packet_snd returns net_xmit_errno). This copy is dropped, and
+            // the packet's other copies still go.
             self.stats.egress_full_dropped += 1;
             return Ok(());
         }
+        let interface = &self.ifaces[iface as usize].name;
         let stale = match errno {
             libc::ENXIO | libc::ENODEV => true,
             libc::ENETDOWN => !socket_helpers::ifindex_names(interface, ifindex),
@@ -2510,7 +2686,7 @@ impl UnifiedDataPlane {
                 "[STATS:Ingress FINAL] total: recv={} matched={} egr_sent={} filtered={} no_match={} oversize={} default_dropped={} ttl_dropped={}",
                 self.stats.packets_received,
                 self.stats.rules_matched,
-                self.stats.packets_sent,  // egr_sent = what was queued to egress
+                self.stats.packets_sent,
                 self.stats.packets_filtered,
                 self.stats.rules_not_matched,
                 self.stats.oversize_dropped,
@@ -2528,15 +2704,15 @@ impl UnifiedDataPlane {
                 self.stats.egress_full_dropped,
             ),
         );
-        // Log egress stats (in unified mode, egr_sent == ch_recv since there's no channel)
-        // [STATS:Egress FINAL] total: sent=X submitted=X ch_recv=X errors=X bytes=X
+        // Sends are synchronous, so `submitted` and `ch_recv` always equal
+        // `sent`; they stay in the line for the parsers that read it.
         self.logger.info(
             Facility::DataPlane,
             &format!(
                 "[STATS:Egress FINAL] total: sent={} submitted={} ch_recv={} errors={} bytes={}",
-                self.stats.packets_sent, // Actual sends completed
-                self.stats.packets_sent, // Same as sent (all submissions succeeded)
-                self.stats.packets_sent, // In unified mode, egr_sent == ch_recv
+                self.stats.packets_sent,
+                self.stats.packets_sent,
+                self.stats.packets_sent,
                 self.stats.send_errors,
                 self.stats.bytes_sent
             ),
@@ -2765,57 +2941,81 @@ fn send_from(fd: RawFd, prefix: &[u8], payload: &[u8], tos: u8) -> std::io::Resu
     }
 }
 
-/// One non-blocking `recvmmsg` of up to [`RECV_BATCH`] datagrams from `fd`
-/// into `bufs`, [`RECV_BUF_LEN`] bytes each. Fills `got` with each one's
-/// length and whether the kernel truncated it, and returns how many arrived:
-/// 0 when none was queued.
-fn recv_batch(
-    fd: RawFd,
-    bufs: &mut [u8],
-    got: &mut [(usize, bool); RECV_BATCH],
-) -> std::io::Result<usize> {
-    // SAFETY: all-zero iovecs and mmsghdrs are valid; the fields read are
-    // set below.
-    let mut iovs: [libc::iovec; RECV_BATCH] = unsafe { std::mem::zeroed() };
-    let mut hdrs: [libc::mmsghdr; RECV_BATCH] = unsafe { std::mem::zeroed() };
-    for ((iov, hdr), buf) in iovs
-        .iter_mut()
-        .zip(hdrs.iter_mut())
-        .zip(bufs.chunks_mut(RECV_BUF_LEN))
-    {
-        iov.iov_base = buf.as_mut_ptr().cast();
-        iov.iov_len = buf.len();
-        hdr.msg_hdr.msg_iov = iov;
-        hdr.msg_hdr.msg_iovlen = 1;
+/// [`RECV_BATCH`] buffers of [`RECV_BUF_LEN`] bytes and the `recvmmsg`
+/// headers that point at them, built once. Rebuilding the 64 iovecs and
+/// headers (about 5 KB) for every call cost about 100 ns a packet when each
+/// call reads one packet (2026-10 measurements).
+#[derive(Default)]
+struct RecvBatch {
+    bufs: Box<[u8]>,
+    iovs: Box<[libc::iovec]>,
+    hdrs: Box<[libc::mmsghdr]>,
+}
+
+impl RecvBatch {
+    fn new() -> Self {
+        let mut bufs = vec![0u8; RECV_BATCH * RECV_BUF_LEN].into_boxed_slice();
+        let mut iovs: Box<[libc::iovec]> = bufs
+            .chunks_mut(RECV_BUF_LEN)
+            .map(|b| libc::iovec {
+                iov_base: b.as_mut_ptr().cast(),
+                iov_len: b.len(),
+            })
+            .collect();
+        let hdrs = iovs
+            .iter_mut()
+            .map(|iov| {
+                // SAFETY: an all-zero mmsghdr is valid: no name, no control.
+                let mut h: libc::mmsghdr = unsafe { std::mem::zeroed() };
+                h.msg_hdr.msg_iov = iov;
+                h.msg_hdr.msg_iovlen = 1;
+                h
+            })
+            .collect();
+        Self { bufs, iovs, hdrs }
     }
-    let vlen = (bufs.len() / RECV_BUF_LEN).min(RECV_BATCH);
-    // SAFETY: the first `vlen` headers each point at one iovec of a buffer
-    // in `bufs`, and all of them outlive the call.
-    let n = unsafe {
-        libc::recvmmsg(
-            fd,
-            hdrs.as_mut_ptr(),
-            vlen as _,
-            libc::MSG_DONTWAIT as _,
-            std::ptr::null_mut(),
-        )
-    };
-    if n < 0 {
-        let e = std::io::Error::last_os_error();
-        return if e.kind() == std::io::ErrorKind::WouldBlock {
-            Ok(0)
-        } else {
-            Err(e)
+
+    /// One non-blocking `recvmmsg` of up to [`RECV_BATCH`] datagrams from
+    /// `fd`. Returns how many arrived: 0 when none was queued.
+    fn recv(&mut self, fd: RawFd) -> std::io::Result<usize> {
+        debug_assert_eq!(self.iovs.len(), self.hdrs.len());
+        // SAFETY: each header points at one iovec of a buffer in `bufs`, all
+        // owned by `self`, which outlives the call. The kernel writes only
+        // the buffers, `msg_len` and `msg_flags`.
+        let n = unsafe {
+            libc::recvmmsg(
+                fd,
+                self.hdrs.as_mut_ptr(),
+                self.hdrs.len() as _,
+                libc::MSG_DONTWAIT as _,
+                std::ptr::null_mut(),
+            )
         };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            return if e.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(0)
+            } else {
+                Err(e)
+            };
+        }
+        Ok(n as usize)
     }
-    let n = n as usize;
-    for (g, hdr) in got.iter_mut().zip(&hdrs[..n]) {
-        *g = (
-            hdr.msg_len as usize,
-            hdr.msg_hdr.msg_flags & libc::MSG_TRUNC != 0,
-        );
+
+    /// The first `n` datagrams of the last `recv`: each one's buffer, its
+    /// length, and whether the kernel truncated it.
+    fn datagrams(&mut self, n: usize) -> impl Iterator<Item = (&mut [u8], usize, bool)> {
+        self.bufs
+            .chunks_mut(RECV_BUF_LEN)
+            .zip(&self.hdrs[..n])
+            .map(|(buf, h)| {
+                (
+                    buf,
+                    h.msg_len as usize,
+                    h.msg_hdr.msg_flags & libc::MSG_TRUNC != 0,
+                )
+            })
     }
-    Ok(n)
 }
 
 /// Derive Ethernet multicast MAC from IPv4 multicast address (RFC 1112).
@@ -2876,13 +3076,10 @@ fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
 /// A free function over the cache field (not `&mut self`) so it can run
 /// while a rule borrow from another field is live. Unreadable MTUs cache
 /// as None — no limit enforced (matches unnumbered/test interfaces).
-fn interface_mtu(cache: &mut HashMap<Arc<str>, Option<u16>>, name: &Arc<str>) -> Option<u16> {
-    if let Some(v) = cache.get(name) {
-        return *v;
-    }
-    let mtu = get_interface_mtu(name).ok();
-    cache.insert(Arc::clone(name), mtu);
-    mtu
+fn interface_mtu(iface: &mut Iface) -> Option<u16> {
+    *iface
+        .mtu
+        .get_or_insert_with(|| get_interface_mtu(&iface.name).ok())
 }
 
 /// Query an interface's MTU via SIOCGIFMTU (mirrors `get_interface_mac`).
@@ -4416,29 +4613,60 @@ mod tests {
         );
     }
 
-    // === Component Tests: Completion Handlers ===
+    // === Component Tests: Send Accounting ===
 
     /// A send that fails for any reason but a gone device is counted, and
     /// the worker keeps running.
     #[test]
     fn test_send_failures_are_counted_not_fatal() {
         let (mut dp, _sup) = create_test_data_plane();
+        let lo = dp.intern(&Arc::from("lo"));
         for _ in 0..101 {
-            dp.count_send(Err(std::io::Error::from_raw_os_error(libc::EIO)), "lo", 1)
+            dp.count_send(Err(std::io::Error::from_raw_os_error(libc::EIO)), lo, 1)
                 .unwrap();
         }
         assert_eq!(dp.stats.send_errors, 101);
         assert_eq!(dp.stats.egress_full_dropped, 0);
     }
 
-    /// A full send buffer (EAGAIN from a non-blocking send, or ENOBUFS)
-    /// drops that copy and counts it apart from errors: the drop the
-    /// synchronous send path makes instead of holding the packet.
+    /// The packet-keyed maps' hasher keeps the contract `HashMap` relies on
+    /// (equal keys hash equal: `std::hash::Hash`), and keys that differ only
+    /// in the field a sender picks, the port, hash apart, so the key's bytes
+    /// reach the hash. Keys longer than the buffer stream through and keep
+    /// both properties.
+    #[test]
+    fn packed_sip_hashes_equal_keys_equal_and_ports_apart() {
+        use std::hash::BuildHasher;
+        let state = PackedSipState::default();
+        let key = |port| -> EgressSocketKey {
+            (
+                3,
+                SocketAddr::from(([239, 1, 2, 3], port)),
+                64,
+                Ipv4Addr::new(10, 0, 0, 1),
+                17,
+            )
+        };
+        assert_eq!(state.hash_one(key(5000)), state.hash_one(key(5000)));
+        let hashes: std::collections::HashSet<u64> =
+            (5000..5064).map(|p| state.hash_one(key(p))).collect();
+        assert_eq!(hashes.len(), 64);
+        let long = |b: u8| [b; 100];
+        assert_eq!(state.hash_one(long(1)), state.hash_one(long(1)));
+        assert_ne!(state.hash_one(long(1)), state.hash_one(long(2)));
+    }
+
+    /// A full send buffer (EAGAIN from a non-blocking send, send(2)) or a
+    /// qdisc drop reported to an AF_PACKET sender (ENOBUFS, from
+    /// `net_xmit_errno` in the kernel's `packet_snd`) drops that copy and
+    /// counts it apart from errors: the drop the synchronous send path makes
+    /// instead of holding the packet.
     #[test]
     fn test_a_full_send_buffer_drops_and_counts_the_copy() {
         let (mut dp, _sup) = create_test_data_plane();
+        let lo = dp.intern(&Arc::from("lo"));
         for errno in [libc::EAGAIN, libc::ENOBUFS] {
-            dp.count_send(Err(std::io::Error::from_raw_os_error(errno)), "lo", 1)
+            dp.count_send(Err(std::io::Error::from_raw_os_error(errno)), lo, 1)
                 .unwrap();
         }
         assert_eq!(dp.stats.egress_full_dropped, 2);
@@ -4506,29 +4734,28 @@ mod tests {
         let (mut dp, _sup) = create_test_data_plane();
 
         // Simulate cached interface info from prior rules
-        dp.interface_info_cache
-            .insert(Arc::from("old-eth0"), (99, [0xaa; 6]));
-        dp.interface_ip_cache
-            .insert(Arc::from("old-eth0"), Ipv4Addr::new(10, 99, 99, 99));
+        let old = dp.intern(&Arc::from("old-eth0")) as usize;
+        dp.ifaces[old].info = Some((99, [0xaa; 6]));
+        dp.ifaces[old].ip = Some(Ipv4Addr::new(10, 99, 99, 99));
+        dp.ifaces[old].mtu = Some(Some(1400));
 
         let new_rule = create_test_rule("new-rule", "239.0.0.1", 5000);
         dp.sync_rules(vec![new_rule]).unwrap();
 
+        let old = &dp.ifaces[old];
         assert!(
-            dp.interface_info_cache.is_empty(),
-            "interface_info_cache must be cleared on sync"
+            old.info.is_none(),
+            "ifindex and MAC must be forgotten on sync"
         );
-        assert!(
-            dp.interface_ip_cache.is_empty(),
-            "interface_ip_cache must be cleared on sync"
-        );
+        assert!(old.ip.is_none(), "the address must be forgotten on sync");
+        assert!(old.mtu.is_none(), "the MTU must be forgotten on sync");
         assert_eq!(dp.rules.len(), 1, "New rule should be present");
     }
 
     #[test]
     fn test_sync_rules_preserves_forward_sockets() {
-        // Documents io_uring safety: forward_sockets must NOT be closed during
-        // sync_rules because in-flight io_uring sends reference those fds.
+        // forward_sockets are keyed by output device, not by rule, so a rule
+        // change has nothing in them to invalidate.
         let (mut dp, _sup) = create_test_data_plane();
 
         // Simulate a cached forward socket (use a dummy OwnedFd from a pipe)
@@ -4612,26 +4839,24 @@ mod tests {
     #[test]
     fn a_send_exits_on_a_socket_bound_to_a_dead_ifindex() {
         let (mut dp, _sup) = create_test_data_plane();
-        let mut send = |iface: &str, ifindex: i32, errno: i32| {
-            dp.count_send(
-                Err(std::io::Error::from_raw_os_error(errno)),
-                iface,
-                ifindex,
-            )
+        let lo = dp.intern(&Arc::from("lo"));
+        let mut send = |ifindex: i32, errno: i32| {
+            dp.count_send(Err(std::io::Error::from_raw_os_error(errno)), lo, ifindex)
         };
-        assert!(send("lo", 1, libc::ENXIO).is_err());
-        assert!(send("lo", 1, libc::ENODEV).is_err());
+        assert!(send(1, libc::ENXIO).is_err());
+        assert!(send(1, libc::ENODEV).is_err());
         // Admin-down output: the ifindex still names it, keep running.
-        assert!(send("lo", 1, libc::ENETDOWN).is_ok());
-        assert!(send("lo", i32::MAX, libc::ENETDOWN).is_err());
-        assert!(send("lo", 1, libc::EIO).is_ok());
+        assert!(send(1, libc::ENETDOWN).is_ok());
+        assert!(send(i32::MAX, libc::ENETDOWN).is_err());
+        assert!(send(1, libc::EIO).is_ok());
     }
 
     #[test]
     fn test_a_send_counts_the_bytes_the_kernel_took() {
         let (mut dp, _sup) = create_test_data_plane();
 
-        dp.count_send(Ok(114), "lo", 1).unwrap();
+        let lo = dp.intern(&Arc::from("lo"));
+        dp.count_send(Ok(114), lo, 1).unwrap();
 
         assert_eq!(dp.stats.packets_sent, 1);
         assert_eq!(dp.stats.bytes_sent, 114);
@@ -4670,11 +4895,12 @@ mod tests {
         framed
     }
 
-    /// Given a kernel with multishot poll (5.13), a packet completes the
-    /// capture poll with IORING_CQE_F_MORE: the poll stays armed and the
-    /// socket is marked readable.
+    /// A poll completes once and ends (no IORING_CQE_F_MORE), marking the
+    /// socket readable. While it is readable no poll is armed: the worker
+    /// reads it in batches until one comes back short, and only then arms
+    /// the next poll.
     #[test]
-    fn a_multishot_capture_poll_stays_armed_across_a_packet() {
+    fn a_capture_poll_is_armed_again_only_once_the_socket_is_drained() {
         let (mut dp, _sup) = create_test_data_plane();
         let tx = loopback_capture(&dp);
         dp.arm_polls();
@@ -4684,41 +4910,19 @@ mod tests {
         let (user_data, result, flags) = next_completion(&mut dp).expect("a poll completion");
         assert_eq!(user_data, CAPTURE_POLL_USER_DATA);
         assert!(result & libc::POLLIN as i32 != 0, "readable: {result:#x}");
-        assert!(cqueue::more(flags), "a multishot poll stays armed");
-        dp.handle_completion(user_data, result, flags).unwrap();
-        assert!(dp.capture_poll_armed && dp.capture_readable);
-    }
-
-    /// Linux 5.10's io_poll_add_prep rejects any `len` (where the multishot
-    /// flag goes) with EINVAL, and the kernel reports a prep failure in the
-    /// request's completion, not at submit. Given that completion, the
-    /// worker polls single-shot: the next poll completes without
-    /// IORING_CQE_F_MORE and is re-armed by the main loop. A second EINVAL,
-    /// from a single-shot poll, is a real error.
-    #[test]
-    fn a_refused_multishot_poll_falls_back_to_single_shot() {
-        let (mut dp, _sup) = create_test_data_plane();
-        let tx = loopback_capture(&dp);
-        dp.capture_poll_armed = true;
-        dp.handle_completion(CAPTURE_POLL_USER_DATA, -libc::EINVAL, 0)
-            .unwrap();
-        assert!(!dp.poll_multishot);
-        assert!(!dp.capture_poll_armed, "the main loop re-arms it");
-
-        dp.arm_polls();
-        tx.send(b"x").unwrap();
-        let (user_data, result, flags) = next_completion(&mut dp).expect("a poll completion");
-        assert_eq!(user_data, CAPTURE_POLL_USER_DATA);
-        assert!(
-            !cqueue::more(flags),
-            "a single-shot poll ends at its completion"
-        );
-        dp.handle_completion(user_data, result, flags).unwrap();
+        assert!(!io_uring::cqueue::more(flags), "a single-shot poll ends");
+        dp.handle_completion(user_data, result).unwrap();
         assert!(dp.capture_readable && !dp.capture_poll_armed);
 
-        assert!(dp
-            .handle_completion(CAPTURE_POLL_USER_DATA, -libc::EINVAL, 0)
-            .is_err());
+        dp.arm_polls();
+        assert!(
+            !dp.capture_poll_armed,
+            "no poll while the socket is readable"
+        );
+        dp.drain_capture().unwrap();
+        assert!(!dp.capture_readable, "one packet: a short batch");
+        dp.arm_polls();
+        assert!(dp.capture_poll_armed, "drained: poll again");
     }
 
     /// One drain reads at most RECV_BATCH packets. A full batch leaves the
@@ -4778,12 +4982,12 @@ mod tests {
             .unwrap();
         assert!(!dp.decap_poll_armed, "the old poll is not the new one's");
         let mut ended = None;
-        while let Some((user_data, result, flags)) = next_completion(&mut dp) {
+        while let Some((user_data, result, _)) = next_completion(&mut dp) {
             if user_data == old {
                 ended = Some(result);
             }
             dp.decap_poll_armed = true; // as if the new poll were armed
-            dp.handle_completion(user_data, result, flags).unwrap();
+            dp.handle_completion(user_data, result).unwrap();
             assert!(dp.decap_poll_armed, "{user_data:#x} touched the new poll");
             if ended.is_some() {
                 break;
@@ -4832,6 +5036,67 @@ mod tests {
             .expect("the sync was answered while the socket stayed readable");
     }
 
+    /// A worker that falls quiet with counters not yet pushed pushes them
+    /// once the stats interval is due, though no packet arrives to trigger
+    /// it. A ping at 1 s ends the last wait if nothing else does.
+    #[test]
+    fn a_quiet_worker_still_pushes_its_last_counters() {
+        let (mut dp, sup) = create_test_data_plane();
+        dp.config.stats_interval_ms = 50;
+        dp.last_stats_time = Instant::now();
+        recv_frame(&mut dp, &[0u8; 64]).unwrap();
+        assert_ne!(dp.stats, dp.pushed_stats, "a frame not yet pushed");
+        let ping = std::thread::spawn(move || {
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let mut sup = sup;
+            let _ = sup.write_all(&frame_command(&crate::RelayCommand::Ping));
+            sup
+        });
+        let start = Instant::now();
+        while dp.stats != dp.pushed_stats && start.elapsed() < std::time::Duration::from_millis(900)
+        {
+            assert!(dp.run_pass().unwrap());
+        }
+        drop(ping.join());
+        // The push sets last_stats_time; the pass that pushed then waits on.
+        let pushed_after = dp.last_stats_time.duration_since(start);
+        assert_eq!(dp.stats, dp.pushed_stats, "never pushed");
+        assert!(
+            pushed_after < std::time::Duration::from_millis(500),
+            "pushed after {pushed_after:?}"
+        );
+    }
+
+    /// A worker kept busy, every pass reading a full batch so it never
+    /// waits, still pushes its counters each stats interval: the stats
+    /// timeout is armed on a busy pass too, and no packet reads the clock.
+    #[test]
+    fn a_worker_that_never_waits_still_pushes_its_counters() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.config.stats_interval_ms = 20;
+        dp.last_stats_time = Instant::now();
+        let tx = loopback_capture(&dp);
+        // The first pass arms the capture poll and waits for it.
+        tx.send(&[0u8; 20]).unwrap();
+        assert!(dp.run_pass().unwrap());
+        let mut pushes = 0;
+        let mut last = dp.last_stats_time;
+        let start = Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(300) {
+            for _ in 0..RECV_BATCH + 1 {
+                tx.send(&[0u8; 20]).unwrap();
+            }
+            assert!(dp.run_pass().unwrap());
+            assert!(dp.capture_readable, "the pass read a full batch");
+            if dp.last_stats_time != last {
+                last = dp.last_stats_time;
+                pushes += 1;
+            }
+        }
+        assert!(pushes >= 5, "{pushes} pushes in 300 ms at a 20 ms interval");
+    }
+
     /// Run a test data plane on its own thread with its capture socket on
     /// loopback. `drive` gets the socket that sends to it and the
     /// supervisor's end of the command stream; the worker is shut down
@@ -4856,8 +5121,8 @@ mod tests {
     }
 
     /// Packets queued before the worker looks, more than one batch of
-    /// them, are all read: nothing new arrives to wake the poll again, so
-    /// the full batch's readable mark is what reads the rest.
+    /// them, are all read, though nothing new arrives after the first
+    /// wakeup.
     #[test]
     fn packets_queued_beyond_one_batch_are_all_read() {
         let stats = run_worker(|tx, _| {
@@ -5604,7 +5869,9 @@ mod tests {
     /// 200 frames sent into its veth without reading are dropped there.
     /// The count balances: dropped plus still queued is 200. (The kernel's
     /// `tp_packets` would not: it includes the drops.) A second read adds
-    /// nothing because the first reset the kernel's count.
+    /// nothing because the first reset the kernel's count. The filter takes
+    /// only the test's ethertype: a new link also carries the kernel's own
+    /// IPv6 frames, which would land in either count.
     #[test]
     #[ignore]
     fn frames_dropped_from_a_full_capture_queue_are_counted() {
@@ -5618,13 +5885,34 @@ mod tests {
                 let logger = crate::logging::Logger::stderr_json();
                 let (capture, _) =
                     socket_helpers::create_af_packet_socket("cq0", 0, &logger).unwrap();
-                let accept_all = [libc::sock_filter {
-                    code: 0x06,
-                    jt: 0,
-                    jf: 0,
-                    k: u32::MAX,
-                }];
-                super::super::tap_filter::attach(capture.as_raw_fd(), &accept_all).unwrap();
+                // ld skb->protocol; jeq 0x88b5 ? accept : drop
+                let only_test_frames = [
+                    libc::sock_filter {
+                        code: 0x28,
+                        jt: 0,
+                        jf: 0,
+                        k: 0xffff_f000,
+                    },
+                    libc::sock_filter {
+                        code: 0x15,
+                        jt: 0,
+                        jf: 1,
+                        k: 0x88b5,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: u32::MAX,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0,
+                    },
+                ];
+                super::super::tap_filter::attach(capture.as_raw_fd(), &only_test_frames).unwrap();
                 // SAFETY: the fd was just made and is owned by nothing else.
                 let capture = unsafe { Socket::from_raw_fd(capture.into_raw_fd()) };
                 capture.set_recv_buffer_size(0).unwrap();
@@ -5909,12 +6197,13 @@ mod tests {
             }
 
             let (mut dp, _sup) = create_test_data_plane();
+            let tos0 = dp.intern(&Arc::from("tos0"));
             let target = |dest: &str, protocol: u8, tos: u8, body: &[u8]| ForwardingTarget {
                 payload_offset: 0,
                 payload_len: body.len(),
                 shim: None,
                 dest_addr: dest.parse().unwrap(),
-                interface_name: Arc::from("tos0"),
+                iface: tos0,
                 multicast_ttl: 4,
                 source_ip: None,
                 protocol,

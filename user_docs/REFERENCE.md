@@ -166,7 +166,7 @@ These environment variables can be used to fine-tune the data plane's performanc
 
 **Note:** The number of data plane workers is configured via the `--num-workers` flag on the supervisor command, not via an environment variable.
 
-Buffer sizes are fixed, not tuned: each worker reads into 64 receive buffers of 2048 bytes (a longer frame is dropped and counted as `oversize`), and every egress socket gets a 416 KB send buffer, past which copies to that output are dropped and counted as `egress_full`.
+Buffer sizes are fixed, not tuned: each worker reads into 64 receive buffers of 2048 bytes (a longer frame is dropped and counted as `oversize`), and every egress socket gets a 416 KB send buffer (on a 64-bit kernel), past which copies to that output are dropped and counted as `egress_full`.
 
 ---
 

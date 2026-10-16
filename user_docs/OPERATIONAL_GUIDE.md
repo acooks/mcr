@@ -6,8 +6,8 @@ This guide explains how to monitor the Multicast Relay (MCR) application, unders
 
 - [Monitoring MCR](#monitoring-mcr)
 - [Understanding the Statistics Output](#understanding-the-statistics-output)
-  - [Ingress Statistics](#ingress-statistics)
-  - [Egress Statistics](#egress-statistics)
+  - [Traffic Statistics](#traffic-statistics)
+  - [Drop Statistics](#drop-statistics)
 - [Troubleshooting & Common Scenarios](#troubleshooting--common-scenarios)
   - [Healthy Operation (At Capacity)](#healthy-operation-at-capacity)
   - [Egress Path Failure](#egress-path-failure)
@@ -24,34 +24,28 @@ tail -f /var/log/mcr.log | grep STATS
 
 ## Understanding the Statistics Output
 
-MCR outputs separate statistics lines for the Ingress (receiving) and Egress (sending) paths. These are typically printed every second.
+Each worker logs a `[STATS]`, a `[STATS:DROP]` and a `[STATS:ENCAP]` line every
+`MCR_STATS_INTERVAL_MS` (10 s by default), when its counters have changed.
+All counters are totals since the worker started.
 
-### Ingress Statistics
-
-The Ingress stats line shows how many packets are being received from the network.
+### Traffic Statistics
 
 **Example:**
-`[STATS:Ingress] recv=6129022 matched=3881980 parse_err=1 no_match=21 oversize=0 (high pps)`
+`[STATS] if=eth0 t_ms=10000 rx=6129022 tx=6129000 matched=6129000 not_matched=21 filtered=1 rx_err=0 tx_err=0 oversize=0 default_dropped=0`
 
-- **`recv`**: The total number of raw frames (packets) received by the network card's `AF_PACKET` socket since the worker started. This is the highest-level view of incoming traffic.
-- **`matched`**: The number of received packets that successfully matched a configured forwarding rule (i.e., correct multicast group and port). This is the count of "useful" packets.
-- **`parse_err`**: The number of packets that were dropped because they were not valid Ethernet/IP/UDP frames. A high number may indicate non-IP traffic on the network.
-- **`no_match`**: The number of valid UDP packets that did not match any active forwarding rule. This is expected if there is other multicast traffic on the network that you don't intend to relay.
+- **`rx`**: raw frames the worker read from the interface's `AF_PACKET` capture socket. Frames the kernel dropped at a full capture queue never reach it; they count in `capture`.
+- **`tx`**: copies sent. One packet relayed to several outputs counts once per output.
+- **`matched`**: received packets that matched a forwarding rule.
+- **`not_matched`**: valid UDP or ESP packets that matched no rule. Expected when the network carries other traffic you do not relay.
+- **`filtered`**: frames that are not IPv4 UDP or ESP, or do not parse as such (ARP, IPv6, a malformed header). A high number may indicate non-IP traffic on the network.
+- **`rx_err`**, **`tx_err`**: receive and send failures other than the drops below. Both **should be 0** in a healthy system.
 - **`oversize`**: frames longer than a receive buffer (2048 bytes), dropped rather than relayed short.
-- **`pps` (Packets Per Second):** The current rate of _received_ packets. Actual rates depend on system hardware and traffic load.
+- **`default_dropped`**: packets dropped by a default-drop rule.
 
-### Egress Statistics
-
-The Egress stats line shows how many packets are being sent out.
-
-**Example:**
-`[STATS:Egress] sent=4176384 submitted=4176384 errors=0 bytes=5846937600 (high pps)`
-
-- **`sent`**: The total number of packets that have been successfully sent by the operating system since the worker started.
-- **`submitted`**: The total number of packets that the MCR application has submitted to the `io_uring` kernel interface for sending.
-- **`errors`**: The number of packets that the kernel reported as failing to send. This counter **should always be 0** in a healthy system.
-- **`bytes`**: The total number of bytes sent.
-- **`pps` (Packets Per Second):** The current rate of _sent_ packets.
+On shutdown each worker also logs `[STATS:Ingress FINAL]`,
+`[STATS:Egress FINAL]` and `[STATS:Drop FINAL]` totals. In the Egress line,
+`submitted` and `ch_recv` always equal `sent`, since sends are synchronous;
+they stay for the tools that parse it.
 
 ### Drop Statistics
 
@@ -59,55 +53,53 @@ The Egress stats line shows how many packets are being sent out.
 `[STATS:DROP] if=eth0 t_ms=5000 fragments=15 capture=0 oversize=0 egress_full=0`
 
 - **`capture`**: frames the kernel dropped because the capture socket's queue was full: the worker could not keep up with its input. This is the primary indicator of **overload**.
-- **`egress_full`**: copies dropped because one output's socket send buffer was full: that output is slower than the traffic sent to it. The packet's other copies still go.
+- **`egress_full`**: copies dropped because one output's socket send buffer was full, or, for a Forward output, because its qdisc dropped the frame: that output is slower than the traffic sent to it. The packet's other copies still go.
 - **`oversize`**: as above.
 - **`fragments`**: IPv4 fragments received and dropped. MCR does not relay fragments and reassembles only ESP datagrams an ESP rule matches, so any other datagram larger than the input link's MTU is never relayed; each of its fragments counts here. On shutdown the total is logged as `[STATS:Drop FINAL] total: fragments=N`.
 
 ## Troubleshooting & Common Scenarios
 
-By comparing the Ingress and Egress stats, you can quickly diagnose the health of the system.
+Read the `[STATS]` and `[STATS:DROP]` lines together.
 
 ### Healthy Operation (At Capacity)
 
 **Scenario:** You are intentionally sending more traffic than MCR can handle.
 
 ```text
-[STATS:DROP]    ... capture=200 ...
-[STATS:Egress]  sent=800  submitted=800  errors=0 ... (high pps)
+[STATS] if=eth0 ... rx=800 tx=800 matched=800 ... tx_err=0 ...
+[STATS:DROP] if=eth0 ... capture=200 ... egress_full=0
 ```
 
 **Interpretation:**
 
-- The Ingress path may show a higher packet rate than the Egress path, indicating that MCR is processing traffic as fast as possible given system limits.
 - **`capture > 0`**: expected when the input exceeds what the worker can relay. The kernel drops the excess in the capture socket's queue, and the worker relays the rest at its full rate.
-- **`errors = 0`**: This is the key health indicator. It means the Egress path is running at its maximum capacity without failures.
+- **`tx_err = 0`** and **`egress_full = 0`**: every copy the worker relayed was sent.
 
 ### Egress Path Failure
 
-**Scenario:** The network downstream of MCR is having problems (e.g., a saturated switch, a disconnected cable).
+**Scenario:** The network downstream of MCR is having problems (e.g., a saturated link, a disconnected cable).
 
 ```text
-[STATS:DROP]    ... capture=0 ... egress_full=50
-[STATS:Egress]  sent=750  submitted=800  errors=50 ... (lower pps)
+[STATS] if=eth0 ... rx=800 tx=750 matched=800 ... tx_err=0 ...
+[STATS:DROP] if=eth0 ... capture=0 ... egress_full=50
 ```
 
 **Interpretation:**
 
-- **`errors > 0` and `submitted > sent`**: This is a critical alert. It means the application is trying to send packets (`submitted`), but the OS is failing to transmit them (`errors`). This points to a problem external to MCR, in the downstream network or kernel.
-- **`capture = 0`, `egress_full > 0`**: the worker keeps up with its input; an output (or the network behind it) does not take what is sent to it.
+- **`capture = 0`, `egress_full > 0`**: the worker keeps up with its input; an output (or the network behind it) does not take what is sent to it, and copies to it are dropped. The packet's other copies still go.
+- **`tx_err > 0`**: sends that failed for another reason (no route, a refused destination). This points to a problem outside MCR, in the downstream network or the kernel's configuration.
 
 ### No Matching Rules
 
 **Scenario:** MCR is running, but no traffic is being forwarded.
 
 ```text
-[STATS:Ingress] recv=1000 matched=0 no_match=1000 ... (high pps)
-[STATS:Egress]  sent=0   submitted=0   errors=0 ... (0 pps)
+[STATS] if=eth0 ... rx=1000 tx=0 matched=0 not_matched=1000 ...
 ```
 
 **Interpretation:**
 
-- **`matched = 0` and `no_match > 0`**: This is a configuration issue. Packets are arriving at the MCR host, but their destination multicast group and/or port do not match any of the forwarding rules you have configured.
+- **`matched = 0` and `not_matched > 0`**: This is a configuration issue. Packets are arriving at the MCR host, but their destination multicast group and/or port do not match any of the forwarding rules you have configured.
 - **Action:** Use the `mcrctl list` command to verify your rules and compare them against the source traffic.
 
 ## Log Management

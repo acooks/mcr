@@ -127,7 +127,7 @@ fn create_tun_at(name: &str, ifindex: Option<u32>) -> std::io::Result<OwnedFd> {
 ///
 /// This mirrors the capture-relevant configuration of the production
 /// `create_af_packet_socket` (domain/type/protocol + `sockaddr_ll` bind). The
-/// production extras omitted here — a 16 MB rcvbuf, PACKET_FANOUT, and the
+/// production extras omitted here — a 1 MB rcvbuf, PACKET_FANOUT, and the
 /// outgoing-packet BPF filter — do not affect *where* a single inbound packet
 /// is delivered: the BPF filter keys only on `skb->pkt_type` (an SKF_AD aux
 /// load, not packet bytes) and our injected packet is PACKET_HOST, not

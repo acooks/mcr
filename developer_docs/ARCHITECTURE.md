@@ -59,7 +59,7 @@ The current architecture is the result of a significant refactor guided by the f
 
 ### 1. Simplicity Through Unification
 
-Use a single, consistent mechanism for asynchronous I/O to reduce complexity and eliminate entire classes of synchronization bugs. The project has standardized on `io_uring` for all performance-critical I/O, and `tokio` for the less-critical supervisor tasks.
+Use a single, consistent mechanism for asynchronous I/O to reduce complexity and eliminate entire classes of synchronization bugs. A data-plane worker waits on one `io_uring` for everything it serves (capture readiness, commands, timers) and does its packet I/O with direct non-blocking calls (`recvmmsg`, `send`); `tokio` runs the less-critical supervisor tasks.
 
 ### 2. Kernel-Managed State
 
@@ -163,9 +163,9 @@ The MCR data plane uses a **single-threaded, unified event loop model** with a *
 
 **Event Loop Architecture:**
 
-1. **Readiness:** An io_uring poll on the `AF_PACKET` capture socket (and on the decap listener) completes when it is readable. It is multishot where the kernel has it (Linux 5.13), so it stays armed; on older kernels the worker re-arms a single-shot poll after each completion.
+1. **Readiness:** A single-shot io_uring poll on the `AF_PACKET` capture socket (and on the decap listener) completes when it is readable. The worker arms the next one only after a batch comes back short: a multishot poll would stay armed while the worker drains, so under a flood every arrival would wake it and interrupt the worker's CPU.
 2. **Ingress:** For each readable socket the worker reads up to 64 packets with one non-blocking `recvmmsg` into its own fixed buffers. A full batch leaves the socket marked readable: the loop handles its other completions without blocking and reads again, so a socket that never empties cannot hold off commands or timers.
-3. **Egress:** Each copy of a packet is sent with a non-blocking `send`/`sendmsg` straight from the receive buffer before the next packet is handled. A copy whose socket buffer is full is dropped and counted (`egress_full_dropped`).
+3. **Egress:** Each copy of a packet is sent with a non-blocking `send`/`sendmsg` straight from the receive buffer before the next packet is handled. A copy whose socket buffer is full, or for Forward whose qdisc drops it, is dropped and counted (`egress_full_dropped`).
 4. **Waiting:** When no socket is readable the worker makes its one blocking call, `submit_and_wait()`, until any completion arrives.
 
 Per wakeup this is one `recvmmsg`, and per copy one send: the kernel's send path (about 1 µs per copy) sets the cost at fan-out, and batching sends through io_uring measured the same as direct calls.
@@ -207,9 +207,9 @@ flowchart LR
   1. **Control Interface:** Uses `AF_UNIX` sockets for local IPC. MTU is not applicable.
   2. **IGMP Signaling:** Uses `AF_INET` sockets managed by the Supervisor. MTU is not a practical concern.
   3. **Republish Data Path:** Uses `AF_INET`/`SOCK_DGRAM` sockets managed by the data plane workers. MCR creates a new UDP datagram from the extracted payload. The kernel handles routing, ARP, and fragmentation.
-  4. **Forward Data Path:** Uses `AF_INET`/`SOCK_RAW` (`IPPROTO_RAW`/`IP_HDRINCL`) sockets managed by the data plane workers. MCR sends the original IP packet verbatim. Used for transit relay (source IP preservation) and non-UDP protocols (ESP). No kernel fragmentation — MTU must be consistent across the path.
+  4. **Forward Data Path:** Uses `AF_PACKET` sockets bound to the output device, managed by the data plane workers. MCR sends the original IP packet verbatim in a new Ethernet frame. Used for transit relay (source IP preservation) and non-UDP protocols (ESP). No kernel fragmentation — MTU must be consistent across the path.
 
-- **Egress Error Handling:** "Drop and Count": a copy that fails to send is dropped with no retry, to preserve low latency and prevent head-of-line blocking. A full socket send buffer counts in `egress_full_dropped`, other failures in `send_errors`. Every egress socket requests a 212992-byte send buffer (416 KB as the kernel doubles it, about 185 copies of a 1300-byte packet): the burst a slow output absorbs before its copies are dropped. A send that finds the output's device gone exits the worker so its replacement re-binds.
+- **Egress Error Handling:** "Drop and Count": a copy that fails to send is dropped with no retry, to preserve low latency and prevent head-of-line blocking. A full socket send buffer counts in `egress_full_dropped`, and so does, for Forward, a qdisc drop (an `AF_PACKET` send reports it as `ENOBUFS`); other failures count in `send_errors`. Every egress socket requests a 212992-byte send buffer (on a 64-bit kernel 416 KB as the kernel doubles it, about 185 copies of a 1300-byte packet; a 32-bit kernel before Linux 6.18 clamps it to its lower default `wmem_max`; since 6.18 the default `wmem_max` is 4 MB): the burst a slow output absorbs before its copies are dropped. A send that finds the output's device gone exits the worker so its replacement re-binds.
 
 - **IP Reassembly for ESP only:** The data plane inspects the IP header of every incoming packet to identify fragments. A fragment of an ESP (protocol 50) datagram whose source and destination an ESP rule matches is held until the datagram is complete, then relayed whole (`src/worker/esp_reassembly.rs`); the table holds at most 64 datagrams for at most 2 s, and an overlapping or inconsistent fragment discards its datagram. ESP is the exception because Forward mode re-emits it from a fresh IP header, so a fragment cannot be relayed as a fragment, and a sender below its path MTU fragments ESP after encryption (RFC 4303 §3.3.5). Every other fragment (first, middle, or last) is dropped and counted in `fragments_dropped`: a UDP fragment past the first carries no port to match a rule on.
 

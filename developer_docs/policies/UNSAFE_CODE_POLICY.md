@@ -102,13 +102,16 @@ Functions  Expressions  Impls  Traits  Methods  Dependency
 
 **Total**: 17 unsafe blocks (0.35% of codebase)
 
+This table predates the unified data plane (`src/worker/unified_loop.rs`)
+and still lists files that no longer exist; count afresh before relying on
+it.
+
 | File                    | Count | Purpose                                  | Status       |
 | ----------------------- | ----- | ---------------------------------------- | ------------ |
 | `worker/ingress.rs`     | 6     | io_uring, AF_PACKET sockets, FFI         | ✅ Justified |
 | `worker/egress.rs`      | 4     | io_uring send operations, FD conversion  | ✅ Justified |
 | `worker/mod.rs`         | 4     | Privilege checks, Unix stream conversion | ✅ Justified |
 | `worker/data_plane.rs`  | 2     | Socket ownership transfer                | ✅ Justified |
-| `worker/buffer_pool.rs` | 1     | Zero-copy buffer management              | ⚠️ Needs doc |
 | `packet_parser.rs`      | 0     | (Future optimization candidate)          | N/A          |
 
 ### Dependencies with Heavy Unsafe
