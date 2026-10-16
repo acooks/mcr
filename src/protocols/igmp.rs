@@ -20,6 +20,8 @@
 //! | Group Membership Interval | 260s | Time to consider group inactive |
 //! | Other Querier Present Interval | 255s | Time before assuming querier role |
 //! | Last Member Query Interval | 1s | Time between group-specific queries |
+//! | Startup Query Interval | 31.25s | Time between General Queries at startup |
+//! | Startup Query Count | 2 | General Queries sent at startup |
 //!
 //! ## IGMP Message Types
 //!
@@ -111,6 +113,16 @@ impl IgmpConfig {
     /// Last Member Query Time, LMQI × LMQC (RFC 3376 §8.8)
     pub fn last_member_query_time(&self) -> Duration {
         self.last_member_query_interval * self.last_member_query_count() as u32
+    }
+
+    /// Startup Query Interval: 1/4 of the Query Interval (RFC 3376 §8.6)
+    pub fn startup_query_interval(&self) -> Duration {
+        self.query_interval / 4
+    }
+
+    /// Startup Query Count: the Robustness Variable (RFC 3376 §8.7)
+    pub fn startup_query_count(&self) -> u8 {
+        self.robustness_variable
     }
 
     /// Compute the Group Membership Interval for this config
@@ -225,6 +237,11 @@ pub struct InterfaceIgmpState {
     pub groups: HashMap<Ipv4Addr, GroupState>,
     /// When the next general query should be sent (if we're querier)
     pub next_query_time: Option<Instant>,
+    /// General Queries of the startup burst not yet sent: a querier starts
+    /// with Startup Query Count queries, Startup Query Interval apart
+    /// (RFC 3376 §8.6, §8.7), so a host that misses the first one answers
+    /// the next within seconds instead of a full Query Interval later.
+    pub startup_queries_remaining: u8,
 }
 
 impl InterfaceIgmpState {
@@ -233,11 +250,12 @@ impl InterfaceIgmpState {
         Self {
             interface,
             interface_ip,
-            config,
             is_querier: true, // Assume querier until we hear from another
             other_querier: None,
+            startup_queries_remaining: config.startup_query_count(),
             groups: HashMap::new(),
             next_query_time: None,
+            config,
         }
     }
 
@@ -260,18 +278,25 @@ impl InterfaceIgmpState {
     pub fn received_query(&mut self, src_ip: Ipv4Addr, now: Instant) -> Vec<TimerRequest> {
         let mut timers = Vec::new();
 
-        // Ignore our own queries, and a query from 0.0.0.0: it comes from a
-        // snooping switch or bridge querying without an address, not from a
-        // multicast router (RFC 4541 §2.1.1), and would win every
-        // lowest-address election while no host treats it as a router.
+        // Ignore a query from our own address: our own looped back, or
+        // another router's that holds the same address (an anycast gateway
+        // on each end of a bridged segment). Neither is a lower-addressed
+        // querier, so both routers keep querying, and hosts answer the
+        // duplicate queries as they would any other.
+        // Ignore a query from 0.0.0.0 too: it comes from a snooping switch
+        // or bridge querying without an address, not from a multicast
+        // router (RFC 4541 §2.1.1), and would win every lowest-address
+        // election while no host treats it as a router.
         if src_ip == self.interface_ip || src_ip.is_unspecified() {
             return timers;
         }
 
         // Querier election: lower IP wins
         if !self.should_be_querier(src_ip) {
-            // Other querier has lower IP - step down
+            // Other querier has lower IP - step down. A querier that later
+            // takes the role back sends one query, not a startup burst.
             self.is_querier = false;
+            self.startup_queries_remaining = 0;
             let expiry = now + self.config.other_querier_present_interval();
             self.other_querier = Some((src_ip, expiry));
 
@@ -463,8 +488,15 @@ impl InterfaceIgmpState {
             return timers;
         }
 
-        // Schedule next general query
-        let next_query = now + self.config.query_interval;
+        // Schedule next general query: the startup burst's spacing until its
+        // last query has gone, then the Query Interval.
+        self.startup_queries_remaining = self.startup_queries_remaining.saturating_sub(1);
+        let interval = if self.startup_queries_remaining > 0 {
+            self.config.startup_query_interval()
+        } else {
+            self.config.query_interval
+        };
+        let next_query = now + interval;
         self.next_query_time = Some(next_query);
 
         timers.push(TimerRequest {
@@ -759,6 +791,68 @@ mod tests {
         assert_eq!(oqpi, Duration::from_secs(255));
     }
 
+    fn next_fire(timers: &[TimerRequest]) -> Instant {
+        assert_eq!(timers.len(), 1, "{timers:?}");
+        timers[0].fire_at
+    }
+
+    /// RFC 3376 §8.6/§8.7: Startup Query Count (the Robustness Variable, 2)
+    /// General Queries, Startup Query Interval (1/4 of the Query Interval)
+    /// apart, then the Query Interval.
+    #[test]
+    fn test_startup_queries_are_a_quarter_interval_apart() {
+        let mut state = InterfaceIgmpState::new(
+            "eth0".to_string(),
+            "192.168.1.1".parse().unwrap(),
+            IgmpConfig::default(),
+        );
+        let t0 = Instant::now();
+        let t1 = next_fire(&state.query_timer_expired(t0));
+        assert_eq!(t1 - t0, Duration::from_millis(31_250));
+        let t2 = next_fire(&state.query_timer_expired(t1));
+        assert_eq!(t2 - t1, Duration::from_secs(125));
+        let t3 = next_fire(&state.query_timer_expired(t2));
+        assert_eq!(t3 - t2, Duration::from_secs(125));
+    }
+
+    #[test]
+    fn test_startup_query_count_is_the_robustness_variable() {
+        let config = IgmpConfig {
+            robustness_variable: 3,
+            ..IgmpConfig::default()
+        };
+        let mut state =
+            InterfaceIgmpState::new("eth0".to_string(), "192.168.1.1".parse().unwrap(), config);
+        let mut t = Instant::now();
+        let mut gaps = Vec::new();
+        for _ in 0..4 {
+            let next = next_fire(&state.query_timer_expired(t));
+            gaps.push((next - t).as_millis());
+            t = next;
+        }
+        assert_eq!(gaps, vec![31_250, 31_250, 125_000, 125_000]);
+    }
+
+    /// A querier that steps down and later takes the role back sends one
+    /// General Query and then keeps the Query Interval (RFC 3376 §6.6.2):
+    /// the startup burst is for startup only.
+    #[test]
+    fn test_reclaiming_the_querier_role_sends_no_startup_burst() {
+        let mut state = InterfaceIgmpState::new(
+            "eth0".to_string(),
+            "192.168.1.10".parse().unwrap(),
+            IgmpConfig::default(),
+        );
+        let t0 = Instant::now();
+        state.received_query("192.168.1.1".parse().unwrap(), t0);
+        assert!(!state.is_querier);
+        let t1 = t0 + state.config.other_querier_present_interval();
+        let first = next_fire(&state.other_querier_expired(t1));
+        assert_eq!(first, t1);
+        let next = next_fire(&state.query_timer_expired(first));
+        assert_eq!(next - first, Duration::from_secs(125));
+    }
+
     #[test]
     fn test_interface_state_new() {
         let state = InterfaceIgmpState::new(
@@ -794,6 +888,11 @@ mod tests {
         assert!(!state.is_querier);
     }
 
+    /// RFC 4541 §2.1.1, rule 4, on proxy queries a snooping switch sends
+    /// with the 'all-zeros' source: "When such proxy queries are received,
+    /// they must not be included in the Querier election process." Rule 2b:
+    /// "The 0.0.0.0 address is used to indicate that the Query packets are
+    /// NOT from a multicast router."
     #[test]
     fn test_unspecified_source_query_is_not_a_querier() {
         let mut state = InterfaceIgmpState::new(
@@ -802,12 +901,30 @@ mod tests {
             IgmpConfig::default(),
         );
 
-        // RFC 4541 §2.1.1: a 0.0.0.0 query is not from a multicast router.
         let timers = state.received_query(Ipv4Addr::UNSPECIFIED, Instant::now());
         assert!(state.is_querier);
         assert!(state.other_querier.is_none());
         assert!(timers.is_empty());
         assert_eq!(state.querier_ip(), state.interface_ip);
+    }
+
+    /// Two routers holding the same (anycast) gateway address on one
+    /// bridged segment each hear the other's queries from their own address.
+    /// RFC 3376 §6.6.2 steps down only on "a query with a lower IP
+    /// address"; an equal one is not lower, so neither goes silent for the
+    /// Other Querier Present Interval.
+    #[test]
+    fn test_same_address_query_does_not_step_down() {
+        let mut state = InterfaceIgmpState::new(
+            "eth0".to_string(),
+            "192.168.1.10".parse().unwrap(),
+            IgmpConfig::default(),
+        );
+
+        let timers = state.received_query("192.168.1.10".parse().unwrap(), Instant::now());
+        assert!(state.is_querier);
+        assert!(state.other_querier.is_none());
+        assert!(timers.is_empty());
     }
 
     #[test]

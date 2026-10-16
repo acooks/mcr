@@ -469,6 +469,32 @@ mod privileged {
         Ok(())
     }
 
+    /// An idle supervisor does not log its rule sync on every protocol tick:
+    /// with IGMP on, no rules and no traffic, 3 s (30 ticks of 100 ms) add no
+    /// "Syncing" or "No workers available" lines once it has settled.
+    ///
+    /// Authority: a measurement, not an RFC: an idle mcrd with a querier and
+    /// an empty ruleset logged "Syncing 0 rules to workers" and "No workers
+    /// available to sync rules" every tick, about 20 lines a second, for as
+    /// long as it ran, and so cycled its reader's bounded log ring.
+    #[tokio::test]
+    async fn test_an_idle_supervisor_does_not_log_rule_sync_per_tick() -> Result<()> {
+        require_root!();
+        let (_ns, _veth, mcr) = querier_on_veth0p(r#"querier_interfaces: ["veth0p"]"#).await?;
+        let sync_lines = || -> Result<usize> {
+            Ok(std::fs::read_to_string(mcr.log_path())?
+                .lines()
+                .filter(|l| l.contains("Syncing") || l.contains("No workers available"))
+                .count())
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = sync_lines()?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let added = sync_lines()? - before;
+        assert_eq!(added, 0, "3 idle seconds added {added} rule-sync lines");
+        Ok(())
+    }
+
     /// Membership events from a subscription, in order, until `until` holds
     /// for one or `window` runs out.
     async fn membership_events(
@@ -526,6 +552,21 @@ mod privileged {
         };
         stream.write_all(&serde_json::to_vec(&subscribe)?).await?;
         let mut events = tokio::io::BufReader::new(stream);
+        // The supervisor registers the subscription before it confirms it:
+        // a report injected before the confirmation can go unseen.
+        let mut confirmation = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncBufReadExt::read_line(&mut events, &mut confirmation),
+        )
+        .await??;
+        assert!(
+            matches!(
+                serde_json::from_str(confirmation.trim())?,
+                multicast_relay::Response::Subscribed { .. }
+            ),
+            "subscription confirmed: {confirmation}"
+        );
 
         inject_multicast(
             "veth0",

@@ -154,6 +154,41 @@ pub fn program<'a>(rules: impl Iterator<Item = &'a ForwardingRule>) -> Vec<libc:
     prog
 }
 
+/// Filter for the supervisor's IGMP receive socket, an `ETH_P_IP` AF_PACKET
+/// socket bound to no interface: without it every IPv4 packet in the
+/// namespace, unicast included, is copied to the supervisor. It keeps IGMP
+/// (protocol 2), and with `source_detection` also UDP to a multicast
+/// destination, which the receiver reads only to detect direct sources for
+/// PIM and MSDP. Without PIM that would wake the supervisor for every
+/// multicast datagram on every interface for nothing.
+pub fn igmp_recv_program(source_detection: bool) -> Vec<libc::sock_filter> {
+    let jump = |k: u32, jt: u8, jf: u8| libc::sock_filter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt,
+        jf,
+        k,
+    };
+    let protocol = stmt(BPF_LD | BPF_B | BPF_ABS, SKF_NET_OFF + 9);
+    if !source_detection {
+        return vec![
+            protocol,
+            jump(2, 1, 0), // IGMP: accept
+            stmt(BPF_RET | BPF_K, 0),
+            stmt(BPF_RET | BPF_K, ACCEPT),
+        ];
+    }
+    vec![
+        protocol,
+        jump(2, 5, 0),                                    // IGMP: accept
+        jump(17, 0, 3),                                   // not UDP: drop
+        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF + 16), // destination
+        stmt(BPF_ALU | BPF_AND | BPF_K, 0xF000_0000),
+        jump(0xE000_0000, 1, 0), // 224.0.0.0/4: accept
+        stmt(BPF_RET | BPF_K, 0),
+        stmt(BPF_RET | BPF_K, ACCEPT),
+    ]
+}
+
 /// Attach (or replace) the filter on an AF_PACKET socket.
 pub fn attach(fd: RawFd, prog: &[libc::sock_filter]) -> Result<()> {
     let fprog = libc::sock_fprog {
@@ -249,6 +284,29 @@ mod tests {
                 c => panic!("opcode {c:#x} not emitted by program()"),
             }
         }
+    }
+
+    #[test]
+    fn igmp_recv_filter_with_source_detection_keeps_igmp_and_multicast_udp() {
+        let prog = igmp_recv_program(true);
+        let accepted = |protocol: u8, dst: [u8; 4]| run(&prog, &ipv4(protocol, dst, 5000)) > 0;
+        assert!(accepted(2, [224, 0, 0, 1]), "IGMP query");
+        assert!(accepted(2, [224, 0, 0, 22]), "IGMPv3 report");
+        assert!(accepted(17, [239, 2, 3, 1]), "multicast UDP");
+        assert!(!accepted(17, [10, 0, 0, 2]), "unicast UDP");
+        assert!(!accepted(6, [10, 0, 0, 2]), "TCP");
+        assert!(!accepted(50, [239, 2, 3, 1]), "multicast ESP");
+    }
+
+    #[test]
+    fn igmp_recv_filter_without_source_detection_keeps_igmp_only() {
+        let prog = igmp_recv_program(false);
+        let accepted = |protocol: u8, dst: [u8; 4]| run(&prog, &ipv4(protocol, dst, 5000)) > 0;
+        assert!(accepted(2, [224, 0, 0, 1]), "IGMP query");
+        assert!(accepted(2, [224, 0, 0, 22]), "IGMPv3 report");
+        assert!(!accepted(17, [239, 2, 3, 1]), "multicast UDP");
+        assert!(!accepted(17, [10, 0, 0, 2]), "unicast UDP");
+        assert!(!accepted(103, [224, 0, 0, 13]), "PIM");
     }
 
     fn rule(group: [u8; 4], protocol: u8, port: u16) -> ForwardingRule {

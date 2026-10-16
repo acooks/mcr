@@ -307,13 +307,16 @@ pub fn initialize_protocol_subsystem(
 /// Sync forwarding rules to all data plane workers
 ///
 /// This function sends the compiled rules to all workers, filtering by interface.
+/// Returns whether the caller may clear its dirty flag. An empty ruleset has
+/// nothing to deliver, as a worker with no matching rules is skipped, so it
+/// returns true; otherwise it returns whether at least one worker took its rules.
 async fn sync_rules_to_workers(
     rules: &[ForwardingRule],
     worker_manager: &Arc<Mutex<WorkerManager>>,
     logger: &Logger,
 ) -> bool {
     if rules.is_empty() {
-        return false;
+        return true;
     }
 
     let stream_pairs_with_iface = {
@@ -321,7 +324,7 @@ async fn sync_rules_to_workers(
         manager.get_all_dp_cmd_streams_with_interface()
     };
 
-    log_info!(
+    log_debug!(
         logger,
         Facility::Supervisor,
         &format!(
@@ -2079,6 +2082,9 @@ pub async fn run(
     let mut periodic_sync_interval = tokio::time::interval(Duration::from_secs(periodic_sync_secs));
     // Protocol event processing interval (100ms - fast enough for responsive routing)
     let mut protocol_event_interval = tokio::time::interval(Duration::from_millis(100));
+    // A sync that finds no worker is retried every protocol tick; it is
+    // reported once, not per tick, until a sync succeeds.
+    let mut unsynced_reported = false;
 
     // Main supervisor loop
     loop {
@@ -2474,7 +2480,7 @@ pub async fn run(
                         // Compile rules from MRIB (merges static + protocol-learned)
                         let protocol_rules = coordinator.compile_rules();
 
-                        log_info!(
+                        log_debug!(
                             supervisor_logger,
                             Facility::Supervisor,
                             &format!(
@@ -2494,7 +2500,7 @@ pub async fn run(
                             all_rules.iter().map(|r| r.rule_id.clone()).collect();
                         for rule in protocol_rules {
                             if !static_rule_ids.contains(&rule.rule_id) {
-                                log_info!(
+                                log_debug!(
                                     supervisor_logger,
                                     Facility::Supervisor,
                                     &format!(
@@ -2578,7 +2584,7 @@ pub async fn run(
                         }
 
                         // Sync merged rules to all workers
-                        log_info!(
+                        log_debug!(
                             supervisor_logger,
                             Facility::Supervisor,
                             &format!("Syncing {} rules to workers", all_rules.len())
@@ -2588,6 +2594,7 @@ pub async fn run(
                         // Only clear dirty flag if rules were actually synced to workers
                         // This ensures we retry on the next tick if no workers existed
                         if rules_synced {
+                            unsynced_reported = false;
                             let mut coordinator_guard = protocol_coordinator.lock().unwrap();
                             if let Some(ref mut coordinator) = *coordinator_guard {
                                 coordinator.clear_dirty();
@@ -2601,11 +2608,15 @@ pub async fn run(
                                     all_rules.len()
                                 )
                             );
-                        } else {
+                        } else if !unsynced_reported {
+                            unsynced_reported = true;
                             log_info!(
                                 supervisor_logger,
                                 Facility::Supervisor,
-                                "No workers available to sync rules, keeping dirty flag set"
+                                &format!(
+                                    "No workers available to sync {} rules; retrying every protocol tick",
+                                    all_rules.len()
+                                )
                             );
                         }
                     }
@@ -3448,5 +3459,25 @@ mod tests {
         .unwrap();
         fake_worker.await.unwrap();
         assert_eq!(rule_count, 1);
+    }
+
+    /// With no workers, an empty ruleset leaves nothing to deliver, so the
+    /// caller may clear its dirty flag; a non-empty one is still undelivered.
+    ///
+    /// Authority: the skip rule above: a worker whose interface has no rules
+    /// is skipped as having nothing to receive, so an empty ruleset has
+    /// nothing to receive anywhere. Returning false for it kept the flag set
+    /// and re-ran the sync every 100 ms protocol tick for as long as mcrd ran.
+    #[tokio::test]
+    async fn an_empty_ruleset_leaves_nothing_to_sync() {
+        let logger = create_test_logger();
+        let manager = Arc::new(Mutex::new(WorkerManager::new(
+            1,
+            logger.clone(),
+            1,
+            std::collections::HashMap::new(),
+        )));
+        assert!(sync_rules_to_workers(&[], &manager, &logger).await);
+        assert!(!sync_rules_to_workers(&[sync_test_rule("r")], &manager, &logger).await);
     }
 }

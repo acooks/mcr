@@ -2498,7 +2498,14 @@ impl ProtocolState {
         .context("Failed to create IGMP AF_PACKET recv socket")?;
 
         // Don't bind to a specific interface - receive from all interfaces
-        // The sockaddr_ll in recvfrom will tell us which interface the packet came from
+        // The sockaddr_ll in recvfrom will tell us which interface the packet came from.
+        // The filter keeps what the receiver loop reads; unfiltered, every
+        // IPv4 packet in the namespace wakes the supervisor.
+        crate::worker::tap_filter::attach(
+            recv_sock.as_raw_fd(),
+            &crate::worker::tap_filter::igmp_recv_program(self.pim_enabled),
+        )
+        .context("Failed to attach filter to IGMP AF_PACKET recv socket")?;
 
         // Set PACKET_AUXDATA to get packet metadata including interface index
         if let Err(e) = socket_helpers::set_packet_auxdata(recv_sock.as_raw_fd()) {
@@ -2833,6 +2840,19 @@ impl ProtocolState {
     pub fn restart_receiver_loop(&mut self) {
         use std::sync::atomic::Ordering;
 
+        // PIM may have been enabled since the IGMP socket was filtered;
+        // source detection needs multicast UDP through (replaces the filter).
+        if let Some(fd) = self.igmp_recv_socket.as_ref().map(|s| s.as_raw_fd()) {
+            let prog = crate::worker::tap_filter::igmp_recv_program(self.pim_enabled);
+            if let Err(e) = crate::worker::tap_filter::attach(fd, &prog) {
+                log_warning!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!("Failed to refilter IGMP recv socket: {}", e)
+                );
+            }
+        }
+
         // Abort old task if running - this ensures AsyncFd resources are released
         if let Some(handle) = self.receiver_loop_handle.take() {
             log_info!(
@@ -3147,6 +3167,8 @@ pub async fn protocol_receiver_loop(
     use std::collections::HashMap;
     use tokio::io::unix::AsyncFd;
 
+    // Datagrams read per readiness event before yielding to the select!.
+    const RECV_BATCH: usize = 64;
     let mut buf = vec![0u8; 65536]; // Maximum IP packet size
 
     // Source detection cache: (source, group) -> last_seen timestamp
@@ -3245,110 +3267,119 @@ pub async fn protocol_receiver_loop(
                         last_cache_cleanup = now;
                     }
 
-                    match guard.get_inner().try_read_af_packet(&mut buf) {
-                        Ok(recv) if recv.len > 0 => {
-                            // Minimum IP header is 20 bytes
-                            if recv.len >= 20 {
-                                let protocol = buf[9];
-                                let interface = interface_name_from_index(recv.iface_index);
+                    // Readiness is edge-triggered: read until the socket is empty,
+                    // or a datagram that arrived alongside another waits in the
+                    // queue until a later one arrives. The cap returns to the
+                    // select! with readiness still set, so a flood cannot starve
+                    // the shutdown signal.
+                    for _ in 0..RECV_BATCH {
+                        match guard.get_inner().try_read_af_packet(&mut buf) {
+                            Ok(recv) if recv.len > 0 => {
+                                // Minimum IP header is 20 bytes
+                                if recv.len >= 20 {
+                                    let protocol = buf[9];
+                                    let interface = interface_name_from_index(recv.iface_index);
 
-                                // IGMP packet (protocol 2)
-                                if protocol == 2 {
-                                    log_info!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!(
-                                            "IGMP packet received: {} bytes on iface_index={}, interface={:?}",
-                                            recv.len, recv.iface_index, interface
-                                        )
-                                    );
-                                    for event in parse_igmp_packet(&buf[..recv.len], interface, &logger) {
-                                        if event_tx.send(event).await.is_err() {
-                                            log_warning!(
-                                                logger,
-                                                Facility::Supervisor,
-                                                "Protocol event channel closed, receiver loop exiting"
-                                            );
-                                            return;
-                                        }
-                                    }
-                                }
-                                // UDP packet (protocol 17) - check for multicast destination
-                                else if protocol == 17 {
-                                    // Extract source and destination IPs
-                                    let src_ip = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
-                                    let dst_ip = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
-
-                                    // Check if destination is multicast (224.0.0.0/4)
-                                    // but not link-local (224.0.0.0/24)
-                                    if dst_ip.octets()[0] >= 224
-                                        && dst_ip.octets()[0] <= 239
-                                        && !(dst_ip.octets()[0] == 224
-                                            && dst_ip.octets()[1] == 0
-                                            && dst_ip.octets()[2] == 0)
-                                    {
-                                        let source_key = (src_ip, dst_ip);
-
-                                        // Check if this is a new source or cached entry expired
-                                        let is_new_source = match source_cache.get(&source_key) {
-                                            Some(last_seen) => {
-                                                now.duration_since(*last_seen).as_secs()
-                                                    >= SOURCE_CACHE_TIMEOUT_SECS
-                                            }
-                                            None => true,
-                                        };
-
-                                        if is_new_source {
-                                            // Update cache
-                                            source_cache.insert(source_key, now);
-
-                                            if let Some(ref iface_name) = interface {
-                                                log_info!(
+                                    // IGMP packet (protocol 2)
+                                    if protocol == 2 {
+                                        log_info!(
+                                            logger,
+                                            Facility::Supervisor,
+                                            &format!(
+                                                "IGMP packet received: {} bytes on iface_index={}, interface={:?}",
+                                                recv.len, recv.iface_index, interface
+                                            )
+                                        );
+                                        for event in parse_igmp_packet(&buf[..recv.len], interface, &logger) {
+                                            if event_tx.send(event).await.is_err() {
+                                                log_warning!(
                                                     logger,
                                                     Facility::Supervisor,
-                                                    &format!(
-                                                        "Direct source detected: ({}, {}) on {}",
-                                                        src_ip, dst_ip, iface_name
-                                                    )
+                                                    "Protocol event channel closed, receiver loop exiting"
                                                 );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    // UDP packet (protocol 17) - check for multicast destination
+                                    else if protocol == 17 {
+                                        // Extract source and destination IPs
+                                        let src_ip = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
+                                        let dst_ip = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
 
-                                                // Send DirectSourceDetected event
-                                                use crate::protocols::pim::PimEvent;
-                                                let event = ProtocolEvent::Pim(
-                                                    PimEvent::DirectSourceDetected {
-                                                        interface: iface_name.clone(),
-                                                        source: src_ip,
-                                                        group: dst_ip,
-                                                    },
-                                                );
+                                        // Check if destination is multicast (224.0.0.0/4)
+                                        // but not link-local (224.0.0.0/24)
+                                        if dst_ip.octets()[0] >= 224
+                                            && dst_ip.octets()[0] <= 239
+                                            && !(dst_ip.octets()[0] == 224
+                                                && dst_ip.octets()[1] == 0
+                                                && dst_ip.octets()[2] == 0)
+                                        {
+                                            let source_key = (src_ip, dst_ip);
 
-                                                if event_tx.send(event).await.is_err() {
-                                                    log_warning!(
+                                            // Check if this is a new source or cached entry expired
+                                            let is_new_source = match source_cache.get(&source_key) {
+                                                Some(last_seen) => {
+                                                    now.duration_since(*last_seen).as_secs()
+                                                        >= SOURCE_CACHE_TIMEOUT_SECS
+                                                }
+                                                None => true,
+                                            };
+
+                                            if is_new_source {
+                                                // Update cache
+                                                source_cache.insert(source_key, now);
+
+                                                if let Some(ref iface_name) = interface {
+                                                    log_info!(
                                                         logger,
                                                         Facility::Supervisor,
-                                                        "Protocol event channel closed, receiver loop exiting"
+                                                        &format!(
+                                                            "Direct source detected: ({}, {}) on {}",
+                                                            src_ip, dst_ip, iface_name
+                                                        )
                                                     );
-                                                    return;
+
+                                                    // Send DirectSourceDetected event
+                                                    use crate::protocols::pim::PimEvent;
+                                                    let event = ProtocolEvent::Pim(
+                                                        PimEvent::DirectSourceDetected {
+                                                            interface: iface_name.clone(),
+                                                            source: src_ip,
+                                                            group: dst_ip,
+                                                        },
+                                                    );
+
+                                                    if event_tx.send(event).await.is_err() {
+                                                        log_warning!(
+                                                            logger,
+                                                            Facility::Supervisor,
+                                                            "Protocol event channel closed, receiver loop exiting"
+                                                        );
+                                                        return;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        Ok(_) => {} // Empty read
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            // Socket not ready, this is normal
-                        }
-                        Err(e) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("IGMP socket read error: {}", e)
-                            );
+                            Ok(_) => {} // Empty read
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                guard.clear_ready();
+                                break;
+                            }
+                            Err(e) => {
+                                log_warning!(
+                                    logger,
+                                    Facility::Supervisor,
+                                    &format!("IGMP socket read error: {}", e)
+                                );
+                                guard.clear_ready();
+                                break;
+                            }
                         }
                     }
-                    guard.clear_ready();
                 }
             }
 
@@ -3361,33 +3392,42 @@ pub async fn protocol_receiver_loop(
                 }
             } => {
                 if let Ok(mut guard) = result {
-                    match guard.get_inner().try_read_with_pktinfo(&mut buf) {
-                        Ok(recv) if recv.len > 0 => {
-                            let interface = interface_name_from_index(recv.iface_index);
-                            if let Some(event) = parse_pim_packet(&buf[..recv.len], interface, &logger) {
-                                if event_tx.send(event).await.is_err() {
-                                    log_warning!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        "Protocol event channel closed, receiver loop exiting"
-                                    );
-                                    return;
+                    // Readiness is edge-triggered: read until the socket is empty,
+                    // or a datagram that arrived alongside another waits in the
+                    // queue until a later one arrives. The cap returns to the
+                    // select! with readiness still set, so a flood cannot starve
+                    // the shutdown signal.
+                    for _ in 0..RECV_BATCH {
+                        match guard.get_inner().try_read_with_pktinfo(&mut buf) {
+                            Ok(recv) if recv.len > 0 => {
+                                let interface = interface_name_from_index(recv.iface_index);
+                                if let Some(event) = parse_pim_packet(&buf[..recv.len], interface, &logger) {
+                                    if event_tx.send(event).await.is_err() {
+                                        log_warning!(
+                                            logger,
+                                            Facility::Supervisor,
+                                            "Protocol event channel closed, receiver loop exiting"
+                                        );
+                                        return;
+                                    }
                                 }
                             }
-                        }
-                        Ok(_) => {} // Empty read
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            // Socket not ready
-                        }
-                        Err(e) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("PIM socket read error: {}", e)
-                            );
+                            Ok(_) => {} // Empty read
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                guard.clear_ready();
+                                break;
+                            }
+                            Err(e) => {
+                                log_warning!(
+                                    logger,
+                                    Facility::Supervisor,
+                                    &format!("PIM socket read error: {}", e)
+                                );
+                                guard.clear_ready();
+                                break;
+                            }
                         }
                     }
-                    guard.clear_ready();
                 }
             }
         }
@@ -3741,6 +3781,78 @@ mod tests {
     fn create_test_state() -> ProtocolState {
         let logger = create_test_logger();
         ProtocolState::new(logger)
+    }
+
+    /// An IPv4 + IGMPv2 membership report for `group` from 192.0.2.1: the
+    /// shape `parse_igmp_packet` reads (IHL 5, protocol 2, type 0x16).
+    fn igmpv2_report(group: Ipv4Addr) -> Vec<u8> {
+        let mut p = vec![0u8; 28];
+        p[0] = 0x45;
+        p[9] = 2;
+        p[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        p[16..20].copy_from_slice(&group.octets());
+        p[20] = 0x16;
+        p[24..28].copy_from_slice(&group.octets());
+        p
+    }
+
+    /// Runs the receiver loop on a socket holding `queued` reports, written
+    /// before the loop first sees it readable and nothing after, and returns
+    /// the groups that reach the event channel. A UDP socket stands in for the
+    /// AF_PACKET one: the loop reads its payload as the IP datagram.
+    async fn groups_read_from_a_queue_of(queued: u8) -> Vec<Ipv4Addr> {
+        let rx_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        rx_sock.set_nonblocking(true).expect("nonblocking");
+        let tx_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        for i in 1..=queued {
+            tx_sock
+                .send_to(
+                    &igmpv2_report(Ipv4Addr::new(239, 9, 9, i)),
+                    rx_sock.local_addr().unwrap(),
+                )
+                .expect("queue a report");
+        }
+
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let receiver = tokio::spawn(protocol_receiver_loop(
+            Some(rx_sock.as_raw_fd()),
+            None,
+            event_tx,
+            shutdown_rx,
+            create_test_logger(),
+        ));
+        let mut groups = Vec::new();
+        while groups.len() < queued as usize {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv()).await {
+                Ok(Some(ProtocolEvent::Igmp(
+                    crate::protocols::igmp::IgmpEvent::PacketReceived { group, .. },
+                ))) => groups.push(group),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        receiver.abort();
+        groups
+    }
+
+    fn groups_239_9_9(n: u8) -> Vec<Ipv4Addr> {
+        (1..=n).map(|i| Ipv4Addr::new(239, 9, 9, i)).collect()
+    }
+
+    /// Readiness is edge-triggered: datagrams queued together raise one
+    /// readiness event, so a loop that reads one datagram per event leaves
+    /// the rest queued until a later datagram arrives.
+    #[tokio::test]
+    async fn test_receiver_loop_drains_datagrams_queued_together() {
+        assert_eq!(groups_read_from_a_queue_of(5).await, groups_239_9_9(5));
+    }
+
+    /// A queue longer than one batch is read in full too: a batch that stops
+    /// at its cap leaves readiness set, so the loop comes straight back.
+    #[tokio::test]
+    async fn test_receiver_loop_drains_a_queue_longer_than_one_batch() {
+        assert_eq!(groups_read_from_a_queue_of(150).await, groups_239_9_9(150));
     }
 
     #[test]
