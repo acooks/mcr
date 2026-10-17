@@ -360,10 +360,13 @@ pub enum SupervisorCommand {
         vni: u32,
         outputs: Vec<EncapOutput>,
     },
-    /// decap ingress: match shim UDP datagrams arriving on
-    /// `input_interface` at `port` (any destination address), strip the
-    /// shim, and re-emit the inner IP frame at L2 on each output
-    /// interface. Protocol v2+.
+    /// Decap ingress: receive the shim UDP datagrams addressed to
+    /// this host at `port` (a bound UDP listener, so the kernel's own
+    /// delivery checks apply), strip the shim, and re-emit the inner IP
+    /// frame at L2 on each output interface. A wrapper in transit to
+    /// another host is that host's to unwrap. `input_interface` picks the
+    /// worker that binds the listener; the listener does not check which
+    /// interface a wrapper arrived on. Protocol v2+.
     AddDecapRule {
         #[serde(default = "default_rule_id")]
         rule_id: String,

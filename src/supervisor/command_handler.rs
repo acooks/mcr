@@ -440,9 +440,10 @@ pub fn handle_supervisor_command(
             port,
             outputs,
         } => {
-            // unwrap: match shim UDP datagrams on the interface
-            // (any destination address), strip the shim, re-emit the inner
-            // frame at L2 on each output interface.
+            // Unwrap: the worker for input_interface binds a UDP listener on
+            // the port, receives the shim datagrams addressed to this host,
+            // strips the shim and re-emits the inner frame at L2 on each
+            // output interface.
             if let Err(e) = validate_interface_name(&input_interface) {
                 return (
                     Response::Error(format!("Invalid input_interface: {}", e)),

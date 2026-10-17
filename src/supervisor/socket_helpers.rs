@@ -190,15 +190,6 @@ pub(crate) fn create_af_packet_socket(
     let recv_socket = Socket::new(Domain::PACKET, Type::RAW, Some(Protocol::from(0x0003)))
         .context("Failed to create AF_PACKET socket")?;
 
-    // The queue covers the time the worker is off its CPU, and no more:
-    // under overload a fuller queue only adds standing delay (queue / drain
-    // rate). 1 MB, doubled by the kernel to 2 MB, holds about 900 packets of
-    // 1300 bytes (each charged ~2304 bytes): 9 ms at 1 Gbit/s line rate
-    // (~100k pps), and ~1 ms of standing delay on a worker that drains
-    // 0.9M pps. The ~212 KB default lost up to 9% at 100k pps on a loaded
-    // host. SO_RCVBUF alone is clamped to net.core.rmem_max, which defaults
-    // to ~212 KB, so set_recv_buffer_size forces it past the sysctl.
-    const RECV_BUFFER_SIZE: i32 = 1024 * 1024;
     set_recv_buffer_size(recv_socket.as_raw_fd(), RECV_BUFFER_SIZE, Some(logger));
 
     // Get interface index
@@ -673,6 +664,18 @@ pub(crate) async fn send_fd(sock: &UnixStream, fd: RawFd) -> Result<()> {
     Ok(())
 }
 
+/// An unbound UDP socket whose receive queue is [`RECV_BUFFER_SIZE`],
+/// forced past `net.core.rmem_max`: the worker's decap listener, made while
+/// the worker still holds CAP_NET_ADMIN (before it drops privileges).
+pub(crate) fn decap_listener_socket() -> Result<std::os::fd::OwnedFd> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    set_recv_buffer_size(sock.as_raw_fd(), RECV_BUFFER_SIZE, None);
+    Ok(sock.into())
+}
+
 /// Create a socketpair and send one end to the worker, returning the supervisor's end
 ///
 /// This helper reduces duplication when setting up IPC channels with workers.
@@ -940,6 +943,20 @@ pub fn join_multicast_group(
     };
     check_libc_result(result, &format!("join multicast group {}", group))
 }
+
+/// Receive queue for each socket a worker reads: the capture socket and
+/// the decap listener. The queue covers the time the worker is off its CPU,
+/// and no more: under overload a fuller queue only adds standing delay
+/// (queue / drain rate). 1 MB, doubled by the kernel to 2 MB, holds about
+/// 900 packets of 1300 bytes (each charged ~2304 bytes): 9 ms at 1 Gbit/s
+/// line rate (~100k pps), and ~1 ms of standing delay on a worker that
+/// drains 0.9M pps from the capture socket. The decap listener's drain rate
+/// is not measured; full, its queue delays a datagram by queue / drain
+/// (about 100 ms at the ~9k pps seen end to end on a 2-vCPU guest). The
+/// ~212 KB default lost up to 9% at 100k pps on a loaded host. SO_RCVBUF alone is clamped to net.core.rmem_max, which is
+/// ~212 KB before Linux 6.18, so set_recv_buffer_size forces it past the
+/// sysctl where the caller may.
+pub const RECV_BUFFER_SIZE: i32 = 1024 * 1024;
 
 /// Set receive buffer size on a socket
 ///

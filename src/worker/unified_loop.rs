@@ -466,6 +466,9 @@ pub struct UnifiedDataPlane {
     // UDP through the socket layer, ABOVE the AF_PACKET tap — a packet socket
     // never sees it. (port, socket).
     decap_socket: Option<(u16, Socket)>,
+    /// The sized, unbound listener made before the worker dropped
+    /// privileges; the first decap port binds it.
+    decap_spare: Option<OwnedFd>,
 
     // Forwarding rules keyed by (input_source, input_group, input_protocol, input_port).
     // input_source=None for source-agnostic rules; Some(ip) for per-source rules.
@@ -698,6 +701,7 @@ impl UnifiedDataPlane {
             l2_header_len,
             recv_socket,
             decap_socket: None,
+            decap_spare: None,
             rules: FastMap::default(),
             encap_rules: FastMap::default(),
             ifaces: Vec::new(),
@@ -780,25 +784,59 @@ impl UnifiedDataPlane {
         Ok(())
     }
 
-    /// Open (or keep) the decap UDP listener on `port`. Where IPsec
-    /// protects the link the shim datagram arrives inside ESP; the kernel
-    /// decrypts and delivers the inner UDP via the socket layer only, so an
-    /// AF_PACKET tap never sees it — decap MUST own a bound UDP socket.
-    /// Failure is logged, not fatal (D26): the AF_PACKET decap path still
-    /// covers cleartext interfaces.
+    /// Open (or keep) the decap UDP listener on `port`, the one path that
+    /// unwraps: it receives the wrappers addressed to this host, including
+    /// those the kernel delivers after decrypting an IPsec packet, which a
+    /// capture socket never sees. A bind failure is logged, not fatal (D26),
+    /// and leaves the rule unwrapping nothing until a later rule change
+    /// binds it.
     fn ensure_decap_socket(&mut self, port: u16) {
         if let Some((p, _)) = &self.decap_socket {
             if *p == port {
                 return;
             }
         }
-        let sock = (|| -> Result<Socket> {
-            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            sock.set_reuse_address(true)?;
-            sock.set_nonblocking(true)?;
-            sock.bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port).into())?;
-            Ok(sock)
-        })();
+        let (sock, from_spare) = match self.decap_spare.take() {
+            Some(fd) => (Socket::from(fd), true),
+            None => {
+                self.logger.warning(
+                    Facility::DataPlane,
+                    &format!(
+                        "decap listener: if={} port={}: no pre-sized listener left; \
+                         its receive queue is clamped to net.core.rmem_max",
+                        self.interface_name, port
+                    ),
+                );
+                match socket_helpers::decap_listener_socket() {
+                    Ok(fd) => (Socket::from(fd), false),
+                    Err(e) => {
+                        self.logger.error(
+                            Facility::DataPlane,
+                            &format!(
+                                "decap listener: if={} port={}: {e}; nothing unwraps",
+                                self.interface_name, port
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+        // Scoped to this worker's interface, so a wrapper is unwrapped by
+        // the worker of the interface it arrived on.
+        let bound = sock
+            .bind_device(Some(self.interface_name.as_bytes()))
+            .and_then(|()| sock.bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port).into()));
+        let sock = match bound {
+            Ok(()) => Ok(sock),
+            Err(e) => {
+                // Keep the sized listener for the next attempt.
+                if from_spare {
+                    self.decap_spare = Some(sock.into());
+                }
+                Err(e)
+            }
+        };
         match sock {
             Ok(sock) => {
                 self.logger.info(
@@ -815,7 +853,7 @@ impl UnifiedDataPlane {
                 self.logger.error(
                     Facility::DataPlane,
                     &format!(
-                        "decap listener bind failed: if={} port={}: {e}",
+                        "decap listener bind failed: if={} port={}: {e}; nothing unwraps",
                         self.interface_name, port
                     ),
                 );
@@ -823,24 +861,24 @@ impl UnifiedDataPlane {
         }
     }
 
-    /// Close the decap listener if no Decap rule remains.
+    /// Hand the data plane its pre-sized decap listener.
+    pub fn set_decap_listener(&mut self, fd: Option<OwnedFd>) {
+        self.decap_spare = fd;
+    }
+
+    /// Bind the decap listener when a Decap rule names a port.
     fn reconcile_decap_socket(&mut self) {
         let port = self
             .rules
             .values()
             .find(|r| matches!(r.rule.egress, crate::EgressMode::Decap))
             .map(|r| r.rule.input_port);
-        match port {
-            Some(p) => self.ensure_decap_socket(p),
-            None => {
-                if self.decap_socket.take().is_some() {
-                    self.retire_decap_poll();
-                    self.logger.info(
-                        Facility::DataPlane,
-                        &format!("decap listener closed: if={}", self.interface_name),
-                    );
-                }
-            }
+        // The listener stays bound with no rule left: it cannot be sized
+        // again once the worker has dropped privileges. Scoped to this
+        // interface, it takes no wrapper meant for another worker, and
+        // `handle_decap_datagram` drops what arrives without a rule.
+        if let Some(p) = port {
+            self.ensure_decap_socket(p);
         }
     }
 
@@ -1844,16 +1882,24 @@ impl UnifiedDataPlane {
             self.stats.decap_packets += 1;
         }
 
-        // §5.4 re-fork through the worker's own rules. The decap listener
-        // lives on the NBMA link's worker, whose ingress is layerless
-        // (ARPHRD_NONE, L2 offset 0) — the inner IP frame is exactly the
-        // shape process_received_packet expects there. On an Ethernet-framed
-        // worker (cleartext-interface configs) the shapes differ; skip the
-        // re-fork and use plain re-emission.
+        // Re-fork through the worker's own rules. On a layerless worker
+        // (ARPHRD_NONE, L2 offset 0) the inner IP frame is already the shape
+        // process_received_packet expects. On an Ethernet-framed worker it is
+        // given a synthetic IPv4 Ethernet header first, so a relay rule on
+        // that interface forwards the unwrapped frame as if it had arrived on
+        // the wire.
         if self.l2_header_len == 0 {
             self.process_received_packet(inner)?;
         } else {
-            self.targets.clear();
+            let mut frame = vec![0u8; self.l2_header_len];
+            frame[self.l2_header_len - 2..].copy_from_slice(&0x0800u16.to_be_bytes());
+            frame.extend_from_slice(inner);
+            self.process_received_packet(&frame)?;
+            if !self.targets.is_empty() {
+                let sent = self.send_targets(&frame);
+                self.push_stats_by_count();
+                return sent;
+            }
         }
         if self.targets.is_empty() {
             // No matching rule (or Ethernet-framed worker): plain re-emission
@@ -2015,52 +2061,10 @@ impl UnifiedDataPlane {
         if let Some(installed) = rule {
             let rule = &installed.rule;
             if matches!(rule.egress, crate::EgressMode::Decap) {
-                // unwrap: validate the shim, then re-emit the inner
-                // IP frame at L2 on each output. Malformed shims are dropped
-                // and counted (D27) — never parsed with panicking indexing.
-                let shim_ok = payload_len >= crate::ENCAP_SHIM_LEN + 20 && {
-                    let sh = &packet_data[payload_offset..payload_offset + crate::ENCAP_SHIM_LEN];
-                    u16::from_be_bytes([sh[0], sh[1]]) == crate::ENCAP_SHIM_MAGIC
-                        && sh[2] == crate::ENCAP_SHIM_VERSION
-                };
-                if !shim_ok {
-                    if self.config.track_stats {
-                        self.stats.decap_bad_shim += 1;
-                    }
-                    return Ok(());
-                }
-                let inner_off = payload_offset + crate::ENCAP_SHIM_LEN;
-                let inner = &packet_data[inner_off..payload_offset + payload_len];
-                let inner_total = u16::from_be_bytes([inner[2], inner[3]]) as usize;
-                if inner[0] >> 4 != 4 || inner_total < 20 || inner_total > inner.len() {
-                    if self.config.track_stats {
-                        self.stats.decap_bad_shim += 1;
-                    }
-                    return Ok(());
-                }
-                let inner_dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
-                for (output, &iface) in rule.outputs.iter().zip(&installed.ifaces) {
-                    self.targets.push(ForwardingTarget {
-                        payload_offset: inner_off,
-                        payload_len: inner_total,
-                        shim: None,
-                        // dest_addr carries the INNER destination so the
-                        // Forward send path derives the multicast MAC from
-                        // the frame actually being emitted.
-                        dest_addr: SocketAddr::new(inner_dst.into(), 0),
-                        iface,
-                        multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
-                        source_ip: None,
-                        protocol,
-                        egress: crate::EgressMode::Forward,
-                        ttl_policy: rule.ttl_policy,
-                        dst_mac: output.dst_mac,
-                        tos: 0,
-                    });
-                }
-                if self.config.track_stats {
-                    self.stats.decap_packets += 1;
-                }
+                // The decap listener unwraps. A wrapper is addressed to the
+                // host that unwraps it, and the listener receives exactly
+                // those, past the kernel's own checks; one seen here in
+                // transit is another host's to unwrap.
             } else if rule.outputs.is_empty() {
                 // Check if rule has any outputs — empty means intentional drop
                 if self.config.track_stats {
@@ -5526,6 +5530,79 @@ mod tests {
     }
 
     #[test]
+    fn decap_udp_listener_reforks_on_an_ethernet_worker() {
+        // The same re-fork on an Ethernet-framed worker: the unwrapped inner
+        // frame still reaches the relay and encap rules, so a relay whose
+        // interface is Ethernet passes wrapped traffic on instead of only
+        // delivering it locally.
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.l2_header_len = 14; // Ethernet-framed ingress
+        dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
+
+        // Relay rule for the inner flow: (src 10.0.0.1, 239.0.0.42, ESP).
+        let mut relay = create_test_rule("relay-1", "239.0.0.42", 0);
+        relay.input_protocol = 50;
+        relay.input_source = Some("10.0.0.1".parse().unwrap());
+        relay.egress = crate::EgressMode::Forward;
+        relay.outputs = vec![OutputDestination {
+            group: std::net::Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            interface: "veth-native".into(),
+            ttl: None,
+            source_ip: None,
+            dst_mac: None,
+        }];
+        dp.add_rule(relay).unwrap();
+        // Encap rule sharing the capture tuple: wrap onward too.
+        let mut enc = create_encap_rule("enc-1", "239.0.0.42", 42, &[[10, 9, 9, 9]]);
+        enc.input_source = Some("10.0.0.1".parse().unwrap());
+        dp.add_rule(enc).unwrap();
+
+        let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
+        let mut dgram = Vec::new();
+        dgram.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
+        dgram.push(crate::ENCAP_SHIM_VERSION);
+        dgram.push(0);
+        dgram.extend_from_slice(&42u32.to_be_bytes());
+        dgram.extend_from_slice(&inner);
+
+        dp.handle_decap_datagram(&dgram).unwrap();
+
+        assert_eq!(dp.stats.decap_packets, 1);
+        let ifaces: Vec<&str> = dp.sent.iter().map(|i| i.interface_name.as_ref()).collect();
+        assert!(
+            ifaces.contains(&"veth-native"),
+            "relay rule must forward the inner natively, got {ifaces:?}"
+        );
+        assert!(
+            ifaces.contains(&"wg-test"),
+            "encap rule must wrap onward, got {ifaces:?}"
+        );
+        assert!(
+            !ifaces.contains(&"veth-test"),
+            "decap fallback outputs must not fire when a rule matches, got {ifaces:?}"
+        );
+        let native = dp
+            .sent
+            .iter()
+            .find(|i| i.interface_name.as_ref() == "veth-native")
+            .unwrap();
+        assert_eq!(native.egress, crate::EgressMode::Forward);
+        assert_eq!(&native.payload[..], &inner[..], "inner forwarded verbatim");
+        let wrap = dp
+            .sent
+            .iter()
+            .find(|i| i.interface_name.as_ref() == "wg-test")
+            .unwrap();
+        assert_eq!(wrap.egress, crate::EgressMode::Republish);
+        assert_eq!(
+            &wrap.payload[crate::ENCAP_SHIM_LEN..],
+            &inner[..],
+            "re-wrap carries the inner frame behind a fresh shim"
+        );
+    }
+
+    #[test]
     fn decap_udp_listener_bad_shim_dropped() {
         let (mut dp, _sup) = create_test_data_plane();
         dp.add_rule(create_decap_rule("dec-sock2", 45998)).unwrap();
@@ -5539,12 +5616,14 @@ mod tests {
         assert!(dp.sent.is_empty());
     }
 
+    /// A wrapper the capture tap sees matches the decap rule, but the tap
+    /// leaves it to the decap listener, which receives every wrapper
+    /// addressed to this host: the tap neither unwraps nor counts it.
     #[test]
-    fn decap_rule_reemits_inner_frame() {
+    fn the_capture_tap_leaves_a_wrapper_to_the_decap_listener() {
         let (mut dp, _sup) = create_test_data_plane();
         dp.add_rule(create_decap_rule("dec-1", 45000)).unwrap();
 
-        // Inner frame: a group ESP datagram exactly as the sender emitted it.
         let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
         let mut shim = Vec::new();
         shim.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
@@ -5552,52 +5631,28 @@ mod tests {
         shim.push(0);
         shim.extend_from_slice(&42u32.to_be_bytes());
         shim.extend_from_slice(&inner);
-        // Outer: unicast UDP to this node's interface address at the shim port.
         let packet = make_udp_packet_with_payload([10, 0, 0, 2], 45000, [10, 9, 0, 9], &shim);
 
         recv_frame(&mut dp, &packet).unwrap();
 
-        assert_eq!(dp.stats.decap_packets, 1);
+        assert!(dp.sent.is_empty());
+        assert_eq!(dp.stats.decap_packets, 0);
         assert_eq!(dp.stats.decap_bad_shim, 0);
-        assert_eq!(dp.sent.len(), 1);
-        let item = &dp.sent[0];
-        assert_eq!(item.egress, crate::EgressMode::Forward, "re-emitted at L2");
-        assert_eq!(&item.payload[..], &inner[..], "inner frame verbatim");
-        assert_eq!(
-            item.dest_addr.ip(),
-            std::net::IpAddr::from([239, 0, 0, 42]),
-            "dest carries the INNER dst so the multicast MAC derives from it"
-        );
     }
 
+    /// A shim with room for no inner IP header is dropped and counted, not
+    /// parsed.
     #[test]
-    fn decap_bad_shim_dropped_and_counted() {
+    fn decap_udp_listener_truncated_shim_dropped() {
         let (mut dp, _sup) = create_test_data_plane();
-        dp.add_rule(create_decap_rule("dec-1", 45000)).unwrap();
-
-        // Wrong magic.
-        let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
-        let mut shim = vec![0xDE, 0xAD, crate::ENCAP_SHIM_VERSION, 0];
-        shim.extend_from_slice(&42u32.to_be_bytes());
-        shim.extend_from_slice(&inner);
-        let packet = make_udp_packet_with_payload([10, 0, 0, 2], 45000, [10, 9, 0, 9], &shim);
-        recv_frame(&mut dp, &packet).unwrap();
+        dp.add_rule(create_decap_rule("dec-short", 45996)).unwrap();
+        let mut dgram = crate::ENCAP_SHIM_MAGIC.to_be_bytes().to_vec();
+        dgram.push(crate::ENCAP_SHIM_VERSION);
+        dgram.push(0);
+        dgram.extend_from_slice(&42u32.to_be_bytes());
+        dgram.extend_from_slice(&[0x45, 0x00, 0x00]); // 3 bytes, not a header
+        dp.handle_decap_datagram(&dgram).unwrap();
         assert_eq!(dp.stats.decap_bad_shim, 1);
-        assert!(dp.sent.is_empty());
-
-        // Truncated: shim present but no room for an inner IP header.
-        let short = {
-            let mut v = Vec::new();
-            v.extend_from_slice(&crate::ENCAP_SHIM_MAGIC.to_be_bytes());
-            v.push(crate::ENCAP_SHIM_VERSION);
-            v.push(0);
-            v.extend_from_slice(&42u32.to_be_bytes());
-            v.extend_from_slice(&[0x45, 0x00, 0x00]); // 3 bytes, not a header
-            v
-        };
-        let packet = make_udp_packet_with_payload([10, 0, 0, 2], 45000, [10, 9, 0, 9], &short);
-        recv_frame(&mut dp, &packet).unwrap();
-        assert_eq!(dp.stats.decap_bad_shim, 2);
         assert!(dp.sent.is_empty());
     }
 
