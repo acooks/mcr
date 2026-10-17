@@ -45,6 +45,13 @@ pub enum ParseError {
 
     #[error("IP header length too small: {0} bytes")]
     IpHeaderTooSmall(u8),
+
+    #[error("IP total length {total} outside header {header} to captured {captured} bytes")]
+    BadTotalLength {
+        total: usize,
+        header: usize,
+        captured: usize,
+    },
 }
 
 /// Ethernet L2 header length. `ARPHRD_ETHER` interfaces prefix every captured
@@ -368,6 +375,8 @@ pub fn parse_packet(data: &[u8], validate_checksums: bool) -> Result<PacketHeade
     // Parse IPv4 header (starts at byte 14)
     let ip_offset = 14;
     let ipv4 = parse_ipv4(&data[ip_offset..], validate_checksums)?;
+    // Measure what follows against the datagram, not the padded frame.
+    let data = &data[..ip_offset + ipv4.total_length as usize];
 
     // Check for fragmentation (D30: reject fragments)
     if ipv4.is_fragmented() {
@@ -459,6 +468,8 @@ pub fn parse_packet_any_l2(
     // IP header starts after the L2 header (byte 0 on a layerless interface).
     let ip_offset = l2_header_len;
     let ipv4 = parse_ipv4(&data[ip_offset..], validate_checksums)?;
+    // Measure what follows against the datagram, not the padded frame.
+    let data = &data[..ip_offset + ipv4.total_length as usize];
 
     // Check for fragmentation (D30: reject fragments)
     if ipv4.is_fragmented() {
@@ -511,13 +522,6 @@ pub fn parse_packet_any_l2(
             // payload_offset starts at ESP header — raw socket egress sends full ESP header + encrypted data + ICV
             let payload_offset = esp_offset;
             let payload_len = ipv4.total_length as usize - ipv4.header_len();
-            let expected_total = ip_offset + ipv4.total_length as usize;
-            if data.len() < expected_total {
-                return Err(ParseError::PacketTooShort {
-                    expected: expected_total,
-                    actual: data.len(),
-                });
-            }
             Ok(ParsedPacket::Esp {
                 ethernet,
                 ipv4,
@@ -680,6 +684,17 @@ fn parse_ipv4(data: &[u8], validate_checksum: bool) -> Result<Ipv4Header, ParseE
     let dscp = (data[1] >> 2) & 0x3F;
     let ecn = data[1] & 0x03;
     let total_length = u16::from_be_bytes([data[2], data[3]]);
+    // RFC 791: the total length counts header and data. The capture tap
+    // sees frames before the kernel's own check (ip_rcv_core), which drops a
+    // datagram whose total length is below its header or past the bytes
+    // received; this drops the same ones. Bytes past it are link padding.
+    if (total_length as usize) < header_len || total_length as usize > data.len() {
+        return Err(ParseError::BadTotalLength {
+            total: total_length as usize,
+            header: header_len,
+            captured: data.len(),
+        });
+    }
     let identification = u16::from_be_bytes([data[4], data[5]]);
 
     // Parse flags and fragment offset
@@ -745,6 +760,12 @@ fn parse_udp(
     // Validate UDP checksum if requested (D32)
     // Note: UDP checksum is optional for IPv4 (checksum = 0 means no checksum)
     if validate_checksum && checksum != 0 {
+        if length as usize > data.len() {
+            return Err(ParseError::PacketTooShort {
+                expected: length as usize,
+                actual: data.len(),
+            });
+        }
         let calculated = calculate_udp_checksum(ip_header, &data[..length as usize]);
         if calculated != checksum {
             return Err(ParseError::UdpChecksumMismatch {
@@ -1183,7 +1204,7 @@ mod tests {
         // IPv4 header
         packet.push(0x45); // Version 4, IHL 5
         packet.push(0x00);
-        packet.extend_from_slice(&[0x00, 0x1C]); // Total length: 28 bytes (20 IP + 8 UDP)
+        packet.extend_from_slice(&[0x00, 0x1A]); // Total length: 26 bytes (20 IP + 6 of UDP)
         packet.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
         packet.push(64);
         packet.push(17); // UDP
@@ -1785,5 +1806,148 @@ mod tests {
             ParseError::PacketTooShort { expected: 8, .. } => {} // Expected
             e => panic!("Expected PacketTooShort, got {:?}", e),
         }
+    }
+
+    /// Rewrite the IPv4 total length of a frame whose IP header starts at
+    /// `ip_off`, and its header checksum.
+    fn set_total_length(packet: &mut [u8], ip_off: usize, total: u16) {
+        packet[ip_off + 2..ip_off + 4].copy_from_slice(&total.to_be_bytes());
+        packet[ip_off + 10..ip_off + 12].copy_from_slice(&[0, 0]);
+        let sum = calculate_ip_checksum(&packet[ip_off..ip_off + 20]);
+        packet[ip_off + 10..ip_off + 12].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    /// RFC 791 / the kernel's ip_rcv_core: a total length below the IP
+    /// header is not a datagram. Given such an ESP frame, at either L2
+    /// offset, the parser rejects it rather than compute its payload length.
+    #[test]
+    fn an_esp_total_length_below_the_header_is_rejected() {
+        for total in [0u16, 10, 19] {
+            let mut framed = create_esp_packet();
+            set_total_length(&mut framed, ETH_HLEN, total);
+            for (data, l2) in [(&framed[..], ETH_HLEN), (&framed[ETH_HLEN..], 0)] {
+                assert!(
+                    matches!(
+                        parse_packet_any_l2(data, false, l2),
+                        Err(ParseError::BadTotalLength { header: 20, .. })
+                    ),
+                    "total {total}, L2 {l2}"
+                );
+            }
+        }
+    }
+
+    /// The lower bound is the header's own length, options included: given
+    /// a 24-byte header (IHL 6), a total length of 20 to 23 is rejected for
+    /// ESP and UDP at either L2 offset, though it is at least 20.
+    #[test]
+    fn a_total_length_below_an_options_header_is_rejected() {
+        for protocol in [50u8, 17] {
+            for total in 20u16..24 {
+                let mut framed = create_esp_packet();
+                framed.splice(ETH_HLEN + 20..ETH_HLEN + 20, [1u8, 1, 1, 1]); // NOP options
+                framed[ETH_HLEN] = 0x46;
+                framed[ETH_HLEN + 9] = protocol;
+                framed[ETH_HLEN + 2..ETH_HLEN + 4].copy_from_slice(&total.to_be_bytes());
+                framed[ETH_HLEN + 10..ETH_HLEN + 12].copy_from_slice(&[0, 0]);
+                let sum = calculate_ip_checksum(&framed[ETH_HLEN..ETH_HLEN + 24]);
+                framed[ETH_HLEN + 10..ETH_HLEN + 12].copy_from_slice(&sum.to_be_bytes());
+                for (data, l2) in [(&framed[..], ETH_HLEN), (&framed[ETH_HLEN..], 0)] {
+                    assert!(
+                        matches!(
+                            parse_packet_any_l2(data, false, l2),
+                            Err(ParseError::BadTotalLength { header: 24, .. })
+                        ),
+                        "protocol {protocol}, total {total}, L2 {l2}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An ESP total length past the captured bytes is rejected by the same
+    /// check, now that the ESP arm has no bounds check of its own.
+    #[test]
+    fn an_esp_total_length_past_the_captured_bytes_is_rejected() {
+        let mut packet = create_esp_packet();
+        set_total_length(&mut packet, ETH_HLEN, 1500);
+        assert!(matches!(
+            parse_packet_any(&packet, false),
+            Err(ParseError::BadTotalLength { total: 1500, .. })
+        ));
+    }
+
+    /// The same rule's other half: a total length past the bytes captured
+    /// from the IP header on is rejected, here a UDP frame whose UDP length
+    /// does fit the frame.
+    #[test]
+    fn a_udp_total_length_past_the_captured_bytes_is_rejected() {
+        let mut packet = create_test_packet();
+        set_total_length(&mut packet, ETH_HLEN, 1500);
+        assert!(matches!(
+            parse_packet_any(&packet, false),
+            Err(ParseError::BadTotalLength {
+                total: 1500,
+                captured: 44,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_packet(&packet, false),
+            Err(ParseError::BadTotalLength { total: 1500, .. })
+        ));
+    }
+
+    /// Ethernet pads a short frame to 60 bytes (IEEE 802.3 minimum, less
+    /// the FCS), so the captured bytes run past the total length. Given a
+    /// 30-byte datagram padded to 60, the parser still accepts it: the check
+    /// must not take padding for a bad length.
+    #[test]
+    fn a_padded_minimum_frame_parses_as_its_datagram() {
+        let mut packet = create_test_packet();
+        packet.truncate(ETH_HLEN + 28 + 2);
+        set_total_length(&mut packet, ETH_HLEN, 30);
+        packet[ETH_HLEN + 24..ETH_HLEN + 26].copy_from_slice(&10u16.to_be_bytes());
+        packet.resize(60, 0);
+        match parse_packet_any(&packet, false) {
+            Ok(ParsedPacket::Udp(h)) => {
+                assert_eq!(h.ipv4.total_length, 30);
+                assert_eq!(h.payload_len, 2);
+            }
+            other => panic!("expected UDP, got {other:?}"),
+        }
+    }
+
+    /// A UDP length that runs past its datagram into the padding claims
+    /// bytes the sender did not send (the kernel's __udp4_lib_rcv drops it
+    /// once the datagram is trimmed to its total length).
+    #[test]
+    fn a_udp_length_running_into_the_padding_is_rejected() {
+        let mut packet = create_test_packet();
+        packet.truncate(ETH_HLEN + 28 + 2);
+        set_total_length(&mut packet, ETH_HLEN, 30);
+        packet[ETH_HLEN + 24..ETH_HLEN + 26].copy_from_slice(&24u16.to_be_bytes());
+        packet.resize(60, 0);
+        assert!(matches!(
+            parse_packet_any(&packet, false),
+            Err(ParseError::PacketTooShort { .. })
+        ));
+        assert!(matches!(
+            parse_packet(&packet, false),
+            Err(ParseError::PacketTooShort { .. })
+        ));
+    }
+
+    /// With checksums validated, a UDP length past the datagram is reported,
+    /// not sliced.
+    #[test]
+    fn a_checksummed_udp_length_past_the_datagram_is_rejected() {
+        let mut packet = create_test_packet();
+        packet[ETH_HLEN + 24..ETH_HLEN + 26].copy_from_slice(&200u16.to_be_bytes());
+        packet[ETH_HLEN + 26..ETH_HLEN + 28].copy_from_slice(&[0x12, 0x34]);
+        assert!(matches!(
+            parse_packet_any(&packet, true),
+            Err(ParseError::PacketTooShort { expected: 200, .. })
+        ));
     }
 }

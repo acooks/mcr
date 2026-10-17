@@ -27,6 +27,9 @@ mod subscribe; // A subscription never blocks the control socket (requires root)
 #[path = "integration/partial_checksum.rs"]
 mod partial_checksum; // Relayed copies carry finished checksums when the sender offloads (requires root)
 
+#[path = "integration/malformed_ipv4.rs"]
+mod malformed_ipv4; // A malformed IPv4 total length leaves a live worker running (requires root)
+
 #[path = "integration/sync_ack.rs"]
 mod sync_ack; // Every SyncRules reply is read, so the worker's reply socket never fills (requires root)
 

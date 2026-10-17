@@ -6254,4 +6254,63 @@ mod tests {
         assert_eq!(seen.0, vec![0xb9, 0x00, 0x28], "raw ESP to the group");
         assert_eq!(seen.1, vec![0xb8, 0x00, 0x48], "connected UDP to the peer");
     }
+
+    /// Rewrite the IPv4 total length of an Ethernet frame, and its header
+    /// checksum.
+    fn with_total_length(mut packet: Vec<u8>, total: u16) -> Vec<u8> {
+        use crate::worker::packet_parser::calculate_ip_checksum;
+        packet[16..18].copy_from_slice(&total.to_be_bytes());
+        packet[24..26].copy_from_slice(&[0, 0]);
+        let sum = calculate_ip_checksum(&packet[14..34]);
+        packet[24..26].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
+
+    /// Given an ESP frame whose total length is below its IP header and a
+    /// rule that relays it, the worker counts it filtered and relays
+    /// nothing; the next valid frame relays as usual.
+    #[test]
+    fn an_esp_frame_shorter_than_its_header_is_filtered_not_relayed() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_esp_rule("esp-1", "239.0.0.42")).unwrap();
+        let good = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1]);
+        recv_frame(&mut dp, &with_total_length(good.clone(), 10)).unwrap();
+        assert!(dp.sent.is_empty());
+        assert_eq!(dp.stats.packets_filtered, 1);
+        recv_frame(&mut dp, &good).unwrap();
+        assert_eq!(dp.sent.len(), 1);
+    }
+
+    /// Given a UDP frame whose total length runs past the captured bytes
+    /// and a Forward rule, the worker counts it filtered rather than copy
+    /// past the frame.
+    #[test]
+    fn a_udp_frame_longer_than_captured_is_filtered_not_forwarded() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let mut rule = create_test_rule("udp-fwd", "239.0.0.1", 5000);
+        rule.egress = crate::EgressMode::Forward;
+        dp.add_rule(rule).unwrap();
+        let good = make_udp_packet([239, 0, 0, 1], 5000, [10, 0, 0, 1]);
+        recv_frame(&mut dp, &with_total_length(good.clone(), 1500)).unwrap();
+        assert!(dp.sent.is_empty());
+        assert_eq!(dp.stats.packets_filtered, 1);
+        recv_frame(&mut dp, &good).unwrap();
+        assert_eq!(dp.sent.len(), 1);
+    }
+
+    /// A frame padded past its datagram is still forwarded, as the datagram:
+    /// the copy is the total length's bytes, not the padding. This guards
+    /// the fix against rejecting padded frames.
+    #[test]
+    fn a_padded_frame_forwards_its_datagram_only() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let mut rule = create_test_rule("udp-fwd", "239.0.0.1", 5000);
+        rule.egress = crate::EgressMode::Forward;
+        dp.add_rule(rule).unwrap();
+        let mut packet = make_udp_packet([239, 0, 0, 1], 5000, [10, 0, 0, 1]);
+        packet.resize(80, 0);
+        recv_frame(&mut dp, &packet).unwrap();
+        assert_eq!(dp.sent.len(), 1);
+        assert_eq!(dp.sent[0].payload.len(), 44, "the 44-byte datagram");
+    }
 }
