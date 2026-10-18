@@ -1056,6 +1056,14 @@ pub struct ForwardingRule {
 pub struct FlowStats {
     pub input_group: Ipv4Addr,
     pub input_port: u16,
+    /// Outer source address of the flow's packets. Flows from different
+    /// sources to the same group are counted apart, so a reader can tell
+    /// which source stopped arriving. Absent from older daemons.
+    #[serde(default)]
+    pub input_source: Option<Ipv4Addr>,
+    /// Interface the flow's packets arrived on. Absent from older daemons.
+    #[serde(default)]
+    pub input_interface: Option<String>,
     /// IP protocol number (default: 17 = UDP, 50 = ESP)
     #[serde(default = "default_udp_protocol")]
     pub input_protocol: u8,
@@ -1240,6 +1248,8 @@ mod tests {
         let stats = FlowStats {
             input_group: "224.0.0.1".parse().unwrap(),
             input_port: 5000,
+            input_source: None,
+            input_interface: None,
             input_protocol: 17,
             packets_relayed: 100,
             bytes_relayed: 12345,
@@ -1345,6 +1355,8 @@ mod tests {
         let stats = FlowStats {
             input_group: "224.0.0.1".parse().unwrap(),
             input_port: 5000,
+            input_source: None,
+            input_interface: None,
             input_protocol: 17,
             packets_relayed: 100,
             bytes_relayed: 12345,
@@ -1620,6 +1632,8 @@ mod tests {
         let stats = FlowStats {
             input_group: "239.255.0.100".parse().unwrap(),
             input_port: 0,
+            input_source: None,
+            input_interface: None,
             input_protocol: 50,
             packets_relayed: 1000,
             bytes_relayed: 500000,

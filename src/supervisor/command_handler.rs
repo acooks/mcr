@@ -577,13 +577,23 @@ pub fn handle_supervisor_command(
             use std::collections::HashMap as StdHashMap;
 
             let worker_stats_locked = worker_stats.lock().unwrap();
-            let mut aggregated: StdHashMap<(std::net::Ipv4Addr, u16), crate::FlowStats> =
-                StdHashMap::new();
+            type FlowKey = (
+                Option<String>,
+                Option<std::net::Ipv4Addr>,
+                std::net::Ipv4Addr,
+                u16,
+            );
+            let mut aggregated: StdHashMap<FlowKey, crate::FlowStats> = StdHashMap::new();
 
             // Aggregate stats from all workers
             for report in worker_stats_locked.values() {
                 for stat in &report.flows {
-                    let key = (stat.input_group, stat.input_port);
+                    let key = (
+                        stat.input_interface.clone(),
+                        stat.input_source,
+                        stat.input_group,
+                        stat.input_port,
+                    );
                     aggregated
                         .entry(key)
                         .and_modify(|existing| {
@@ -1289,6 +1299,8 @@ mod tests {
         let flow_stats_1 = crate::FlowStats {
             input_group: "224.0.0.1".parse().unwrap(),
             input_port: 5000,
+            input_source: None,
+            input_interface: None,
             input_protocol: 17,
             packets_relayed: 1000,
             bytes_relayed: 1500000,
@@ -1298,6 +1310,8 @@ mod tests {
         let flow_stats_2 = crate::FlowStats {
             input_group: "224.0.0.1".parse().unwrap(),
             input_port: 5000,
+            input_source: None,
+            input_interface: None,
             input_protocol: 17,
             packets_relayed: 2000,
             bytes_relayed: 3000000,

@@ -488,8 +488,9 @@ pub struct UnifiedDataPlane {
     ifaces: Vec<Iface>,
     iface_ids: FastMap<Arc<str>, IfaceId>,
 
-    // Per-flow counters for stats reporting (keyed by input_group, input_protocol, input_port)
-    flow_counters: SeededMap<(Ipv4Addr, u8, u16), FlowCounters>,
+    // Per-flow counters for stats reporting (keyed by input_source,
+    // input_group, input_protocol, input_port)
+    flow_counters: SeededMap<(Ipv4Addr, Ipv4Addr, u8, u16), FlowCounters>,
 
     // Egress (keyed by interface, dest, TTL, source_ip, protocol)
     // Value: the socket and the ifindex of the device it is bound to.
@@ -1054,9 +1055,11 @@ impl UnifiedDataPlane {
                 };
 
                 crate::FlowStats {
-                    input_group: key.0,
-                    input_port: key.2,
-                    input_protocol: key.1,
+                    input_group: key.1,
+                    input_port: key.3,
+                    input_protocol: key.2,
+                    input_source: Some(key.0),
+                    input_interface: Some(self.interface_name.clone()),
                     packets_relayed: counters.packets_relayed,
                     bytes_relayed: counters.bytes_relayed,
                     packets_per_second,
@@ -2152,7 +2155,7 @@ impl UnifiedDataPlane {
 
                 // Update per-flow counters (use packet key for granular stats)
                 if self.config.track_stats && !self.targets.is_empty() {
-                    let flow_key = (dst_ip, protocol, port);
+                    let flow_key = (src_ip, dst_ip, protocol, port);
                     // TODO(perf): LRU or min-heap for O(1) eviction at high flow counts
                     if self.config.max_flow_counters > 0
                         && self.flow_counters.len() >= self.config.max_flow_counters
@@ -5402,6 +5405,37 @@ mod tests {
         packet.extend_from_slice(&[0x00, 0x00]);
         packet.extend_from_slice(payload);
         packet
+    }
+
+    /// Given one any-source rule for a group and packets to that group from
+    /// two sources, the flow stats count each source apart and name the
+    /// interface the packets arrived on. A reader can then tell that one
+    /// source stopped arriving while the other did not.
+    #[test]
+    fn flow_stats_count_each_source_apart() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_esp_rule("esp-any", "239.0.0.42"))
+            .unwrap();
+
+        for _ in 0..3 {
+            recv_frame(&mut dp, &make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])).unwrap();
+        }
+        recv_frame(&mut dp, &make_esp_packet([239, 0, 0, 42], [10, 0, 0, 2])).unwrap();
+
+        let mut flows: Vec<(Option<Ipv4Addr>, Option<String>, u64)> = dp
+            .get_flow_stats()
+            .into_iter()
+            .map(|f| (f.input_source, f.input_interface, f.packets_relayed))
+            .collect();
+        flows.sort();
+        let iface = Some(dp.interface_name.clone());
+        assert_eq!(
+            flows,
+            vec![
+                (Some(Ipv4Addr::new(10, 0, 0, 1)), iface.clone(), 3),
+                (Some(Ipv4Addr::new(10, 0, 0, 2)), iface, 1),
+            ]
+        );
     }
 
     #[test]
