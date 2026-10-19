@@ -35,7 +35,7 @@
 //! held.
 
 use anyhow::{Context, Result};
-use io_uring::{opcode, types, IoUring};
+use io_uring::{opcode, types, EnterFlags, IoUring};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -421,6 +421,7 @@ fn l2_header_len_for_socket(socket: &Socket) -> usize {
 
 pub struct UnifiedDataPlane {
     ring: IoUring,
+    wait_flags: u32,
     recv_batch: RecvBatch,
     capture_poll_armed: bool,
     // Readable as last seen: a poll completion, or a full batch read.
@@ -683,8 +684,11 @@ impl UnifiedDataPlane {
             r == 0
         };
 
+        let ring = IoUring::new(config.queue_depth)?;
+        let wait_flags = wait_flags(&ring);
         let mut unified = Self {
-            ring: IoUring::new(config.queue_depth)?,
+            ring,
+            wait_flags,
             recv_batch: RecvBatch::new(),
             capture_poll_armed: false,
             capture_readable: false,
@@ -1112,14 +1116,25 @@ impl UnifiedDataPlane {
             return Ok(true);
         }
 
-        // Submit what was queued and wait for at least one completion: the
-        // only place the loop blocks.
-        match self.ring.submit_and_wait(1) {
-            Ok(_) => (),
-            Err(e) if e.raw_os_error() == Some(libc::EINTR) => (),
-            Err(e) => return Err(e.into()),
-        }
+        self.wait()?;
         Ok(true)
+    }
+
+    /// Submit what was queued and wait for at least one completion: the
+    /// only place the loop blocks.
+    fn wait(&mut self) -> Result<()> {
+        let queued = self.ring.submission().len() as u32;
+        // SAFETY: the wait passes no argument for the kernel to read.
+        let entered = unsafe {
+            self.ring
+                .submitter()
+                .enter::<libc::sigset_t>(queued, 1, self.wait_flags, None)
+        };
+        match entered {
+            Ok(_) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Arm a poll on the capture socket and on the decap listener, each
@@ -3117,6 +3132,31 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
     Ok(mtu.clamp(0, u16::MAX as libc::c_int) as u16)
 }
 
+/// The flags of the loop's blocking wait: what `submit_and_wait` passes
+/// for a ring without kernel-side polling, and `NO_IOWAIT` where the
+/// kernel takes it. The worker always has a read in flight, and without
+/// the flag the kernel counts a wait with requests in flight as waiting
+/// on IO: an idle worker would read as a thread blocked on IO, in
+/// iowait, IO pressure and delay accounting alike, for as long as it is
+/// idle.
+fn wait_flags(ring: &IoUring) -> u32 {
+    let mut flags = EnterFlags::GETEVENTS;
+    if takes_no_iowait(ring) {
+        flags |= EnterFlags::NO_IOWAIT;
+    }
+    flags.bits()
+}
+
+/// Whether the kernel takes `IORING_ENTER_NO_IOWAIT`. It refuses an
+/// enter carrying a flag it does not know (EINVAL) before anything else,
+/// and an enter that submits nothing and waits for nothing returns at
+/// once.
+fn takes_no_iowait(ring: &IoUring) -> bool {
+    let flags = EnterFlags::NO_IOWAIT.bits();
+    // SAFETY: the enter passes no argument for the kernel to read.
+    unsafe { ring.submitter().enter::<libc::sigset_t>(0, 0, flags, None) }.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4890,6 +4930,99 @@ mod tests {
         let _ = dp.ring.submitter().submit_with_args(1, &args);
         let cqe = dp.ring.completion().next()?;
         Some((cqe.user_data(), cqe.result(), cqe.flags()))
+    }
+
+    /// This thread's delay-accounted time blocked on IO, in clock ticks:
+    /// field 42 of /proc/thread-self/stat (proc_pid_stat(5)).
+    fn blkio_ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        // Fields from the third (state) on follow the parenthesised name.
+        let after_name = &stat[stat.rfind(')').unwrap() + 1..];
+        after_name
+            .split_whitespace()
+            .nth(42 - 3)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// Delay accounting on until dropped, then back as it was.
+    struct DelayAccounting(String);
+
+    impl DelayAccounting {
+        const SYSCTL: &'static str = "/proc/sys/kernel/task_delayacct";
+
+        fn on() -> Self {
+            let was = std::fs::read_to_string(Self::SYSCTL).unwrap();
+            std::fs::write(Self::SYSCTL, "1").unwrap();
+            Self(was)
+        }
+    }
+
+    impl Drop for DelayAccounting {
+        fn drop(&mut self) {
+            let _ = std::fs::write(Self::SYSCTL, self.0.trim());
+        }
+    }
+
+    /// An idle worker waits with its command read in flight. Given a
+    /// kernel that takes IORING_ENTER_NO_IOWAIT, that wait is not counted
+    /// as blocked on IO: io_uring_enter(2) says the flag stops the kernel
+    /// marking such a wait as iowait, and on Linux 7.2 a wait without it
+    /// is delay-accounted as blkio for its whole length.
+    #[test]
+    #[ignore = "requires root to turn on delay accounting (run with: cargo test -- --ignored)"]
+    fn an_idle_wait_is_not_counted_as_blocked_on_io() {
+        let _accounting = DelayAccounting::on();
+        // The kernel keeps delays only for threads started while delay
+        // accounting is on: wait on one started now.
+        let (supported, blocked) = std::thread::spawn(|| {
+            let (mut dp, supervisor) = create_test_data_plane();
+            // Asked of the kernel here, not through the code under test.
+            let flags = EnterFlags::NO_IOWAIT.bits();
+            // SAFETY: the enter passes no argument for the kernel to read.
+            let takes = unsafe {
+                dp.ring
+                    .submitter()
+                    .enter::<libc::sigset_t>(0, 0, flags, None)
+            };
+            if takes.is_err() {
+                return (false, 0);
+            }
+            let waker = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::io::Write::write_all(&mut &supervisor, &[0]).unwrap();
+                supervisor
+            });
+            let before = blkio_ticks();
+            let started = std::time::Instant::now();
+            dp.wait().unwrap();
+            let waited = started.elapsed();
+            let blocked = blkio_ticks() - before;
+            let _supervisor = waker.join().unwrap();
+            // A wait that returned before the command read completed
+            // never slept, and would count nothing however it entered.
+            assert!(
+                waited >= std::time::Duration::from_millis(900),
+                "the wait returned after {waited:?}, before the waker wrote"
+            );
+            (true, blocked)
+        })
+        .join()
+        .unwrap();
+        if !supported {
+            eprintln!("kernel refuses IORING_ENTER_NO_IOWAIT; nothing to test");
+            return;
+        }
+
+        // SAFETY: sysconf reads a constant of the system.
+        let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        // A second's wait; a tenth of it allows for any IO the thread
+        // really did.
+        assert!(
+            blocked <= tick / 10,
+            "a 1 s idle wait counted {blocked} ticks blocked on IO ({tick} a second)"
+        );
     }
 
     fn frame_command(command: &crate::RelayCommand) -> Vec<u8> {
