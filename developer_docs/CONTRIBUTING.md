@@ -1,116 +1,102 @@
 # Contributing to Multicast Relay
 
-First off, thank you for considering contributing. This document is the rulebook for all contributions, outlining the standards, procedures, and quality gates that all code changes must adhere to. This project is a high-performance, security-sensitive application, and as such, we adhere to a strict set of coding standards to ensure the code is as correct, readable, and maintainable as possible.
+This document gives the rules for a change to MCR.
+[DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) tells you how to set up the tools and run the tests.
 
-This document outlines the code style, structure, and methods we use to promote good practices.
+## Principles
 
-## Core Development Principles
+1. Keep the packet path simple. Code that handles a packet does not block and avoids memory allocation. On a transient error, it drops the packet and counts the drop (D26).
+2. Keep the supervisor and the worker apart. The supervisor does the privileged operations, starts and stops workers, and serves the control socket. A worker only relays packets.
+3. Keep the configuration in the supervisor (D18). A worker uses the rules that the supervisor sends. A worker does not change its rules because of the packets it reads.
+4. Count each drop (D27). A packet that is not relayed adds to a named counter, and the statistics show that counter.
+5. Do not panic in a worker. Handle each input and each error. A release build stops the process on a panic (`panic = "abort"` in `Cargo.toml`).
+6. Write comments that give the reason. The code shows what it does. A comment gives the cause, the trade-off, or the kernel behaviour.
 
-Beyond the mechanical checks for formatting and linting, this project adheres to a set of core principles to ensure the final application is readable, maintainable, and robust.
+## Code structure
 
-1. **Simplicity and Linearity in the Fast Path:** The data plane code that processes packets must be as simple and linear as possible. It must be non-blocking, avoid dynamic memory allocation, and handle all transient errors with a "Drop and Count" strategy (D26).
+The source modules follow the process model.
 
-2. **Strict Separation of Concerns:** The roles of the Supervisor and Data Plane workers are distinct and must not be blurred. The Supervisor manages lifecycles, privileged operations, and user interaction via the control socket. The Data Plane only processes packets.
+| Path | Content |
+| ---- | ------- |
+| `src/main.rs` | The `mcrd` binary. It reads the arguments and starts the supervisor or a worker. |
+| `src/supervisor/` | The supervisor: worker management, control socket commands, privileged sockets, interface events, protocol state. |
+| `src/worker/` | The worker. `unified_loop.rs` holds the packet path. |
+| `src/protocols/` | IGMP, PIM-SM and MSDP. |
+| `src/logging/` | The logging system. |
+| `src/lib.rs` | Types that the processes share, for example `ForwardingRule`, `SupervisorCommand`, `RelayCommand` and `Response`. |
+| `src/config.rs`, `src/validation.rs` | The configuration file types and the validation checks. |
+| `src/control_client.rs` | The `mcrctl` binary. |
+| `src/traffic_generator.rs` | The `mcrgen` binary. |
 
-3. **State is Centralized and Explicit:** The Supervisor is the single source of truth for configuration (D18). Data plane workers operate on replicated state and never modify their own configuration based on the data they process.
+## Code style
 
-4. **Observability is a First-Class Feature:** Every significant event, especially packet drops, must be counted and exposed as a metric (D27). The state of all critical resources (e.g., buffer pools) must be observable.
+### Format
 
-5. **Panic is Not an Error Handling Strategy:** The data plane must be panic-free. All functions must be total, handling every possible input and error condition gracefully (typically via "Drop and Count").
-
-6. **Comments Explain "Why," Not "What":** The code should be self-evident in what it does. Comments must provide the context and reasoning that the code cannot, such as performance trade-offs or links to specific design decisions.
-
-## Code Style and Structure
-
-We adhere to standard, idiomatic Rust conventions. The primary goal is to write code that is clear, concise, and easy for other developers to understand.
-
-### Module Structure
-
-The project's module structure directly mirrors the multi-process architecture to ensure a clear separation of concerns.
-
-- **`main.rs` (Binary Entry Point):** Responsible only for parsing arguments, initializing the environment, and launching the Supervisor Process.
-- **`supervisor.rs`:** Contains all logic for the privileged Supervisor Process, including lifecycle management of worker processes, privileged operations, control socket handling, and network interface changes.
-- **`worker/`:** Contains all logic for the unprivileged Data Plane Worker Processes. This is the performance-critical "hot path" for packet processing.
-- **`lib.rs` (Shared Library Crate):** Defines all shared data structures, types, and constants used across the different processes (e.g., `ForwardingRule`, `Command`, `Response`).
-
-This layout makes the codebase easier to navigate and reinforces the architectural separation of concerns.
-
-### Formatting
-
-All Rust code in this repository is formatted using `rustfmt`. Before committing any changes, please ensure your code is formatted by running:
+Format the code with `rustfmt` before each commit.
 
 ```bash
 cargo fmt
 ```
 
-A formatting check is run in our CI pipeline, and any pull request with formatting errors will be rejected.
+`just fmt` checks the format and does not change files.
 
-### Linting and Static Analysis
+### Lint
 
-We use `clippy` to catch common mistakes and improve the quality of our code. We enforce a high standard by treating all warnings as errors. Before committing, please ensure `clippy` runs without any warnings:
+Clippy must report no warnings. The recipe uses `-D warnings`, so a warning is an error.
 
 ```bash
-cargo clippy --all-targets -- -D warnings
+just clippy
 ```
 
-This command will run `clippy` on all targets (the library, binaries, tests, etc.) and deny (`-D`) any warnings, effectively treating them as build errors.
+### Names
 
-### Naming Conventions
+Use the names from the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/naming.html).
 
-We follow the official [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/naming.html) for all naming conventions. In summary:
+| Item | Style |
+| ---- | ----- |
+| Modules, crates, variables | `snake_case` |
+| Types (structs, enums, traits) | `PascalCase` |
+| Constants | `UPPER_SNAKE_CASE` |
 
-- **Modules, crates, and variables:** `snake_case`
-- **Types (structs, enums, traits):** `PascalCase`
-- **Constants:** `UPPER_SNAKE_CASE`
+### Errors
 
-### Error Handling
+Use `anyhow::Result<T>` and the `?` operator where many types of error can occur, for example in `main.rs` or at I/O boundaries.
+Define an error enum for the specific errors of one component.
 
-For general-purpose error handling where a variety of errors may occur (e.g., in `main.rs` or across I/O boundaries), we use the `anyhow` crate. Use `anyhow::Result<T>` and the `?` operator for concise and effective error propagation.
+### Unsafe code
 
-For specific, well-defined errors within a library component, defining a custom error enum is preferred.
+Obey the [Unsafe Code Policy](policies/UNSAFE_CODE_POLICY.md).
 
 ### Dependencies
 
-All dependencies are managed through `Cargo.toml`. When adding a new dependency, please choose it carefully, considering its performance, security implications, and maintenance status.
+Add a dependency only when it is necessary. Examine its performance, its security record and its maintenance status first.
 
-## Developer Environment and Compatibility
+## Environment
 
-This project does not prescribe specific developer environment setups or pin exact package versions beyond what is strictly necessary for `Cargo.toml`. Developers are free to configure their environments as they see fit. Compatibility issues that arise due to environment differences or dependency versions will be addressed on a case-by-case basis, either by fixing bugs or explicitly identifying compatibility requirements.
+The project pins the Rust toolchain in `rust-toolchain.toml` and the dependency versions in `Cargo.lock`.
+It does not prescribe other parts of your environment.
+Report a problem that comes from a difference in environment. The fix is a code change or a documented requirement.
 
-## Local Development Workflow
+## Checks before a commit
 
-This project uses `just` as its command runner. The workflow is simple:
+1. Run `just dev` after each change. It checks the format, runs Clippy, builds, and runs the unit tests. It does not need root.
+2. Run `just test` before a commit. It runs the unit, integration and topology tests and writes a coverage report to `target/coverage/html/index.html`. The recipe calls `sudo`.
+3. If you changed a Markdown file, run `just lint-docs`.
 
-### Quick Feedback (No Root)
-
-```bash
-just dev
-```
-
-Runs format check, linter, build, and unit tests. Use this for fast iteration.
-
-### Full Test Suite (Before Commit)
-
-```bash
-just test
-```
-
-Runs **all** tests with coverage:
-
-- Unit tests
-- Integration tests (network namespaces)
-- Topology tests (payload integrity, scaling, etc.)
-- Generates coverage report at `target/coverage/html/index.html`
-
-This command handles `sudo` internally - you don't need to think about privileges.
-
-For the full command reference, see [`JUSTFILE_QUICK_REFERENCE.md`](JUSTFILE_QUICK_REFERENCE.md).
+[JUSTFILE_QUICK_REFERENCE.md](JUSTFILE_QUICK_REFERENCE.md) lists each recipe.
 
 ## Enforcement
 
-All code must pass automated checks before merging:
+GitHub Actions runs two jobs on each pull request to `main` (`.github/workflows/rust.yml`).
+A pull request must pass both jobs before the merge.
 
-1. **CI Pipeline:** GitHub Actions runs `just test` on every pull request. This includes all tests and coverage. Pull requests that fail cannot be merged.
-2. **Pre-commit Hook:** Install with `just setup-hooks`. This runs format check, linter, and unit tests before each commit, providing fast local feedback.
+| Job | Checks |
+| --- | ------ |
+| `test` | `just test` |
+| `lint` | `cargo fmt --all -- --check`, `rumdl check`, Clippy with `-D warnings`, `cargo audit`, `cargo outdated` |
 
-By following these guidelines, we can build a robust, secure, and maintainable application.
+A failure of `cargo outdated` does not fail the `lint` job.
+
+Install the pre-commit hook with `just setup-hooks`.
+Before each commit, the hook checks the format, runs Clippy, and runs the library unit tests.
+If `rumdl` is installed, the hook also lints the staged Markdown files.

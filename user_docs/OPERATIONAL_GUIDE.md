@@ -1,116 +1,191 @@
 # MCR Operational Guide
 
-This guide explains how to monitor the Multicast Relay (MCR) application, understand its statistical output, and diagnose common operational issues.
+This guide explains how to read the statistics that MCR writes to its log.
+For faults and their fixes, see [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
 
-## Table of Contents
+## Where the Log Is
 
-- [Monitoring MCR](#monitoring-mcr)
-- [Understanding the Statistics Output](#understanding-the-statistics-output)
-  - [Traffic Statistics](#traffic-statistics)
-  - [Drop Statistics](#drop-statistics)
-- [Troubleshooting & Common Scenarios](#troubleshooting--common-scenarios)
-  - [Healthy Operation (At Capacity)](#healthy-operation-at-capacity)
-  - [Egress Path Failure](#egress-path-failure)
-  - [No Matching Rules](#no-matching-rules)
+The supervisor writes its log to `stderr`. Each worker writes its log to a
+pipe. The supervisor copies each worker line to its own `stderr` with the
+prefix `[Worker <pid>]`.
 
-## Monitoring MCR
+A worker line is a JSON object. The statistics text is in the `message`
+field:
 
-MCR is designed for "at-a-glance" observability. All key metrics are regularly printed to the console (or log file) as structured, single-line messages. For most use cases, monitoring the application is as simple as using `tail -f` on the log output.
-
-```bash
-# Example: Watch MCR's live statistics
-tail -f /var/log/mcr.log | grep STATS
+```text
+[Worker 4242] {"facility":"DataPlane","level":"Info","message":"[STATS] if=eth0 t_ms=10000 rx=6129022 ...","timestamp":"2026-01-01T12:00:10.000000000+00:00"}
 ```
 
-## Understanding the Statistics Output
+Under systemd, `journald` keeps the log:
 
-Each worker logs a `[STATS]`, a `[STATS:DROP]` and a `[STATS:ENCAP]` line every
-`MCR_STATS_INTERVAL_MS` (10 s by default), when its counters have changed.
-All counters are totals since the worker started.
+```bash
+journalctl -u mcrd -f | grep STATS
+```
 
-### Traffic Statistics
+If you send `stderr` to a file, rotate the file with a tool such as
+`logrotate`.
 
-**Example:**
-`[STATS] if=eth0 t_ms=10000 rx=6129022 tx=6129000 matched=6129000 not_matched=21 filtered=1 rx_err=0 tx_err=0 oversize=0 default_dropped=0`
+A log message longer than 160 bytes is cut. A statistics line with very
+large counters can lose its last fields.
 
-- **`rx`**: raw frames the worker read from the interface's `AF_PACKET` capture socket. Frames the kernel dropped at a full capture queue never reach it; they count in `capture`.
-- **`tx`**: copies sent. One packet relayed to several outputs counts once per output.
-- **`matched`**: received packets that matched a forwarding rule.
-- **`not_matched`**: valid UDP or ESP packets that matched no rule. Expected when the network carries other traffic you do not relay.
-- **`filtered`**: frames that are not IPv4 UDP or ESP, or do not parse as such (ARP, IPv6, a malformed header). A high number may indicate non-IP traffic on the network.
-- **`rx_err`**, **`tx_err`**: receive and send failures other than the drops below. Both **should be 0** in a healthy system.
-- **`oversize`**: frames longer than a receive buffer (2048 bytes), dropped rather than relayed short.
-- **`default_dropped`**: packets dropped by a default-drop rule.
+## When a Worker Reports
 
-On shutdown each worker also logs `[STATS:Ingress FINAL]`,
-`[STATS:Egress FINAL]` and `[STATS:Drop FINAL]` totals. In the Egress line,
-`submitted` and `ch_recv` always equal `sent`, since sends are synchronous;
-they stay for the tools that parse it.
+Each worker logs a `[STATS]`, a `[STATS:DROP]` and a `[STATS:ENCAP]` line
+every `MCR_STATS_INTERVAL_MS` milliseconds. The default is 10000 (10 s). See
+[REFERENCE.md](./REFERENCE.md) for the environment variables.
 
-### Drop Statistics
+- A worker logs only when a counter changed after its last report.
+- All counters are totals from the start of the worker.
+- `if` is the input interface of the worker.
+- `t_ms` is the time from the start of the worker, in milliseconds.
+- Each worker counts only its own packets. If an interface has more than one
+  worker, add their counters.
 
-**Example:**
-`[STATS:DROP] if=eth0 t_ms=5000 fragments=15 capture=0 oversize=0 egress_full=0`
+With each report, the worker also sends its counters to the supervisor.
+`mcrctl worker-stats` returns the latest report of each worker as JSON, with
+the long counter names from the tables below. A worker that has not reported
+has no row.
 
-- **`capture`**: frames the kernel dropped because the capture socket's queue was full: the worker could not keep up with its input. This is the primary indicator of **overload**.
-- **`egress_full`**: copies dropped because one output's socket send buffer was full, or, for a Forward output, because its qdisc dropped the frame: that output is slower than the traffic sent to it. The packet's other copies still go.
-- **`oversize`**: as above.
-- **`fragments`**: IPv4 fragments received and dropped. MCR does not relay fragments and reassembles only ESP datagrams an ESP rule matches, so any other datagram larger than the input link's MTU is never relayed; each of its fragments counts here. On shutdown the total is logged as `[STATS:Drop FINAL] total: fragments=N`.
+## The `[STATS]` Line
 
-## Troubleshooting & Common Scenarios
+```text
+[STATS] if=eth0 t_ms=10000 rx=6129022 tx=6129000 matched=6129000 not_matched=21 filtered=1 rx_err=0 tx_err=0 oversize=0 default_dropped=0
+```
+
+| Field | `worker-stats` name | Meaning |
+| --- | --- | --- |
+| `rx` | `packets_received` | Frames read from the capture socket. |
+| `tx` | `packets_sent` | Copies sent. |
+| `matched` | `rules_matched` | Packets that matched a rule. Each packet counts one time. |
+| `not_matched` | `rules_not_matched` | UDP or ESP packets that matched no rule. |
+| `filtered` | `packets_filtered` | Packets that are not UDP or ESP, or that have a header MCR cannot parse. |
+| `rx_err` | `recv_errors` | Reads from the capture socket that failed. |
+| `tx_err` | `send_errors` | Sends that failed for a reason other than a full egress socket. |
+| `oversize` | `oversize_dropped` | Frames longer than a receive buffer (2048 bytes). MCR drops them. |
+| `default_dropped` | `rules_default_dropped` | Packets that matched a rule with no outputs. They also count in `matched`. |
+
+The capture socket has a kernel filter. The filter passes only IPv4 frames
+that the host did not send. It passes all multicast destinations, and a
+unicast destination only if a rule names it. Other frames do not count in
+`rx`.
+
+A packet with three outputs adds 1 to `matched` and 3 to `tx` when all sends
+succeed.
+
+## The `[STATS:DROP]` Line
+
+```text
+[STATS:DROP] if=eth0 t_ms=10000 fragments=15 capture=0 oversize=0 egress_full=0
+```
+
+| Field | `worker-stats` name | Meaning |
+| --- | --- | --- |
+| `fragments` | `fragments_dropped` | IPv4 fragments that MCR dropped. |
+| `capture` | `capture_dropped` | Frames the kernel dropped because the queue of the capture socket was full. |
+| `oversize` | `oversize_dropped` | The same counter as in `[STATS]`. |
+| `egress_full` | `egress_full_dropped` | Copies dropped because the send buffer of the egress socket was full. |
+
+MCR reassembles only the fragments of an ESP datagram that an ESP rule
+matches. It drops all other fragments. Thus MCR does not relay a UDP datagram
+that is larger than the MTU of the input link.
+
+Frames in `capture` did not get to the worker. They do not count in `rx`.
+
+For a Forward output, `egress_full` also counts frames that the qdisc of the
+output interface dropped. When MCR drops one copy, it still sends the other
+copies of the packet.
+
+## The `[STATS:ENCAP]` Line
+
+```text
+[STATS:ENCAP] if=eth0 t_ms=10000 encap=0 encap_mtu_drop=0 decap=0 decap_bad_shim=0
+```
+
+| Field | `worker-stats` name | Meaning |
+| --- | --- | --- |
+| `encap` | `encap_packets` | Packets that matched an encap rule. |
+| `encap_mtu_drop` | `encap_mtu_dropped` | Encap copies not sent because the wrapped packet is larger than the MTU of the output interface. |
+| `decap` | `decap_packets` | Wrapped datagrams that the worker unwrapped. |
+| `decap_bad_shim` | `decap_bad_shim` | Wrapped datagrams dropped because the wrap header or the inner packet is not valid. |
+
+These counters stay at 0 unless a client of the control socket adds encap or
+decap rules. `mcrctl` has no command for these rules.
+
+## Counters Only in `worker-stats`
+
+| Name | Meaning |
+| --- | --- |
+| `bytes_received` | Bytes of the frames in `packets_received`, without oversize frames. |
+| `bytes_sent` | Bytes sent. Republish counts payload bytes. Forward counts frame bytes. |
+| `ttl_expired_dropped` | Forward copies dropped because the TTL decreased to 0. |
+| `stats_pipe_errors` | Reports that the worker could not deliver to the supervisor. |
+| `rules_rejected` | Rules refused because the worker holds its maximum of 10000 rules. |
+| `flow_counters_evicted` | Flow counters removed because the worker holds its maximum of 100000. |
+| `egress_sockets_evicted` | Egress sockets closed because the worker holds its maximum of 10000. |
+| `esp_not_matched_logged` | ESP packets without a rule that the worker logged. The worker logs the first 10. |
+
+## Other Statistics Lines
+
+At log level `debug`, each report also has one `[FLOW_STATS]` line for each
+flow:
+
+```text
+[FLOW_STATS] 239.1.1.1:5000 packets=6129000 bytes=7845120000 pps=50000 bps=512000000
+```
+
+`mcrctl stats` returns the same flow counters, added across all workers.
+
+For Forward outputs, each report has one `[FWD_ESP]` line for each SPI,
+source and destination. `pkts` is the count for the last interval, not a
+total:
+
+```text
+[FWD_ESP] SPI=0000beef src=10.0.0.1 dst=239.1.1.1 pkts=50000
+```
+
+`SPI` is the first four bytes after the IP header. For a UDP packet, these
+bytes are the source port and the destination port.
+
+## Final Lines
+
+When a worker stops on request, it logs its totals in three lines:
+
+```text
+[STATS:Ingress FINAL] total: recv=6129022 matched=6129000 egr_sent=6129000 filtered=1 no_match=21 oversize=0 default_dropped=0 ttl_dropped=0
+[STATS:Drop FINAL] total: fragments=15 capture=0 oversize=0 egress_full=0
+[STATS:Egress FINAL] total: sent=6129000 submitted=6129000 ch_recv=6129000 errors=0 bytes=7845120000
+```
+
+These lines use other names for some counters:
+
+| Final field | Periodic field or `worker-stats` name |
+| --- | --- |
+| `recv` | `rx` |
+| `egr_sent`, `sent`, `submitted`, `ch_recv` | `tx` |
+| `no_match` | `not_matched` |
+| `ttl_dropped` | `ttl_expired_dropped` |
+| `errors` | `tx_err` |
+| `bytes` | `bytes_sent` |
+
+`submitted` and `ch_recv` are always equal to `sent`. They stay in the line
+for tools that read it.
+
+A worker that stops because of an error does not log these lines.
+
+## How to Read the Counters
 
 Read the `[STATS]` and `[STATS:DROP]` lines together.
 
-### Healthy Operation (At Capacity)
+| What you see | What it means |
+| --- | --- |
+| `rx` does not increase | No frames get to the capture socket. |
+| `not_matched` increases, `matched` does not | Packets arrive, but no rule matches them. |
+| `capture` increases | The input is faster than the worker. The kernel drops the excess and the worker relays the remaining packets. |
+| `egress_full` increases, `capture` does not | The worker keeps up with its input. One output is slower than the traffic sent to it. |
+| `tx_err` increases | Sends fail. The log has `Send error: errno=N` lines. |
+| `fragments` increases | The input has datagrams larger than the MTU of the input link. |
+| `oversize` increases | The input has frames longer than 2048 bytes. |
 
-**Scenario:** You are intentionally sending more traffic than MCR can handle.
-
-```text
-[STATS] if=eth0 ... rx=800 tx=800 matched=800 ... tx_err=0 ...
-[STATS:DROP] if=eth0 ... capture=200 ... egress_full=0
-```
-
-**Interpretation:**
-
-- **`capture > 0`**: expected when the input exceeds what the worker can relay. The kernel drops the excess in the capture socket's queue, and the worker relays the rest at its full rate.
-- **`tx_err = 0`** and **`egress_full = 0`**: every copy the worker relayed was sent.
-
-### Egress Path Failure
-
-**Scenario:** The network downstream of MCR is having problems (e.g., a saturated link, a disconnected cable).
-
-```text
-[STATS] if=eth0 ... rx=800 tx=750 matched=800 ... tx_err=0 ...
-[STATS:DROP] if=eth0 ... capture=0 ... egress_full=50
-```
-
-**Interpretation:**
-
-- **`capture = 0`, `egress_full > 0`**: the worker keeps up with its input; an output (or the network behind it) does not take what is sent to it, and copies to it are dropped. The packet's other copies still go.
-- **`tx_err > 0`**: sends that failed for another reason (no route, a refused destination). This points to a problem outside MCR, in the downstream network or the kernel's configuration.
-
-### No Matching Rules
-
-**Scenario:** MCR is running, but no traffic is being forwarded.
-
-```text
-[STATS] if=eth0 ... rx=1000 tx=0 matched=0 not_matched=1000 ...
-```
-
-**Interpretation:**
-
-- **`matched = 0` and `not_matched > 0`**: This is a configuration issue. Packets are arriving at the MCR host, but their destination multicast group and/or port do not match any of the forwarding rules you have configured.
-- **Action:** Use the `mcrctl list` command to verify your rules and compare them against the source traffic.
-
-## Log Management
-
-MCR logs to `stdout` (standard output) by default. When running via systemd, these logs are captured by `journald`.
-
-**Viewing Logs:**
-
-```bash
-journalctl -u mcrd -f
-```
-
-**Log Rotation:**
-Since `journald` handles rotation automatically, no additional configuration is required. If you redirect output to a file manually, ensure you use a tool like `logrotate` to prevent disk exhaustion.
+In normal operation `rx_err`, `tx_err`, `capture` and `egress_full` do not
+increase. [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) gives the causes and the
+fixes.

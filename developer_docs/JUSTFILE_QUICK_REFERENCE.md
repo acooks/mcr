@@ -1,152 +1,92 @@
 # Justfile Quick Reference
 
-**Updated:** 2025-12-01
+Run `just --list` to see each recipe. The file `justfile` is the source of each recipe.
 
-## TL;DR
+A recipe that needs root calls `sudo`. Do not run `just` with `sudo`.
 
-```bash
-just dev   # Fast development loop (no root needed)
-just test  # Full test suite with coverage (handles sudo internally)
-```
+## Main recipes
 
-## Main Commands
+| Recipe | Action | Root |
+| ------ | ------ | ---- |
+| `just` or `just dev` | Runs `fmt`, `clippy`, `build-release` and `test-unit`. | No |
+| `just check` | Runs `fmt`, `clippy`, `lint-docs`, `build-release` and `test-unit`. | No |
+| `just test-root` | Runs `test-integration`, then `test-topologies`. | Yes |
+| `just test` | Runs `coverage`: all tests, with a coverage report. | Yes |
 
-| Command | What It Does | Root? |
-|---------|--------------|-------|
-| `just` or `just dev` | Format, lint, build, unit tests | No |
-| `just test` | All tests with coverage report | Handled internally |
+## Code quality
 
-## Development Workflow
+| Recipe | Action |
+| ------ | ------ |
+| `just fmt` | Checks the format with `cargo fmt --all -- --check`. It does not change files. |
+| `just clippy` | Runs Clippy on all targets with the features `integration_test` and `testing`, and `-D warnings`. |
+| `just lint-docs` | Lints the Markdown files with `rumdl check --config .markdownlint.json`. |
+| `just fix-docs` | Corrects the Markdown format with `rumdl fmt`. |
 
-### Regular Development
+## Build
 
-```bash
-just dev
-```
+| Recipe | Action |
+| ------ | ------ |
+| `just build` | Debug build of all targets with the feature `integration_test`. |
+| `just build-release` | Runs `scripts/build_all.sh`: `cargo build --release --bins`. |
 
-This runs:
+## Tests
 
-1. `cargo fmt --check` - Format check
-2. `cargo clippy` - Linter
-3. Build release binaries
-4. Unit tests
+Each recipe in this table, but not `test-unit`, runs `build-release` first.
+The recipes that need root set `MCR_STATS_INTERVAL_MS=100`.
 
-No root required. Fast feedback loop.
+| Recipe | Action | Root |
+| ------ | ------ | ---- |
+| `just test-unit` | Runs `cargo test --lib --bins --features integration_test`. | No |
+| `just test-integration` | Builds the `integration` test binary and runs it with `--test-threads=1 --nocapture`. | Yes |
+| `just test-topologies` | Runs each script in `tests/topologies/`, but not `common.sh`. Stops at the first failure. | Yes |
+| `just test-topology NAME` | Runs `tests/topologies/NAME.sh`. | Yes |
+| `just test-topology-pim` | Runs `pim_neighbor.sh` and `pim_join.sh`. | Yes |
+| `just test-topology-msdp` | Runs `msdp_peer.sh` and `msdp_sa.sh`. | Yes |
+| `just test-topology-protocol` | Runs `pim_neighbor.sh`, `msdp_peer.sh`, `pim_join.sh`, `msdp_sa.sh` and `protocol_e2e.sh`. | Yes |
+| `just test-root` | Runs `test-integration`, then `test-topologies`. | Yes |
+| `just test-performance` | Runs `tests/topologies/baseline_test.sh`, the baseline throughput test. | Yes |
 
-### Full Test Suite
+Example: `just test-topology baseline_test` runs `tests/topologies/baseline_test.sh`.
 
-```bash
-just test
-```
+## Coverage
 
-This runs **everything**:
+Both recipes need `cargo-llvm-cov`. The report is `target/coverage/html/index.html`.
 
-1. Unit tests (145 tests)
-2. Integration tests (18 tests, network namespaces)
-3. All topology tests (baseline, edge cases, payload integrity, etc.)
-4. Coverage report generation
+| Recipe | Action | Root |
+| ------ | ------ | ---- |
+| `just coverage` | Builds instrumented release binaries. Runs the unit tests, the integration tests and the topology tests. Writes the report. | Yes |
+| `just coverage-quick` | Runs the library unit tests with `cargo llvm-cov --lib` and writes the report. | No |
 
-The command handles `sudo` internally - you don't need to think about privileges.
+## Security and maintenance
 
-Coverage report: `target/coverage/html/index.html`
+| Recipe | Action |
+| ------ | ------ |
+| `just audit` | Runs `cargo audit`. Installs `cargo-audit` if it is absent. |
+| `just outdated` | Runs `cargo outdated`. This needs `cargo-outdated`. |
+| `just unsafe-check` | Runs `scripts/check_unsafe.sh`. See the [Unsafe Code Policy](policies/UNSAFE_CODE_POLICY.md). |
+| `just unsafe-report` | Runs `cargo geiger` and writes `target/geiger-report.txt`. Installs `cargo-geiger` if it is absent. |
+| `just clean` | Runs `cargo clean`. |
 
-## Other Useful Commands
+## Setup
 
-### Code Quality
+| Recipe | Action | Root |
+| ------ | ------ | ---- |
+| `just setup-hooks` | Copies `scripts/pre-commit` to `.git/hooks/pre-commit`. | No |
+| `just setup-kernel` | Runs `scripts/setup_kernel_tuning.sh`, which raises the socket buffer limits. | Yes |
 
-| Command | Description |
-|---------|-------------|
-| `just fmt` | Check formatting |
-| `just clippy` | Run linter |
-| `just lint-docs` | Lint markdown files |
-| `just check` | Full quality check (format + lint + docs + build + unit tests) |
+## Capabilities
 
-### Testing
+These recipes let `mcrd` run without root.
 
-| Command | Description |
-|---------|-------------|
-| `just test-unit` | Unit tests only (fast, no root) |
-| `just test-integration` | Integration tests only (calls sudo) |
-| `just test-topologies` | Topology shell script tests (calls sudo) |
-| `just test-topology NAME` | Run specific topology test |
-| `just test-performance` | Performance benchmarks (calls sudo) |
+| Recipe | Action | Root |
+| ------ | ------ | ---- |
+| `just set-caps` | Runs `build-release`, then sets `cap_net_raw,cap_setuid,cap_setgid=eip` on `target/release/mcrd`. | Yes |
+| `just clear-caps` | Removes the capabilities from `target/release/mcrd`. | Yes |
+| `just build-with-caps` | Runs `build-release`, then `set-caps`. | Yes |
+| `just run-caps ARGS` | Runs `target/release/mcrd supervisor ARGS`. | No |
+| `just test-caps` | Runs `tests/capabilities_test.sh`. Run `set-caps` first. | No |
 
-### Coverage
+## More information
 
-| Command | Description |
-|---------|-------------|
-| `just coverage` | Full coverage (same as `just test`) |
-| `just coverage-quick` | Unit test coverage only (no root) |
-
-### Building
-
-| Command | Description |
-|---------|-------------|
-| `just build` | Debug build |
-| `just build-release` | Release build |
-
-### Security & Maintenance
-
-| Command | Description |
-|---------|-------------|
-| `just audit` | Security audit |
-| `just outdated` | Check for outdated dependencies |
-| `just unsafe-check` | Check unsafe code usage |
-| `just clean` | Clean build artifacts |
-
-### Setup
-
-| Command | Description |
-|---------|-------------|
-| `just setup-hooks` | Install git pre-commit hook |
-| `just setup-kernel` | Tune kernel for performance testing |
-
-## Typical Workflows
-
-### Daily Development
-
-```bash
-# Make changes
-just dev          # Quick feedback
-# Repeat until happy
-just test         # Full verification before commit
-git commit
-```
-
-### Before Pull Request
-
-```bash
-just test         # Runs everything with coverage
-git push
-```
-
-### Performance Testing
-
-```bash
-just test-performance
-```
-
-### After Pulling Changes
-
-```bash
-just test         # Full test suite verifies everything works
-```
-
-## FAQ
-
-**Q: Do I need to use sudo?**
-A: No. Commands that need root call `sudo` internally.
-
-**Q: How do I get coverage?**
-A: `just test` generates coverage. Report at `target/coverage/html/index.html`.
-
-**Q: What's the fastest test command?**
-A: `just test-unit` runs only unit tests (~1 second).
-
-**Q: How do I run a specific topology test?**
-A: `just test-topology baseline_test` (without `.sh` extension).
-
-## More Information
-
-- **Contributing guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- **Architecture:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md): the rules for a change.
+- [testing/PRACTICAL_TESTING_GUIDE.md](testing/PRACTICAL_TESTING_GUIDE.md): the test types and what CI runs.

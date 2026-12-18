@@ -1,70 +1,60 @@
 # ADR 001: Data Plane Buffer Management Strategy
 
-**Status:** Accepted; analysis corrected 2026-10-16 (see Correction)
-**Date:** 2025-12-03
-**Context:** Evaluation of zero-copy ingress mechanisms (PACKET_MMAP, IORING_OP_RECV_ZC) vs. current implementation.
+- **Status:** Accepted. Analysis corrected 2026-10-16 (see Correction).
+- **Date:** 2025-12-03
+- **Subject:** Zero-copy ingress (`PACKET_MMAP`, `IORING_OP_RECV_ZC`) compared with the implementation of that date.
+
+The Context, Analysis, Decision and Consequences sections record the decision of 2025-12-03. They do not describe the current code. The Correction section does.
 
 ## Context
 
-The MCR data plane currently uses `io_uring` with `AF_PACKET` sockets. Ingress packets are copied from kernel memory into userspace-managed buffers (via `BufferPool`). These buffers are then wrapped in `Arc<[u8]>` to enable zero-copy fan-out to multiple egress destinations.
+The MCR data plane uses `io_uring` with `AF_PACKET` sockets. The kernel copies each ingress packet into a userspace buffer from a `BufferPool`. The buffer is wrapped in an `Arc<[u8]>`, so that fan-out to many egress destinations needs no more copies.
 
-A proposal was made to migrate to `PACKET_MMAP` (TPACKET_V3) or `IORING_OP_RECV_ZC` to achieve true zero-copy ingress (Kernel → Userspace).
+A proposal was made to change to `PACKET_MMAP` (TPACKET_V3) or `IORING_OP_RECV_ZC`. Each gives ingress without a copy from the kernel to userspace.
 
 ## Analysis
 
-1. **Correctness of Current Implementation:**
-   - **Mechanism:** `src/worker/unified_loop.rs` correctly uses `opcode::Recv` with buffers from `src/worker/buffer_pool.rs`.
-   - **The Copy:** The kernel *does* copy packet data during the `recv` syscall. This is the only data copy in the pipeline.
-   - **Fan-Out:** Once in userspace, the `Arc<[u8]>` mechanism ensures no further copies occur regardless of the fan-out factor (1-to-N).
-   - **Safety:** The `ManagedBuffer` drop implementation ensures buffers are returned to the pool only when the last reference (`Arc`) is dropped. This safely handles the "slow egress" scenario where one output might hold onto a buffer longer than others.
+1. **The implementation is correct.**
+   - **Mechanism:** `src/worker/unified_loop.rs` uses `opcode::Recv` with buffers from `src/worker/buffer_pool.rs`.
+   - **The copy:** The kernel copies the packet data during the `recv` system call. This is the only data copy in the pipeline.
+   - **Fan-out:** In userspace, the `Arc<[u8]>` prevents more copies for each fan-out factor (1 to N).
+   - **Safety:** The drop implementation of `ManagedBuffer` returns a buffer to the pool only when the last `Arc` reference is dropped. This is safe when one slow egress holds a buffer longer than the others.
 
-2. **Complexity of Zero-Copy Alternatives:**
-   - **Buffer Lifetime Conflict:** Both `PACKET_MMAP` and `RECV_ZC` use kernel-owned ring buffers. To support fan-out, we would need to hold a "lock" or reference on a ring slot until *all* egress operations for that packet complete.
-   - **Head-of-Line (HoL) Blocking Risk:** If a single egress destination is slow/congested, it would pin the underlying kernel ring slot. If enough slots are pinned, the ingress ring fills up, causing packet drops for *all* flows, even healthy ones.
-   - **Mitigation Costs:** Solving this requires copying data out of the ring for fan-out (negating the zero-copy benefit) or implementing complex reference-counted ring allocators that fight against the kernel's ring recycling logic.
+2. **The zero-copy alternatives are complex.**
+   - **Buffer lifetime:** `PACKET_MMAP` and `RECV_ZC` use ring buffers that the kernel owns. For fan-out, the worker must hold a reference on a ring slot until all egress operations for that packet complete.
+   - **Head-of-line blocking:** One slow or congested egress destination holds its ring slot. If it holds sufficient slots, the ingress ring fills, and the kernel drops packets of all flows.
+   - **Cost of a remedy:** One remedy copies the data out of the ring for fan-out, which removes the benefit. The other is a ring allocator with reference counts, which conflicts with how the kernel recycles the ring.
 
-3. **Performance Reality:**
-   - At the target 1-10Gbps speeds, the cost of a single `memcpy` (~1400 bytes) is negligible compared to the architectural complexity of zero-copy buffer management. The current `io_uring` batching already mitigates the syscall overhead, which is the primary bottleneck.
+3. **The performance benefit is small.**
+   - At the target speeds of 1 to 10 Gbps, one `memcpy` of about 1400 bytes costs little compared with the complexity of zero-copy buffer management. The `io_uring` batching already reduces the system call overhead, which is the primary bottleneck.
 
 ## Decision
 
-**We will RETAIN the current `io_uring` + `BufferPool` implementation.**
+Keep the `io_uring` and `BufferPool` implementation.
 
-- **Reject `PACKET_MMAP`:** It relies on older APIs, requires a hybrid polling model that breaks the unified event loop, and introduces significant complexity for fan-out.
-- **Defer `IORING_OP_RECV_ZC`:** While architecturally cleaner than `PACKET_MMAP`, it suffers from the same buffer lifetime/HoL blocking issues for multicast fan-out and imposes a strict kernel requirement (Linux 6.0+).
+- **Reject `PACKET_MMAP`:** It uses older APIs. It needs a second polling model, which breaks the single event loop. It makes fan-out complex.
+- **Defer `IORING_OP_RECV_ZC`:** Its design is cleaner than `PACKET_MMAP`. But it has the same buffer lifetime and head-of-line blocking problems for multicast fan-out, and it needs Linux 6.0 or later.
 
 ## Consequences
 
-- **Benefit:** The architecture remains simple, unified, and safe from Head-of-Line blocking caused by slow consumers.
-- **Trade-off:** We accept the CPU cost of one memory copy per packet on ingress.
+- **Benefit:** The architecture stays simple and has one event loop. A slow consumer cannot cause head-of-line blocking.
+- **Cost:** Each ingress packet costs the CPU time of one memory copy.
 
 ## Correction (2026-10-16)
 
-The analysis above described code that did not exist, and its performance
-premise was never measured below saturation.
+The analysis described code that did not exist. Its performance premise was never measured below saturation.
 
-- **There was a second copy.** From 2025-11-18 the receive completion built
-  `Arc::from(&buffer[..])`: a heap allocation and a copy of every packet out
-  of the pool buffer, which went straight back to the pool. Forward and
-  encap allocated again per packet. `ManagedBuffer`'s drop never waited for
-  an egress operation.
-- **io_uring did not batch receives.** Each packet completed a single-use
-  `Recv`, and the worker re-armed one for every packet. With evenly spaced
-  arrivals each `Recv` found the socket empty and armed an internal poll
-  (`io_arm_apoll`, 37% of the worker at 100k pps). Measured against a relay
-  doing one blocking `recv()` and one `send()` per packet, the worker cost
-  1.4 to 4.1 times the CPU per packet (untraced).
+- **There was a second copy.** From 2025-11-18 the receive completion built `Arc::from(&buffer[..])`. This is a heap allocation and a copy of every packet out of the pool buffer. The pool buffer went back to the pool immediately. Forward and encap allocated again for each packet. The drop of `ManagedBuffer` never waited for an egress operation.
+- **io_uring did not batch receives.** Each packet completed a single-use `Recv`, and the worker armed a new one for every packet. With evenly spaced arrivals, each `Recv` found the socket empty and armed an internal poll (`io_arm_apoll`, 37% of the worker at 100k pps). The comparison was a relay that does one blocking `recv()` and one `send()` for each packet. The worker cost 1.4 to 4.1 times the CPU for each packet (untraced).
 
-What the data plane does now: a single-shot io_uring poll says when the
-capture socket is readable, and one non-blocking
-`recvmmsg` reads up to 64 packets into the worker's own fixed buffers. The
-kernel's copy into those buffers is the only one. Each output gets a
-non-blocking `send`/`sendmsg` straight from the buffer, with any header the
-output needs built on the stack and gathered in front. A copy whose socket
-buffer is full is dropped and counted (`egress_full_dropped`). The buffer
-pool is gone.
+The data plane now works as follows:
 
-The head-of-line argument against `PACKET_MMAP` no longer holds as stated:
-sends are synchronous, so a ring slot would be free as soon as its sends
-return. It has not been measured. At fan-out the kernel's send path (about
-1 µs per copy) costs more than the receive copy.
+- A single-shot io_uring poll reports when the capture socket is readable.
+- One non-blocking `recvmmsg` reads up to 64 packets into the fixed buffers of the worker. The kernel's copy into those buffers is the only copy.
+- Each output gets a non-blocking `send` or `sendmsg` directly from the buffer. The worker builds a header that an output needs on the stack and sends it gathered in front of the packet.
+- A copy whose socket buffer is full is dropped and counted (`egress_full_dropped`).
+- There is no buffer pool.
+
+The head-of-line argument against `PACKET_MMAP` is no longer correct as written. Sends are synchronous, so a ring slot would be free when its sends return. This has not been measured. At fan-out, the kernel send path (about 1 µs for each copy) costs more than the receive copy.
+
+For the current data plane, see [ARCHITECTURE.md](../ARCHITECTURE.md), section 4.

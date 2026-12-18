@@ -1,685 +1,559 @@
 # MCR Reference Manual
 
-This document provides the complete reference for configuring and operating MCR.
+This document lists the commands, options, configuration fields, environment variables and kernel requirements of MCR.
+
+For a first run, see the [User Guide](./GUIDE.md).
 
 ## Binaries
 
-MCR provides three binaries:
-
 | Binary | Purpose |
 | :----- | :------ |
-| `mcrd` | The daemon (supervisor + workers) |
-| `mcrctl` | Control client for managing rules at runtime |
-| `mcrgen` | Traffic generator for testing |
+| `mcrd` | The relay. `mcrd supervisor` is the supervisor, which starts the workers. |
+| `mcrctl` | The control client. It sends one command to the supervisor on the control socket. |
+| `mcrgen` | A traffic generator for tests. |
 
-## 1. Kernel Version Requirements
+## Kernel requirements
 
-MCR relies on modern Linux kernel features for high-performance packet processing. Understanding these requirements helps ensure compatibility and optimal performance.
+MCR runs on Linux. The code does not check the kernel version. The minimum kernel version is not verified.
 
-### Minimum Kernel Version
+MCR cannot relay without these kernel features:
 
-**Absolute minimum: Linux 5.6**
-**Recommended: Linux 5.10+ (LTS kernel)**
+| Feature | Use |
+| :------ | :-- |
+| io_uring with the requests `IORING_OP_POLL_ADD`, `IORING_OP_POLL_REMOVE`, `IORING_OP_TIMEOUT` and `IORING_OP_READ` | A worker waits for packets, timers and supervisor commands. |
+| `recvmmsg` | A worker reads up to 64 packets in one call. |
+| `AF_PACKET` sockets with a classic BPF socket filter | The capture socket, and the egress socket of Forward mode. |
+| `PACKET_FANOUT` in CPU mode | The kernel divides the packets of one interface between the workers of that interface. |
 
-### Feature Requirements by Kernel Version
+MCR uses these features when the kernel has them:
 
-| Kernel Version | Feature | MCR Usage | Impact if Missing |
-| :------------- | :------ | :-------- | :---------------- |
-| **5.6+** | `IORING_OP_RECV` / `IORING_OP_SEND` | Socket I/O operations in unified data plane | **MCR will not run** - core operations fail |
-| **5.1+** | `io_uring` basic support | Asynchronous I/O foundation | **MCR will not run** - io_uring unavailable |
-| **3.1+** | `PACKET_FANOUT_CPU` | Multi-worker packet distribution | Single-worker only - no multi-core scaling |
+| Feature | Use | Without the feature |
+| :------ | :-- | :------------------ |
+| `PACKET_IGNORE_OUTGOING` and `PACKET_FANOUT_FLAG_IGNORE_OUTGOING` (Linux 6.2 for the flag) | The kernel does not copy frames that the host sends to the capture socket. | The kernel copies the frames and the BPF filter drops them. |
+| `PACKET_VNET_HDR` | A worker completes a checksum that the sender left to checksum offload. | The worker logs a warning and relays such packets with an incomplete checksum. |
+| `IORING_ENTER_NO_IOWAIT` | The kernel does not count an idle worker as waiting on IO. | An idle worker shows as IO wait in the CPU and pressure statistics. |
 
-### Checking Your Kernel Version
+Use `uname -r` to show the kernel version.
 
-```bash
-# Check current kernel version
-uname -r
+## Kernel tuning
 
-# Example output:
-# 6.17.7-200.fc42.x86_64   ✅ Fully compatible (6.x)
-# 5.15.0-56-generic        ✅ Fully compatible (5.15 LTS)
-# 5.10.0-21-amd64          ✅ Recommended minimum (5.10 LTS)
-# 5.4.0-135-generic        ❌ Too old (missing IORING_OP_RECV/SEND)
-```
+MCR sets the buffer size of each relay socket. No kernel tuning is necessary when the supervisor has `CAP_NET_ADMIN`, for example when it runs as root.
 
-### Kernel Version Details
+| Socket | Size that MCR requests | Limit |
+| :----- | :--------------------- | :---- |
+| Capture socket, decap listener | 1 MB receive queue. The kernel stores 2 MB. | With `CAP_NET_ADMIN`: none. Without it: `net.core.rmem_max`. |
+| Egress socket | 212992 bytes send buffer. The kernel stores 416 KB. | `net.core.wmem_max`, if it is below 212992. |
 
-#### io_uring Socket Operations (Required)
-
-MCR's unified data plane (`src/worker/unified_loop.rs`) uses `io_uring` for zero-copy, event-driven I/O:
-
-- **`IORING_OP_RECV`** (Linux 5.6+): Receive packets from AF_PACKET sockets
-  - Used in: `src/worker/unified_loop.rs:832`
-  - `opcode::Recv::new()`
-- **`IORING_OP_SEND`** (Linux 5.6+): Send packets to UDP sockets
-  - Used in: `src/worker/unified_loop.rs:883`
-  - `opcode::Send::new()`
-
-**Why it matters:** Without these opcodes, MCR cannot perform socket I/O asynchronously and will fail at runtime.
-
-#### PACKET_FANOUT_CPU (Required for Multi-Core Scaling)
-
-MCR uses `PACKET_FANOUT_CPU` to distribute incoming packets across multiple worker processes based on CPU affinity:
-
-- **Feature**: `PACKET_FANOUT_CPU` socket option
-- **Introduced**: Linux 3.1
-- **Used in**: `src/worker/unified_loop.rs:210`
-- **Configuration**: Set via `--num-workers` flag on supervisor
-
-**How it works:**
-
-1. NIC delivers packet to CPU via RSS/RPS
-2. Kernel's `PACKET_FANOUT_CPU` delivers packet to worker bound to that CPU
-3. Worker processes packet with hot CPU cache
-
-**Why it matters:** Without `PACKET_FANOUT_CPU`, multi-worker mode will duplicate packets (each worker receives all packets), causing incorrect forwarding and statistics.
-
-### Recommended Distributions
-
-The following distributions ship with compatible kernels:
-
-| Distribution | Kernel Version | MCR Compatible? |
-| :----------- | :------------- | :-------------- |
-| **Ubuntu 22.04 LTS** | 5.15 (HWE: 6.x) | ✅ Fully compatible |
-| **Ubuntu 20.04 LTS** | 5.4 (HWE: 5.15) | ⚠️ Base kernel too old, HWE kernel OK |
-| **Debian 12 (Bookworm)** | 6.1 | ✅ Fully compatible |
-| **Debian 11 (Bullseye)** | 5.10 | ✅ Fully compatible |
-| **Fedora 40+** | 6.x | ✅ Fully compatible |
-| **RHEL 9** | 5.14 | ✅ Fully compatible |
-| **RHEL 8** | 4.18 | ❌ Too old |
-
-**Note:** Ubuntu LTS releases offer Hardware Enablement (HWE) kernels with newer versions. Use `apt install linux-generic-hwe-XX.04` to upgrade.
-
-### Upgrading Your Kernel
-
-If your kernel is too old:
+The systemd unit and the `setcap` method do not give `CAP_NET_ADMIN`. In those deployments, set `net.core.rmem_max` to 1048576 or more:
 
 ```bash
-# Ubuntu: Install HWE kernel
-sudo apt update
-sudo apt install linux-generic-hwe-$(lsb_release -rs)
-sudo reboot
-
-# Debian: Install backports kernel
-echo "deb http://deb.debian.org/debian $(lsb_release -cs)-backports main" | \
-  sudo tee /etc/apt/sources.list.d/backports.list
-sudo apt update
-sudo apt install -t $(lsb_release -cs)-backports linux-image-amd64
-sudo reboot
-
-# Fedora: Update to latest kernel (usually automatic)
-sudo dnf upgrade kernel
-sudo reboot
+sudo sysctl -w net.core.rmem_max=1048576
 ```
 
-### Testing Kernel Compatibility
+To keep the value after a restart, put it in a file in `/etc/sysctl.d/`. The default `rmem_max` is 212992 before Linux 6.18.
 
-After verifying your kernel version, test MCR:
+The default buffer sizes (`net.core.rmem_default`, `net.core.wmem_default`) have no effect on the relay sockets.
+
+`scripts/setup_kernel_tuning.sh` (`just setup-kernel`) sets the four parameters to 16 MB and 4 MB until the next restart. The relay does not need the script. The script helps `mcrgen` in performance tests, because `mcrgen` uses the default send buffer.
+
+## Fixed sizes and limits
+
+These values are constants. No option changes them.
+
+| Item | Value | When the limit is reached |
+| :--- | :---- | :------------------------ |
+| Packets in one read | 64 | The worker reads again. |
+| Receive buffer | 2048 bytes | A longer frame is dropped and counted in `oversize_dropped`. |
+| Egress send buffer | 416 KB on a 64-bit kernel | The copy is dropped and counted in `egress_full_dropped`. |
+| Rules in one worker | 10000 | The rule is refused and counted in `rules_rejected`. |
+| Flows with statistics in one worker | 100000 | The flow with the fewest packets is removed and counted in `flow_counters_evicted`. |
+| Egress sockets in one worker | 10000 | One socket is closed and counted in `egress_sockets_evicted`. |
+
+A worker drops IPv4 fragments and counts them in `fragments_dropped`. The exception is ESP: a worker puts together the fragments of an ESP packet that matches a rule.
+
+## Environment variables
+
+Set these variables in the environment of the supervisor. The workers get the same environment.
+
+| Variable | Default | Description |
+| :------- | :------ | :---------- |
+| `MCR_STATS_INTERVAL_MS` | `10000` | The time in milliseconds between the statistics reports of a worker. Use a small value, for example `100`, in tests. |
+| `MCR_PERIODIC_SYNC_SECS` | `300` | The time in seconds between the full rule synchronizations that the supervisor sends to all workers. |
+| `MCR_MULTICAST_TTL` | `1` | The TTL of Republish copies to a group. The config field `multicast_ttl` replaces this value. |
+
+The supervisor sets `MCR_STATS_PIPE_FD` for each worker. Do not set it.
+
+## `mcrd`
 
 ```bash
-# Build MCR
-./scripts/build_all.sh
-
-# Run a simple forwarding test
-sudo ./target/release/mcrd supervisor --interface lo --num-workers 1
-
-# In another terminal
-./target/release/mcrctl add \
-  --input-interface lo --input-group 239.1.1.1 --input-port 5000 \
-  --outputs 239.2.2.2:6000:lo
+mcrd [--log-json] supervisor [OPTIONS]
 ```
 
-If MCR starts without errors and accepts rules, your kernel is compatible.
-
----
-
-## 2. Kernel Tuning (Required for High Performance)
-
-For optimal performance, especially in high-throughput environments, the host system's kernel must be tuned to allow for larger network buffers.
-
-A script is provided to apply these settings. It must be run as root and is required once per system boot.
-
-```bash
-sudo ./scripts/setup_kernel_tuning.sh
-```
-
-### Manual Kernel Parameters
-
-The script sets the following `sysctl` parameters. To make them permanent, add them to `/etc/sysctl.conf`.
-
-| Parameter               | Recommended Value  | Description                                   |
-| :---------------------- | :----------------- | :-------------------------------------------- |
-| `net.core.wmem_max`     | `16777216` (16 MB) | Maximum UDP send buffer size for a socket.    |
-| `net.core.wmem_default` | `4194304` (4 MB)   | Default UDP send buffer size.                 |
-| `net.core.rmem_max`     | `16777216` (16 MB) | Maximum UDP receive buffer size for a socket. |
-| `net.core.rmem_default` | `4194304` (4 MB)   | Default UDP receive buffer size.              |
-
----
-
-## 3. Environment Variables (Advanced Tuning)
-
-These environment variables can be used to fine-tune the data plane's performance characteristics. They are intended for advanced users who are diagnosing performance issues or optimizing for specific workloads.
-
-| Variable                   | Default Value    | Description                                                              |
-| :------------------------- | :--------------- | :----------------------------------------------------------------------- |
-| `MCR_STATS_INTERVAL_MS`    | `10000` (10s)    | Stats reporting interval in milliseconds. Workers push stats to the supervisor at this interval. Set to a lower value (e.g., `100`) for more responsive stats during debugging. |
-
-**Note:** The number of data plane workers is configured via the `--num-workers` flag on the supervisor command, not via an environment variable.
-
-Buffer sizes are fixed, not tuned: each worker reads into 64 receive buffers of 2048 bytes (a longer frame is dropped and counted as `oversize`), and every egress socket gets a 416 KB send buffer (on a 64-bit kernel), past which copies to that output are dropped and counted as `egress_full`.
-
----
-
-## 4. `mcrd` - The Daemon
-
-Start the MCR daemon:
-
-```bash
-sudo mcrd supervisor [OPTIONS]
-```
-
-### Options
+### Supervisor options
 
 | Option | Default | Description |
 | :----- | :------ | :---------- |
-| `--config <PATH>` | None | Load rules from JSON5 configuration file at startup |
-| `--num-workers <N>` | Number of CPU cores | Number of worker processes to spawn |
-| `--interface <NAME>` | `lo` | Network interface for PACKET_FANOUT_CPU |
-| `--control-socket-path <PATH>` | `/tmp/mcrd_control.sock` | Unix socket for mcrctl connections |
-
-### Examples
+| `--config <PATH>` | None | Load a JSON5 [configuration file](#configuration-file) at startup. The supervisor stops if the file is not valid. |
+| `--control-socket-path <PATH>` | `/tmp/mcrd_control.sock` | The path of the control socket. |
+| `--num-workers <N>` | Number of CPUs | The number of workers for each interface that the configuration file names. |
+| `--interface <NAME>` | `lo` | Accepted, but it has no effect. Workers start for the interfaces that rules name. |
+| `--log-json` | Off | Write log lines to stderr as JSON. |
 
 ```bash
-# Basic start with defaults
+# Start with no rules
 sudo mcrd supervisor
 
-# With configuration file
-sudo mcrd supervisor --config /etc/mcr/rules.json5
-
-# Custom worker count and interface
-sudo mcrd supervisor --interface eth0 --num-workers 4
+# Start with a configuration file and two workers for each interface
+sudo mcrd supervisor --config /etc/mcr/rules.json5 --num-workers 2
 ```
 
-All forwarding rules are managed at runtime via `mcrctl`.
+`mcrd worker` is the command that the supervisor uses to start a worker. Do not run it.
 
-### Running Without Root (Linux Capabilities)
+### Workers
 
-MCR can run without root by using Linux capabilities. This is the recommended
-approach for production deployments.
+At startup, the supervisor starts workers for each interface that the configuration file names. At runtime, it starts workers for the input interface of a new rule, if that interface has no worker.
 
-#### Required Capabilities
+| Interface | Number of workers | CPU pinning |
+| :-------- | :---------------- | :---------- |
+| Has a `pinning` entry | One for each core in the entry | Each worker is pinned to its core. |
+| Named in the startup configuration file, no `pinning` entry | `--num-workers` | None. The scheduler places the workers. |
+| First named by a rule that is added at runtime, no `pinning` entry | 1 | None. |
 
-| Capability | Purpose |
-| :--------- | :------ |
-| `CAP_NET_RAW` | Create AF_PACKET sockets |
-| `CAP_SETUID` | Drop privileges to nobody |
-| `CAP_SETGID` | Drop privileges to nobody |
+### Signals and privileges
 
-#### Option 1: File Capabilities (setcap)
+On `SIGTERM` or `SIGINT`, the supervisor stops the workers and then stops. It waits a maximum of 10 seconds for the workers.
+
+The supervisor needs `CAP_NET_RAW`, `CAP_SETUID` and `CAP_SETGID`, or root. See [Security](./SECURITY.md) for the privilege model and the [User Guide](./GUIDE.md) for deployment.
+
+## `mcrctl`
 
 ```bash
-# One-time setup (requires root)
-sudo setcap 'cap_net_raw,cap_setuid,cap_setgid=eip' /usr/local/bin/mcrd
-
-# Verify
-getcap /usr/local/bin/mcrd
-
-# Run without sudo
-mcrd supervisor --config /etc/mcr/rules.json5
+mcrctl [--socket-path <PATH>] <COMMAND>
 ```
 
-**Note:** Capabilities are stored in filesystem extended attributes and must be
-re-applied after each binary update.
+`--socket-path` is the path of the control socket. The default is `/tmp/mcrd_control.sock`. The systemd unit in `packaging/systemd/mcrd.service` uses `/run/mcr/mcrd.sock`.
 
-#### Option 2: Systemd (Recommended for Production)
+`mcrctl` prints the response of the supervisor as JSON.
 
-Use the provided systemd service file which grants capabilities at runtime:
+| Command | Description |
+| :------ | :---------- |
+| `add` | Add a rule. |
+| `remove` | Remove a rule. |
+| `list`, `list-rules` | Show all rules. The two commands are the same. |
+| `stats` | Show the statistics of each flow. |
+| `worker-stats` | Show the packet counters of each worker. |
+| `list-workers` | Show the workers. |
+| `ping` | Do a health check. The response is `pong`. |
+| `version` | Show the version of the control protocol (`protocol_version`). |
+| `log-level` | Show or set log levels. |
+| `config` | Show, load, save or check a configuration. |
+| `pim`, `igmp`, `msdp`, `mroute`, `subscribe` | Protocol commands. |
 
-```bash
-sudo systemctl enable --now mcrd
-```
-
-See `packaging/systemd/mcrd.service` for details.
-
----
-
-## 5. `mcrctl` - Control Client
-
-The control client manages the MCR daemon at runtime.
-
-### 5.1. Add a Forwarding Rule
+### Add a rule
 
 ```bash
 mcrctl add \
-    --input-interface <iface> \
-    --input-group <ip> \
+    --input-interface <interface> \
+    --input-group <address> \
     --input-port <port> \
-    --outputs <group>:<port>:<interface>[,...]
+    --outputs <group>:<port>:<interface>[,...] \
+    [--name <name>] [--rule-id <id>] [--input-source <address>] \
+    [--egress republish|forward] [--ttl-policy decrement|preserve|reset:<N>]
 ```
 
-**Architecture Note (Egress Modes):**
-MCR supports two egress modes, configured per-rule:
+| Option | Default | Description |
+| :----- | :------ | :---------- |
+| `--input-interface` | Required | The interface where the packets arrive. |
+| `--input-group` | Required | The destination address of the packets to relay. |
+| `--input-port` | Required | The destination UDP port of the packets to relay. It cannot be 0. |
+| `--outputs` | None | One or more outputs, each `group:port:interface`, with commas between them. |
+| `--name` | None | A name for the rule. `mcrctl remove --name` uses it. |
+| `--rule-id` | Calculated | An ID for the rule. See [Rule IDs](#rule-ids). |
+| `--input-source` | None | Relay only packets from this source address. |
+| `--egress` | `republish` | The egress mode: `republish` or `forward`. See [Egress modes](#egress-modes). |
+| `--ttl-policy` | `decrement` | The TTL policy of Forward mode: `decrement`, `preserve` or `reset:<N>`. |
 
-1. **Republish (default):** MCR extracts the payload from the captured packet and sends a *new* UDP datagram using a standard `AF_INET` socket. The source IP is the relay node's own address. The Linux kernel handles all routing, ARP, and fragmentation. This mode is compatible with any output interface the kernel supports, including **VPN tunnels (WireGuard, OpenVPN)**, **VLANs**, and **unicast destinations**.
+The input group and the output groups can be multicast or unicast addresses.
 
-2. **Forward:** MCR sends the original IP packet (header and payload) verbatim using a raw `IP_HDRINCL` socket, preserving the original source IP address. This mode is used for **transit relay** — intermediate MCR nodes that pass traffic through without rewriting the source identity — and for non-UDP IP protocols like **ESP (IPsec)**. See [Egress Modes](#59-egress-modes) for details.
+These conditions apply:
 
-**Arguments:**
-
-| Argument | Description |
-| :------- | :---------- |
-| `--input-interface` | Network interface for input (e.g., `eth0`) |
-| `--input-group` | Input multicast group IP |
-| `--input-port` | Input UDP port |
-| `--outputs` | Output specs: `group:port:interface` (comma-separated for fan-out) |
-| `--rule-id` | (Optional) Custom rule ID |
-
-**Constraints:**
-
-- Input and output interfaces must be different (self-loops rejected)
-- Loopback (`lo`) is allowed but not recommended for production
-
-**Examples:**
+- An output interface cannot be the input interface. The supervisor refuses such a rule.
+- A group cannot be in 224.0.0.0/24 (the Local Network Control Block, RFC 5771). The supervisor refuses such a rule.
+- An interface name has a maximum of 15 characters.
+- A rule without outputs drops the packets that it matches and counts them in `rules_default_dropped`.
+- A rule with `--input-source` has priority over a rule without it for the same group and port.
+- `mcrctl add` makes UDP rules only. For an ESP rule, use the configuration file.
+- The capture socket does not receive frames that the host sends on the input interface.
+- The supervisor accepts the loopback interface (`lo`) and logs a warning. Use it only for local tests.
 
 ```bash
-# Forward from eth0 to eth1
+# One output
 mcrctl add --input-interface eth0 --input-group 239.1.1.1 \
     --input-port 5000 --outputs 239.2.2.2:6000:eth1
 
-# Fan-out to multiple destinations
-mcrctl add --input-interface eth0 --input-group 239.1.1.1 \
-    --input-port 5000 --outputs 239.2.2.2:6000:eth1,239.3.3.3:7000:eth2
+# Three copies: two groups and one unicast address
+mcrctl add --name video --input-interface eth0 --input-group 239.1.1.1 \
+    --input-port 5000 --outputs 239.2.2.2:6000:eth1,239.3.3.3:7000:eth2,10.0.0.100:6000:eth1
 
-# With custom rule ID
-mcrctl add --rule-id my-stream --input-interface eth0 \
-    --input-group 239.1.1.1 --input-port 5000 --outputs 239.2.2.2:6000:eth1
-```
-
-#### Flexible Address Support (Unicast & VPNs)
-
-MCR supports any combination of unicast and multicast addresses for both input and output:
-
-| Scenario | Input | Output | Use Case |
-| :------- | :---- | :----- | :------- |
-| Standard relay | Multicast | Multicast | Bridge multicast across network segments |
-| Multicast-to-unicast | Multicast | Unicast | Deliver to legacy systems or cloud VPCs |
-| Unicast-to-multicast | Unicast | Multicast | Inject from unicast tunnel into multicast |
-| Unicast-to-unicast | Unicast | Unicast | General packet forwarding / UDP Tunnel |
-
-**Multicast-to-Unicast (VPN Injection) Example:**
-
-```bash
-# Relay multicast stream into a WireGuard tunnel (wg0)
-# The kernel handles the encryption and routing to the peer (10.100.0.2).
-mcrctl add --input-interface eth0 --input-group 239.1.1.1 \
-    --input-port 5000 --outputs 10.100.0.2:6000:wg0
-```
-
-**Unicast-to-Multicast (VPN Exit) Example:**
-
-```bash
-# Receive unicast from tunnel and re-inject to multicast
+# Unicast input, group output
 mcrctl add --input-interface eth0 --input-group 10.0.0.50 \
     --input-port 5000 --outputs 239.1.1.1:5000:eth1
+
+# Forward mode for one source
+mcrctl add --input-interface eth0 --input-group 239.1.1.1 --input-port 5001 \
+    --input-source 10.1.0.1 --outputs 239.1.1.1:5001:eth1 --egress forward
 ```
 
-**Hybrid Fan-Out:**
+### Rule IDs
+
+Each rule has an ID. Without `--rule-id`, the supervisor calculates the ID from the input: interface, group, port, protocol and source. The calculated ID is 16 hexadecimal characters. The same input always gives the same ID, thus a second rule for the same input replaces the first rule.
+
+### Remove a rule
 
 ```bash
-# Fan-out to both multicast group and specific unicast host
-mcrctl add --input-interface eth0 --input-group 239.1.1.1 \
-    --input-port 5000 --outputs 239.2.2.2:6000:eth1,10.0.0.100:6000:eth1
-```
-
-This flexibility enables complete multicast tunneling chains:
-
-```text
-[Network A]              [Routed Network]           [Network B]
-Multicast 239.x  ──→  Unicast tunnel  ──→  Multicast 239.x
-    (MCR #1)             (IP routing)          (MCR #2)
-```
-
-### 5.2. Rule IDs
-
-Every rule has a unique ID for management.
-
-**Auto-generated (default):** A stable hash computed from (interface, group, port). The same input always produces the same ID, making rules stable across config reloads.
-
-**Custom:** Use `--rule-id my-name` for predictable management in scripts.
-
-```bash
-# Find rule IDs
-mcrctl list
-
-# Remove by ID
 mcrctl remove --rule-id <id>
+mcrctl remove --name <name>
 ```
 
-### 5.3. Other Commands
+Use one of the two options. The command succeeds when the rule is not there.
 
-```bash
-mcrctl list              # List all rules
-mcrctl list-workers      # List worker processes
-mcrctl stats             # Get forwarding statistics
-mcrctl worker-stats      # Get each worker's packet counters
-mcrctl ping              # Health check
-mcrctl remove --rule-id <id>  # Remove a rule
-```
-
-### 5.4. Statistics
+### Statistics
 
 ```bash
 mcrctl stats
+mcrctl worker-stats
 ```
 
-Returns JSON with per-flow metrics: `packets_relayed`, `bytes_relayed`, `packets_per_second`, `bits_per_second`.
+Each worker sends a report to the supervisor at the interval `MCR_STATS_INTERVAL_MS` while its counters change. The two commands show the data of the latest reports.
 
-Statistics are aggregated across all workers and reported every 10,000 packets.
+`stats` gives one row for each flow. A flow is one input interface, source address, group and port. The supervisor adds the values of all workers.
 
-A flow appears in `stats` only once a packet of it has been relayed, so an empty result cannot tell "nothing arrived" from "arrived and dropped". `mcrctl worker-stats` returns each worker's counters as of its latest report: `packets_received`, `rules_matched`, `rules_not_matched`, `packets_filtered`, `fragments_dropped`, `rules_default_dropped`, `ttl_expired_dropped`, `capture_dropped`, `oversize_dropped`, `egress_full_dropped`, the error counters and the encap/decap set. A worker that has not reported yet has no row.
+| Field | Description |
+| :---- | :---------- |
+| `input_interface` | The interface where the flow arrives. |
+| `input_source` | The source address of the flow. |
+| `input_group`, `input_port` | The destination address and UDP port. The port is 0 for ESP. |
+| `input_protocol` | The IP protocol number: 17 for UDP, 50 for ESP. |
+| `packets_relayed`, `bytes_relayed` | The packets that matched a rule with outputs, and their bytes. A packet with three copies counts one time. |
+| `packets_per_second`, `bits_per_second` | The rates in the latest report interval. |
 
-### 5.5. Log Levels
+A flow has a row only after one of its packets matches a rule with outputs. Thus an empty result does not show whether packets arrived. Use `worker-stats` to find out.
+
+`worker-stats` gives one row for each worker that has sent a report. A row has `pid`, `interface` and `counters`.
+
+| Counter | Description |
+| :------ | :---------- |
+| `packets_received`, `bytes_received` | Frames that the worker read from the capture socket. |
+| `packets_sent`, `bytes_sent` | Copies that the worker sent. |
+| `rules_matched` | Packets that matched a rule. |
+| `rules_not_matched` | UDP and ESP packets that matched no rule. |
+| `packets_filtered` | Frames that are not IPv4 UDP or ESP packets. |
+| `fragments_dropped` | IPv4 fragments that the worker dropped. |
+| `rules_default_dropped` | Packets that matched a rule without outputs. |
+| `ttl_expired_dropped` | Forward copies that the `decrement` TTL policy dropped. |
+| `capture_dropped` | Frames that the kernel dropped because the queue of the capture socket was full. |
+| `oversize_dropped` | Frames longer than the receive buffer. |
+| `egress_full_dropped` | Copies dropped because the send buffer was full or, in Forward mode, the qdisc dropped the frame. |
+| `recv_errors`, `send_errors` | Reads and copies that failed for other causes. |
+| `stats_pipe_errors` | Reports that did not get to the supervisor. |
+| `rules_rejected`, `flow_counters_evicted`, `egress_sockets_evicted` | See [Fixed sizes and limits](#fixed-sizes-and-limits). |
+| `esp_not_matched_logged` | ESP packets without a rule that the worker logged. The maximum is 10. |
+| `encap_packets`, `encap_mtu_dropped`, `decap_packets`, `decap_bad_shim` | See [Encapsulation and decapsulation rules](#encapsulation-and-decapsulation-rules). |
+
+The workers also write these counters to the log. The [Operational Guide](./OPERATIONAL_GUIDE.md) tells you how to read the log lines.
+
+### Workers and health
+
+`mcrctl list-workers` shows `pid`, `worker_type`, `core_id`, `interface` and `status` for each worker. The status is `Running` or `Restarting`.
+
+`mcrctl ping` gets `pong` from the supervisor. The supervisor also sends a ping to each worker.
+
+### Log levels
 
 ```bash
-mcrctl log-level get                              # Show current levels
-mcrctl log-level set --global info                # Set global level
-mcrctl log-level set --facility DataPlane --level debug  # Per-facility
+mcrctl log-level get
+mcrctl log-level set --global <LEVEL>
+mcrctl log-level set --facility <FACILITY> --level <LEVEL>
 ```
 
-**Severity Levels** (from most to least severe):
-`emergency`, `alert`, `critical`, `error`, `warning`, `notice`, `info`, `debug`, `trace`
+The levels are `emergency`, `alert`, `critical`, `error`, `warning`, `notice`, `info` and `debug`, from most severe to least severe. The default global level is `info`. `mcrctl` does not accept `trace`.
 
-**Log Level Propagation**: When you change log levels via `mcrctl`, the changes are automatically propagated to all data plane workers. This allows runtime debugging without restarting the service.
+A facility level replaces the global level for that facility. The supervisor sends each change to its workers. No restart is necessary.
 
-**Logging Facilities**:
+Facility names are case-sensitive.
 
-| Facility | Description |
-|----------|-------------|
-| `Supervisor` | Supervisor core logic, worker lifecycle management |
-| `RuleDispatch` | Rule distribution to workers |
-| `ControlSocket` | Unix domain socket control interface |
-| `DataPlane` | Data plane coordinator/integration |
-| `Ingress` | AF_PACKET receive, packet parsing |
-| `Egress` | UDP transmit via io_uring |
-| `BufferPool` | Buffer allocation/deallocation |
-| `PacketParser` | Packet header parsing |
-| `Stats` | Metrics and monitoring |
-| `Security` | Capabilities, privilege drop, FD passing |
-| `Network` | Socket operations, interface queries |
-| `Test` | Test harness and fixtures |
+| Facility | Log lines |
+| :------- | :-------- |
+| `Supervisor` | The supervisor: workers, rules, control socket and protocols. |
+| `DataPlane` | A worker: startup, rules, statistics and errors. |
+| `Egress` | A worker: egress sockets and Forward output. |
+| `RuleDispatch`, `ControlSocket`, `Ingress`, `BufferPool`, `PacketParser`, `Stats`, `Security`, `Network`, `Test` | None. `mcrctl` accepts the name, but no log line uses it. |
 
-### 5.6. Configuration Management
+### Configuration commands
 
-MCR supports JSON5 configuration files for persistent rule sets.
+| Command | Description |
+| :------ | :---------- |
+| `mcrctl config show` | Show the running configuration: the startup configuration with the current rules. |
+| `mcrctl config control-plane` | Show `rpf_provider`, `external_neighbors_enabled` and `event_buffer_size`. |
+| `mcrctl config check --file <FILE>` | Check a file. It is not loaded. |
+| `mcrctl config load --file <FILE> [--replace]` | Load the rules of a file. |
+| `mcrctl config save [--file <FILE>]` | Write the current rules to a file. |
 
-```bash
-mcrctl config show              # Show running config as JSON5
-mcrctl config save <file>       # Save running config to file
-mcrctl config load <file>       # Load rules from file (merges with running)
-mcrctl config check <file>      # Validate file without loading
-```
+`config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It sends the rules to the workers that run, and it does not start a worker for a new input interface.
 
-**Example JSON5 configuration:**
+`config save` without `--file` writes to the file that `--config` named. It writes only the rules. Thus the `pinning`, `multicast_ttl`, `pim`, `igmp`, `msdp` and `control_plane` sections of that file are lost.
+
+`mcrctl` reads the file for `check` and `load`. The supervisor writes the file for `save`.
+
+### Protocol commands
+
+These commands show and change IGMP, PIM-SM and MSDP state. [Protocol Capabilities](./PROTOCOL_CAPABILITIES.md) describes the protocols.
+
+| Command | Description |
+| :------ | :---------- |
+| `mcrctl mroute` | Show the multicast routing table: source (empty for (\*,G)), group, input interface, output interfaces, entry type and age. |
+| `mcrctl igmp groups` | Show group membership: interface, group, time to expiry, last reporter and querier state. |
+| `mcrctl igmp enable-querier --interface <NAME>` | Start the IGMP querier on an interface. |
+| `mcrctl igmp disable-querier --interface <NAME>` | Stop the IGMP querier on an interface. |
+| `mcrctl pim neighbors` | Show PIM neighbors: interface, address, DR priority, DR state, time to expiry, generation ID and source. |
+| `mcrctl pim enable --interface <NAME> [--dr-priority <N>]` | Start PIM on an interface. The default DR priority is 1. |
+| `mcrctl pim disable --interface <NAME>` | Stop PIM on an interface. |
+| `mcrctl pim set-rp --group <PREFIX> --rp <ADDRESS>` | Set a static RP for a group or prefix, for example `239.0.0.0/8`. |
+| `mcrctl pim set-rp-address --address <ADDRESS>` | Make this router an RP. This starts MSDP SA origination. |
+| `mcrctl pim add-neighbor --address <ADDRESS> --interface <NAME> [--priority <N>] [--tag <TAG>]` | Add an external PIM neighbor. |
+| `mcrctl pim remove-neighbor --address <ADDRESS> --interface <NAME>` | Remove an external PIM neighbor. |
+| `mcrctl pim external-neighbors` | Show the external PIM neighbors. |
+| `mcrctl pim clear-neighbors [--interface <NAME>]` | Remove all external PIM neighbors, or those of one interface. |
+| `mcrctl pim set-rpf --provider <PROVIDER>` | Set the RPF provider: `disabled`, `static`, or the path of an external socket. |
+| `mcrctl pim get-rpf` | Show the RPF provider. |
+| `mcrctl pim query-rpf --source <ADDRESS>` | Show the RPF result for a source. |
+| `mcrctl pim add-rpf-route --source <ADDRESS> --interface <NAME> [--neighbor <ADDRESS>] [--metric <N>]` | Add a static RPF route. |
+| `mcrctl pim remove-rpf-route --source <ADDRESS>` | Remove a static RPF route. |
+| `mcrctl pim list-rpf-routes` | Show the static RPF routes. |
+| `mcrctl pim clear-rpf-routes` | Remove all static RPF routes. |
+| `mcrctl msdp peers` | Show the MSDP peers. |
+| `mcrctl msdp sa-cache` | Show the MSDP SA cache. |
+| `mcrctl msdp add-peer --address <ADDRESS> [--description <TEXT>] [--mesh-group <NAME>] [--default-peer]` | Add an MSDP peer. |
+| `mcrctl msdp remove-peer --address <ADDRESS>` | Remove an MSDP peer. |
+| `mcrctl msdp clear-sa-cache` | Remove all entries of the MSDP SA cache. |
+| `mcrctl subscribe [--events <LIST>]` | Print protocol events until you stop the command. |
+
+The event types of `subscribe` are `igmp`, `pim-neighbor`, `pim-route` and `msdp`, with commas between them. The default is all four.
+
+## Configuration file
+
+The configuration file is JSON5: comments and trailing commas are permitted. The supervisor reads it at startup (`--config`).
 
 ```json5
 {
-  // MCR configuration
   rules: [
     {
-      name: "video-feed",  // Optional human-friendly name
+      name: "video-feed",
       input: { interface: "eth0", group: "239.1.1.1", port: 5000 },
       outputs: [
-        { group: "239.2.2.2", port: 6000, interface: "eth1" }
+        { group: "239.2.2.2", port: 6000, interface: "eth1" },
+        { group: "10.0.0.100", port: 6000, interface: "eth2", ttl: 8 }
       ]
     },
     {
-      name: "audio-feed",
+      name: "transit",
       input: { interface: "eth0", group: "239.1.1.2", port: 5001 },
-      outputs: [
-        { group: "239.2.2.3", port: 6001, interface: "eth1" },
-        { group: "239.2.2.4", port: 6002, interface: "eth2" }  // Fan-out
-      ]
-    },
-    {
-      name: "legacy-unicast",  // Multicast-to-unicast conversion
-      input: { interface: "eth0", group: "239.1.1.3", port: 5002 },
-      outputs: [
-        { group: "10.0.0.100", port: 6003, interface: "eth1" }  // Unicast output
-      ]
-    },
-    {
-      name: "tunnel-endpoint",  // Unicast-to-multicast (tunnel receiver)
-      input: { interface: "eth1", group: "10.0.0.50", port: 5002 },  // Unicast input
-      outputs: [
-        { group: "239.1.1.3", port: 5002, interface: "eth0" }  // Re-inject to multicast
-      ]
-    }
-  ],
-
-  // Optional: Pin workers to specific CPU cores per interface
-  pinning: {
-    "eth0": [0, 1, 2, 3],  // 4 workers on cores 0-3
-    "eth1": [4, 5]         // 2 workers on cores 4-5
-  }
-}
-```
-
-**Configuration fields:**
-
-| Field | Required | Description |
-| :---- | :------- | :---------- |
-| `rules` | Yes | Array of forwarding rules |
-| `rules[].name` | No | Human-friendly name for the rule (for display and `RemoveRuleByName`) |
-| `rules[].input` | Yes | Input specification: `interface`, `group`, `port` |
-| `rules[].input.protocol` | No | IP protocol: omit for UDP (default), `"esp"` for ESP/IPsec |
-| `rules[].outputs` | Yes | Array of output destinations |
-| `rules[].egress` | No | Egress mode: `"republish"` (default) or `"forward"`. See [Egress Modes](#59-egress-modes) |
-| `rules[].ttl_policy` | No | TTL handling for Forward mode: `"decrement"` (default), `"preserve"`, or `{ "reset": N }` |
-| `pinning` | No | Map of interface name to CPU core list |
-
-**Note:** The `pinning` configuration controls how many workers spawn per interface and pins each one to its listed core. Workers for an interface without an entry, including every interface first named by a rule added at runtime, are not pinned: the scheduler places them. If not specified, workers use the `--num-workers` default.
-
-### 5.7. Protocol Commands (PIM/IGMP)
-
-When PIM or IGMP protocols are enabled in the configuration, additional commands are available for viewing protocol state.
-
-#### View PIM Neighbors
-
-```bash
-mcrctl pim neighbors
-```
-
-Returns the PIM neighbor table with:
-
-- Interface where neighbor was discovered
-- Neighbor's IP address
-- DR priority and whether the neighbor is the DR
-- Time until neighbor expires
-- Generation ID
-
-#### View IGMP Group Membership
-
-```bash
-mcrctl igmp groups
-```
-
-Returns IGMP group membership information:
-
-- Interface where membership was learned
-- Multicast group address
-- Time until membership expires
-- Last reporter's IP address
-- Whether we are the querier on this interface
-
-#### View Multicast Routing Table
-
-```bash
-mcrctl mroute
-```
-
-Returns the complete multicast routing table, including:
-
-- Static rules (from config/CLI)
-- PIM (*,G) shared tree entries
-- PIM (S,G) shortest-path tree entries
-
-Each entry shows:
-
-- Source IP (or `*` for (*,G) entries)
-- Multicast group
-- Input interface
-- Output interfaces
-- Entry type (static, *G, SG)
-- Age in seconds
-
-### 5.8. Protocol Configuration
-
-MCR supports optional PIM-SM and IGMP protocols. Add these sections to your JSON5 configuration:
-
-```json5
-{
-  rules: [...],  // Static forwarding rules
-
-  // PIM-SM configuration (optional)
-  pim: {
-    enabled: true,
-    router_id: "10.0.0.1",              // Our router ID
-    interfaces: [
-      { name: "eth0", dr_priority: 100 },
-      { name: "eth1", dr_priority: 50 }
-    ],
-    static_rp: [
-      { group: "239.0.0.0/8", rp: "10.0.0.1" }
-    ],
-    rp_address: "10.0.0.1"              // We are the RP (optional)
-  },
-
-  // IGMP querier configuration (optional)
-  igmp: {
-    querier_interfaces: ["eth0", "eth1"],
-    query_interval: 125,                 // Seconds between queries
-    robustness: 2                        // Robustness variable
-  }
-}
-```
-
-**PIM Configuration Fields:**
-
-| Field | Required | Description |
-| :---- | :------- | :---------- |
-| `enabled` | Yes | Enable/disable PIM-SM |
-| `router_id` | Yes | IPv4 address used as router identifier |
-| `interfaces` | Yes | List of PIM-enabled interfaces with DR priority |
-| `static_rp` | No | Static RP mappings (group prefix → RP address) |
-| `rp_address` | No | Our RP address (if this router is an RP) |
-
-**IGMP Configuration Fields:**
-
-| Field | Required | Description |
-| :---- | :------- | :---------- |
-| `querier_interfaces` | Yes | Interfaces where we act as IGMP querier |
-| `query_interval` | No | Seconds between General Queries (default: 125) |
-| `robustness` | No | Robustness variable for timer calculations (default: 2) |
-
-### 5.9. Egress Modes
-
-MCR supports two egress strategies, configured per-rule. The default (`republish`) is appropriate for most deployments. The `forward` mode enables transit relay and non-UDP protocol support.
-
-#### Republish (Default)
-
-MCR extracts the payload from the captured packet, creates a new UDP datagram, and sends it from the relay node's own IP address. This is the standard behavior for endpoint relay.
-
-```text
-Source (10.1.0.1) → [MCR republish] → Receiver sees traffic from MCR's IP
-```
-
-#### Forward
-
-MCR sends the original IP packet verbatim, preserving the original source IP address. This is used when MCR acts as a **transit node** in a chain of relays, or when forwarding non-UDP IP protocols (such as ESP).
-
-```text
-Source (10.1.0.1) → [MCR₁ forward] → [MCR₂ forward] → Receiver sees traffic from 10.1.0.1
-```
-
-**When to use Forward mode:**
-
-- **Transit relay chains:** Intermediate MCR nodes that pass traffic through to downstream MCR nodes using per-source (`input_source`) rules. Without Forward mode, each hop rewrites the source IP, breaking downstream source-based matching.
-- **ESP (IPsec) transport:** Multicast traffic carrying ESP payloads (IP protocol 50) instead of UDP. ESP has no UDP layer, so the standard `SOCK_DGRAM` republish path cannot be used.
-- **Ring/redundant topologies:** Topologies where the same traffic may traverse multiple MCR nodes and downstream nodes need to identify the original sender.
-
-#### TTL Policy (Forward Mode Only)
-
-When using Forward mode, TTL is decremented by default (standard router behavior). The `ttl_policy` field controls TTL handling:
-
-| Policy | Behavior | Use Case |
-| :----- | :------- | :------- |
-| `decrement` | TTL is decremented by 1; packets with TTL=0 are dropped | Standard router behavior. **Recommended default** for loop protection in ring topologies. |
-| `preserve` | TTL is passed through unchanged | Transparent relay where TTL management is handled elsewhere |
-| `reset` | TTL is set to a configured value (e.g., `{ reset: 64 }`) | Known topology depth where predictable TTL at receivers is needed |
-
-**Note:** In Republish mode, TTL is controlled by the per-output `ttl` field (default: 1) and `ttl_policy` is ignored.
-
-#### Configuration Example
-
-```json5
-{
-  rules: [
-    // Endpoint rule: standard republish (default)
-    {
-      name: "endpoint-feed",
-      input: { interface: "eth0", group: "239.1.1.1", port: 5000 },
-      outputs: [
-        { interface: "eth1", group: "239.1.1.1", port: 5000 }
-      ]
-      // egress defaults to "republish"
-    },
-
-    // Transit relay rule: preserve original source IP
-    {
-      name: "transit-east",
-      input: { interface: "eth0", group: "239.1.1.1", port: 5001 },
-      outputs: [
-        { interface: "eth1", group: "239.1.1.1", port: 5001 }
-      ],
+      outputs: [{ group: "239.1.1.2", port: 5001, interface: "eth1" }],
       egress: "forward",
-      ttl_policy: "decrement"
+      ttl_policy: { reset: 16 }
     },
-
-    // ESP forwarding: non-UDP protocol requires forward mode
     {
-      name: "ipsec-relay",
+      name: "esp",
       input: { interface: "eth0", group: "239.10.0.1", port: 0, protocol: "esp" },
-      outputs: [
-        { interface: "eth1", group: "239.10.0.1", port: 0 }
-      ],
+      outputs: [{ group: "239.10.0.1", port: 5000, interface: "eth1" }],
       egress: "forward"
     }
-  ]
+  ],
+  pinning: { eth0: [0, 1] },
+  multicast_ttl: 4
 }
 ```
 
-#### Constraints
+All top-level fields are optional. MCR ignores a field name that it does not know.
 
-- **Forward mode + `source_ip` output override:** Rejected. In Forward mode, the source IP comes from the original packet's IP header. An explicit `source_ip` override on the output is contradictory and will be rejected at rule-add time.
-- **Forward mode + `ttl` output override:** The per-output `ttl` field is ignored in Forward mode. Use `ttl_policy` instead.
-- **MTU consistency:** Forward mode bypasses kernel fragmentation. The operator must ensure the egress interface MTU is large enough for the forwarded packets. If the IP packet exceeds the egress MTU, the send will fail.
+| Field | Default | Description |
+| :---- | :------ | :---------- |
+| `rules` | Empty | The list of rules. |
+| `rules[].name` | None | A name for the rule. |
+| `rules[].input.interface` | Required | The interface where the packets arrive. |
+| `rules[].input.group` | Required | The destination address of the packets to relay. |
+| `rules[].input.port` | Required | The destination UDP port. Use 0 for an ESP rule. |
+| `rules[].input.protocol` | UDP | Set `"esp"` for ESP (IP protocol 50). Other values give UDP. |
+| `rules[].outputs` | Required | The list of outputs. It can be empty. |
+| `rules[].outputs[].group` | Required | The destination address of the copy. Forward mode does not use it. |
+| `rules[].outputs[].port` | Required | The destination UDP port of the copy. It cannot be 0. Forward mode and ESP rules do not use it. |
+| `rules[].outputs[].interface` | Required | The interface that sends the copy. |
+| `rules[].outputs[].ttl` | `multicast_ttl` | The TTL of a Republish copy to a group. |
+| `rules[].egress` | `"republish"` | The egress mode: `"republish"` or `"forward"`. See [Egress modes](#egress-modes). |
+| `rules[].ttl_policy` | `"decrement"` | The TTL policy of Forward mode: `"decrement"`, `"preserve"` or `{ reset: N }`. |
+| `pinning` | Empty | A map from an interface name to a list of CPU cores. The list cannot be empty. See [Workers](#workers). |
+| `multicast_ttl` | `1` | The TTL of Republish copies to a group. The supervisor reads it only at startup. |
+| `pim`, `igmp`, `msdp`, `control_plane` | None | See [Protocol configuration](#protocol-configuration). |
 
----
+Two rules in one file cannot have the same input interface, group, port and protocol. The conditions of [Add a rule](#add-a-rule) for group addresses and interface names apply.
 
-## 6. `mcrgen` - Traffic Generator
+A rule in a configuration file has no source filter. Use `mcrctl add --input-source` for a rule with a source filter.
 
-Generate test multicast traffic:
+### Protocol configuration
 
-```bash
-mcrgen --interface <ip> --group <ip> --port <port> --rate <pps> --size <bytes>
+The protocol sections are optional. [Protocol Capabilities](./PROTOCOL_CAPABILITIES.md) describes what the protocols do.
+
+```json5
+{
+  pim: {
+    enabled: true,
+    router_id: "10.0.0.1",
+    interfaces: [
+      { name: "eth0", dr_priority: 100 },
+      { name: "eth1" }
+    ],
+    static_rp: [{ group: "239.0.0.0/8", rp: "10.0.0.1" }],
+    rp_address: "10.0.0.1"
+  },
+  igmp: {
+    querier_interfaces: ["eth0", "eth1"],
+    query_interval: 125,
+    robustness: 2
+  },
+  msdp: {
+    enabled: true,
+    local_address: "10.0.0.1",
+    peers: [{ address: "10.0.1.1", description: "site-b", mesh_group: "core" }]
+  },
+  control_plane: { rpf_provider: "static", event_buffer_size: 256 }
+}
 ```
 
-| Argument | Description |
-| :------- | :---------- |
-| `--interface` | Source IP address to send from |
-| `--group` | Destination multicast group |
-| `--port` | Destination UDP port |
-| `--rate` | Packets per second |
-| `--size` | UDP payload size in bytes |
+| Field | Default | Description |
+| :---- | :------ | :---------- |
+| `pim.enabled` | `false` | Start PIM-SM. |
+| `pim.router_id` | The highest IPv4 address of the PIM interfaces | The router ID. It must be a unicast address. |
+| `pim.interfaces[].name` | Required | An interface that runs PIM. |
+| `pim.interfaces[].dr_priority` | `1` | The DR priority. The highest value wins. |
+| `pim.interfaces[].hello_period` | `30` | The time in seconds between Hello messages. |
+| `pim.static_rp[].group` | Required | A group or a group prefix, for example `239.0.0.0/8`. |
+| `pim.static_rp[].rp` | Required | The RP address for that group. |
+| `pim.rp_address` | None | The RP address of this router, if it is an RP. |
+| `igmp.querier_interfaces` | Empty | The interfaces where MCR is an IGMP querier. |
+| `igmp.query_interval` | `125` | The time in seconds between General Queries. |
+| `igmp.robustness` | `2` | The robustness variable. |
+| `igmp.query_response_interval` | `10` | The maximum response time in seconds. It must be less than `query_interval`. |
+| `msdp.enabled` | `false` | Start MSDP. |
+| `msdp.local_address` | None | The source address of the MSDP connections. |
+| `msdp.peers[].address` | Required | The address of a peer. |
+| `msdp.peers[].description` | None | A description of the peer. |
+| `msdp.peers[].mesh_group` | None | The mesh group of the peer. The maximum length is 64 characters. |
+| `msdp.peers[].default_peer` | `false` | Make this peer a default peer. |
+| `msdp.keepalive_interval` | `60` | The time in seconds between keepalive messages. |
+| `msdp.hold_time` | `75` | The hold time in seconds. It must be more than `keepalive_interval`. |
+| `control_plane.rpf_provider` | `"disabled"` | The RPF provider: `"disabled"`, `"static"`, or the absolute path of an external socket. |
+| `control_plane.external_neighbors_enabled` | `true` | Accepted, but it has no effect. The supervisor always accepts external neighbors. |
+| `control_plane.event_buffer_size` | `256` | The number of events that the supervisor keeps for subscribers. The range is 1 to 65536. |
 
-**Note:** `--interface` expects an IP address (e.g., `10.0.0.1`), not an interface name.
+## Egress modes
+
+A rule has one egress mode. The mode applies to all outputs of the rule.
+
+| | Republish (default) | Forward |
+| :-- | :-- | :-- |
+| What the worker sends | The payload of the packet in a new IP packet | The IP packet as received, in a new Ethernet frame |
+| Egress socket | A UDP socket, or a raw IP socket for ESP | An `AF_PACKET` socket on the output interface |
+| Source address | An address of the output interface | The source address of the packet |
+| Destination | The `group` and `port` of the output | The destination address and port of the packet |
+| TTL | The `ttl` of the output, or `multicast_ttl` | The TTL of the packet, changed by `ttl_policy` |
+| Output interfaces | All interfaces that have an IPv4 address | Ethernet interfaces |
+
+### Republish
+
+The kernel makes the IP header and finds the next hop. Thus Republish works on tunnel interfaces and with unicast destinations. The copy keeps the TOS byte of the packet.
+
+The `ttl` and `multicast_ttl` values apply only to a copy that goes to a group. If the output interface has no IPv4 address, the worker drops the copy and counts it in `send_errors`.
+
+### Forward
+
+Use Forward when the receivers must see the source address of the sender. An example is a chain of relays where the next relay has rules with a source filter.
+
+The worker makes the Ethernet header. The source MAC address is the address of the output interface. The destination MAC address comes from one of these:
+
+- The `dst_mac` field of the output, if the output has one.
+- The RFC 1112 mapping of the destination address, if that address is a group (`01:00:5e:xx:xx:xx`).
+
+A Forward copy to a unicast address needs `dst_mac`. Without it, the worker logs a warning and drops the copy. Only the `AddRule` command on the control socket can set `dst_mac`. See [Rule fields on the control socket](#rule-fields-on-the-control-socket).
+
+These conditions apply to Forward:
+
+- The copy does not go through the IP stack of the host. Routing, netfilter rules and IPsec policies do not apply to it.
+- The kernel does not fragment the copy. A packet that is larger than the MTU of the output interface is not sent and is counted in `send_errors`.
+- The `ttl` field of an output has no effect. Use `ttl_policy`.
+- The supervisor refuses a Forward rule whose output has `source_ip`.
+
+### TTL policy
+
+The TTL policy applies only to Forward mode.
+
+| Policy | `mcrctl` | Configuration file | Behavior |
+| :----- | :------- | :----------------- | :------- |
+| Decrement (default) | `decrement` | `"decrement"` | The worker decreases the TTL by 1. It drops a packet with a TTL of 0 or 1 and counts it in `ttl_expired_dropped`. This policy stops loops. |
+| Preserve | `preserve` | `"preserve"` | The worker does not change the TTL. |
+| Reset | `reset:<N>` | `{ reset: N }` | The worker sets the TTL to N. |
+
+## Control socket
+
+The control socket is a Unix stream socket. A client connects, sends one JSON command and reads one JSON response. `mcrctl` is such a client. The `SupervisorCommand` and `Response` types in `src/lib.rs` define the commands and the responses.
+
+### Rule fields on the control socket
+
+The `AddRule` command has fields that `mcrctl add` and the configuration file do not have:
+
+| Field | Description |
+| :---- | :---------- |
+| `input_protocol` | The IP protocol number: 17 (UDP, default) or 50 (ESP). |
+| `outputs[].ttl` | The TTL of a Republish copy to a group. The configuration file also has this field. |
+| `outputs[].source_ip` | The source address of a Republish copy. Use it when the output interface has no IPv4 address. |
+| `outputs[].dst_mac` | The destination MAC address of a Forward copy, as a list of 6 numbers. |
+
+```json
+{"AddRule": {
+  "input_interface": "eth0", "input_group": "10.0.1.5", "input_port": 0, "input_protocol": 50,
+  "outputs": [{"group": "10.0.1.5", "port": 0, "interface": "eth1", "dst_mac": [2, 0, 0, 0, 2, 2]}],
+  "egress": "forward"
+}}
+```
+
+### Encapsulation and decapsulation rules
+
+Two commands exist only on the control socket: `AddEncapRule` and `AddDecapRule`. `mcrctl` has no command for them, and the configuration file has no syntax for them. They need control protocol version 2 or later (`mcrctl version`).
+
+`AddEncapRule` matches ESP packets by input interface, group and optional source. For each output, the worker sends the IP packet in a unicast UDP datagram, behind an 8-byte header that contains the `vni` of the rule. An output has `dst`, `port`, `interface` and an optional `source_ip`. If the datagram is larger than the MTU of the output interface, the worker drops the copy and counts it in `encap_mtu_dropped`. `encap_packets` counts the matched packets.
+
+`AddDecapRule` has `input_interface`, `port` and a list of output interfaces. The worker of the input interface opens a UDP listener on the port and removes the 8-byte header from each datagram. It then relays the inner packet with its own rules. If no rule matches, it sends the inner packet on the output interfaces of the decapsulation rule, as in Forward mode. `decap_packets` counts the datagrams, and `decap_bad_shim` counts the datagrams with a header that is not valid.
+
+`mcrctl list` shows these rules, and `mcrctl remove` removes them. Do not load a file from `mcrctl config save` that contains them: the file loader does not support them.
+
+## `mcrgen`
+
+`mcrgen` sends UDP packets to a group for tests.
+
+```bash
+mcrgen --interface <address> --group <address> --port <port> [OPTIONS]
+```
+
+| Option | Default | Description |
+| :----- | :------ | :---------- |
+| `--interface` | Required | The local IPv4 address to send from. It is an address, not an interface name. |
+| `--group` | Required | The destination group. |
+| `--port` | Required | The destination UDP port. |
+| `--rate` | `1000` | The packets for each second. `burst` mode ignores it. |
+| `--size` | `1024` | The UDP payload size in bytes. |
+| `--count` | `0` | The number of packets to send. 0 means no limit. |
+| `--payload` | None | A text for the payload. `mcrgen` pads it or cuts it to `--size`. |
+| `--mode` | `async` | The rate limit mode: `async`, `spin` or `burst`. |
+| `--batch` | `1` | The number of packets in one `sendmmsg` call. 1 means no batches. |
+| `-q`, `--quiet` | Off | Do not print progress. |
+
+`async` uses timers and little CPU. It is good for rates below 100000 packets for each second. `spin` and `burst` use all of one CPU. `burst` has no rate limit.

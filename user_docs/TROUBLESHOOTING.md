@@ -1,304 +1,305 @@
 # MCR Troubleshooting Guide
 
-This guide helps diagnose and resolve common issues with MCR (Multicast Relay).
+Each entry gives a symptom, its cause and its fix. The counters in this guide
+are the fields of the `[STATS]` and `[STATS:DROP]` log lines.
+[OPERATIONAL_GUIDE.md](./OPERATIONAL_GUIDE.md) explains each field.
 
-## Table of Contents
+To see the counters, read the log or use `mcrctl worker-stats`. `mcrctl
+worker-stats` uses longer names: `rx` is `packets_received`, and so on.
 
-- [Permission Errors](#permission-errors)
-- [Dropped Packets](#dropped-packets)
-- [Performance Tuning](#performance-tuning)
-- [Connection Issues](#connection-issues)
-- [Common Error Messages](#common-error-messages)
+## Start and Control Socket
 
----
+### The supervisor stops at start with an OS error
 
-## Permission Errors
-
-### "Permission denied" when starting mcrd
-
-**Symptom:**
+**Symptom:** `mcrd supervisor` stops with one of these lines:
 
 ```text
-Error: Permission denied (os error 13)
+[Supervisor] Error: Permission denied (os error 13)
+[Supervisor] Error: No such file or directory (os error 2)
+[Supervisor] Error: Operation not permitted (os error 1)
 ```
 
-or
+**Cause:** The supervisor cannot create the control socket. The directory
+does not exist, or the user cannot write to it. `Operation not permitted`
+means that an old socket file of a different user is at the path.
+
+**Fix:** Give `--control-socket-path` a path in a directory that the user can
+write to. Remove an old socket file of a different user. The default path is
+`/tmp/mcrd_control.sock`.
+
+### The supervisor cannot create a capture socket
+
+**Symptom:** The supervisor stops at start with the first line, or logs the
+second line after `mcrctl add`:
 
 ```text
-Error: Operation not permitted (os error 1)
+[Supervisor] Error: Failed to create AF_PACKET socket
+Failed to spawn worker for 'eth0' core 0: Failed to create AF_PACKET socket (will retry in 250ms)
 ```
 
-**Cause:** MCR requires `CAP_NET_RAW` capability to create AF_PACKET sockets for raw packet capture.
+**Cause:** The supervisor does not have `CAP_NET_RAW`.
 
-**Solutions:**
+**Fix:** Run the supervisor as root, or give it the capabilities. See
+[SECURITY.md](./SECURITY.md) for the capabilities and
+[GUIDE.md](./GUIDE.md) for the deployment steps.
 
-#### Option 1: Run with sudo (testing only)
+### An interface is not found
 
-```bash
-sudo mcrd supervisor
-```
+**Symptom:** The log has `Interface not found: eth0`.
 
-#### Option 2: Set file capabilities (recommended for development)
+**Cause:** A rule or a `pinning` entry names an interface that does not
+exist.
 
-```bash
-# Grant capabilities to the binary (one-time setup)
-sudo setcap 'cap_net_raw,cap_setuid,cap_setgid=eip' /path/to/mcrd
+- At start, the supervisor starts a worker for each interface in the
+  configuration file. If an interface does not exist, the supervisor stops.
+- After start, `mcrctl add` accepts the rule. The supervisor logs
+  `Failed to spawn worker for 'eth0' core 0: Interface not found: eth0` and
+  tries again later.
 
-# Verify capabilities were set
-getcap /path/to/mcrd
-# Expected output: /path/to/mcrd cap_net_raw,cap_setgid,cap_setuid=eip
-```
+**Fix:** List the interfaces with `ip link show`. Use the correct name in the
+rule.
 
-#### Option 3: Use systemd with ambient capabilities (recommended for production)
+### `mcrctl` cannot connect
 
-The provided systemd service file (`packaging/systemd/mcrd.service`) configures ambient capabilities automatically:
-
-```bash
-sudo cp packaging/systemd/mcrd.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl start mcrd
-```
-
-### "Cannot create control socket"
-
-**Symptom:**
-
-```text
-Error: Failed to bind to /run/mcr/control.sock
-```
-
-**Cause:** The runtime directory doesn't exist or has incorrect permissions.
-
-**Solution:**
-
-```bash
-# Create the runtime directory
-sudo mkdir -p /run/mcr
-sudo chown mcr:mcr /run/mcr
-sudo chmod 750 /run/mcr
-```
-
-Or use the tmpfiles.d configuration:
-
-```bash
-sudo cp packaging/systemd/mcrd.tmpfiles /usr/lib/tmpfiles.d/mcrd.conf
-sudo systemd-tmpfiles --create
-```
-
-### mcrctl "Connection refused"
-
-**Symptom:**
+**Symptom:** `mcrctl` prints one of these lines:
 
 ```text
 Error: Connection refused (os error 111)
+Error: No such file or directory (os error 2)
+Error: Permission denied (os error 13)
 ```
 
-**Cause:** The supervisor is not running, or the control socket path is incorrect.
+**Cause:** The supervisor is not running, or `mcrctl` uses a different socket
+path. `Permission denied` means that the user cannot write to the socket.
+The supervisor does not set the owner or the mode of the socket.
 
-**Solution:**
+**Fix:**
 
-1. Check if mcrd is running: `pgrep -a mcrd`
-2. Check the socket exists: `ls -la /run/mcr/control.sock`
-3. Verify the socket path matches (default: `/run/mcr/control.sock`)
+1. Make sure that the supervisor runs: `pgrep -a mcrd`.
+2. Give `mcrctl` the socket path of the supervisor. The default of the two
+   programs is `/tmp/mcrd_control.sock`. The systemd service uses
+   `/run/mcr/mcrd.sock`:
 
----
+   ```bash
+   mcrctl --socket-path /run/mcr/mcrd.sock ping
+   ```
+
+3. For `Permission denied`, run `mcrctl` as the user of the supervisor, or as
+   root.
+
+### `mcrctl list` shows no rules, but MCR relays packets
+
+**Cause:** Two supervisors use the same control socket path. A supervisor
+removes an existing socket file at start. The first supervisor continues to
+run, but `mcrctl` connects to the second.
+
+**Fix:** Find the supervisors with `pgrep -a mcrd`. Stop the one that you do
+not want. Give each supervisor its own `--control-socket-path`.
+
+## Rules
+
+### `mcrctl add` returns an error
+
+| Message starts with | Cause | Fix |
+| --- | --- | --- |
+| `Rule rejected: input_interface 'eth0' and output_interface 'eth0' cannot be the same` | An output uses the input interface. This makes a packet loop. | Use a different output interface. |
+| `Rule rejected:` ... `is in the 224.0.0.0/24 Local Network Control Block` | MCR does not relay groups in `224.0.0.0/24` (RFC 5771). | Use a different group. |
+| `Invalid input_interface:` or `Invalid output_interface in output[0]:` | The name is empty, is longer than 15 characters, has a character that is not permitted, or starts with a digit, `-` or `.`. | Correct the interface name. |
+| `input_port cannot be 0` | A UDP port must be 1 to 65535. | Correct the port. |
+
+### A new rule replaces an old rule
+
+**Symptom:** After a second `mcrctl add`, the outputs of the first rule are
+gone.
+
+**Cause:** Without `--rule-id`, MCR makes the rule ID from the input
+interface, group, port, protocol and source. A rule with the same input gets
+the same ID and replaces the old rule.
+
+**Fix:** Put all outputs in one rule. Separate them with commas:
+
+```bash
+mcrctl add --input-interface eth0 --input-group 239.1.1.1 --input-port 5000 \
+    --outputs 239.2.2.2:6000:eth1,239.3.3.3:7000:eth2
+```
+
+## Packets Are Not Relayed
+
+Find the counter that increases, then go to its entry.
+
+### There are no `[STATS]` lines for the interface
+
+**Cause:** A worker logs only when a counter changes. No frame got to the
+capture socket, or no worker runs for the interface. The supervisor starts a
+worker only for an interface that a rule or a `pinning` entry names.
+
+**Fix:** Use `mcrctl list-workers` to see the workers. If the interface has a
+worker, continue with the next entry.
+
+### `rx` does not increase
+
+**Cause:** No packets for the rule arrive on the input interface. Possible
+causes:
+
+- The traffic arrives on a different interface.
+- The network does not send the group to this host. MCR does not join the
+  group of a rule. A switch with IGMP snooping sends a group only to ports
+  that asked for it.
+- The interface drops the group in its multicast address filter.
+
+The host firewall is not a cause. The capture socket gets a frame before the
+firewall rules apply.
+
+**Fix:**
+
+1. Look for the traffic: `tcpdump -n -i eth0 host 239.1.1.1`.
+2. If there is no traffic, configure the switch to send the group to this
+   port.
+3. If `tcpdump` shows the traffic only while it runs, set the interface to
+   receive all multicast: `ip link set dev eth0 allmulticast on`.
+
+### `not_matched` increases, `matched` does not
+
+**Cause:** Packets arrive, but no rule has their group, port and source.
+
+**Fix:** Compare the rules from `mcrctl list` with the traffic. For an ESP
+packet without a rule, the worker logs `ESP not_matched:` with the packet
+addresses and the rule keys. It logs the first 10.
+
+### `fragments` increases
+
+**Cause:** The sender sends datagrams that are larger than the MTU of the
+input link. MCR does not relay IPv4 fragments. It reassembles only ESP
+datagrams that an ESP rule matches.
+
+**Fix:** Make the sender use datagrams that fit in the MTU.
+
+### `oversize` increases
+
+**Cause:** Frames are longer than a receive buffer (2048 bytes). This can
+occur on an input link with an MTU above 1500. MCR drops these frames.
+
+**Fix:** Make the sender use packets that fit in an MTU of 1500.
+
+### `matched` increases, but receivers get no packets
+
+| Check | Cause | Fix |
+| --- | --- | --- |
+| `tx_err` increases | Sends fail. | See [`tx_err` increases](#tx_err-increases). |
+| `egress_full` increases | The output is too slow. | See [`egress_full` increases](#egress_full-increases). |
+| `default_dropped` increases | The rule has no outputs. | Add outputs to the rule. |
+| `ttl_expired_dropped` increases in `mcrctl worker-stats` | A Forward rule with the `decrement` policy drops a packet that arrives with TTL 1. | Increase the TTL at the sender, or use `--ttl-policy preserve` or `reset:N`. |
+| `tx` increases, and receivers are behind a router | Republish sends with TTL 1 by default. | Set `multicast_ttl` in the configuration file, or `ttl` on the output. See [REFERENCE.md](./REFERENCE.md). |
+| `tx` increases, and the output is Republish | The host firewall drops the copies. Forward copies do not go through the firewall. | Examine the output rules of the firewall. |
+
+### `tx_err` increases
+
+**Cause:** Sends fail for a reason other than a full send buffer. The worker
+logs the reason:
+
+| Log message | Cause | Fix |
+| --- | --- | --- |
+| `Send error: errno=N (total: M)` | The kernel refused the send. The worker logs the first failure and each 100th. | Find the meaning of errno N. Examine the output interface with `ip link show` and the routes with `ip route`. |
+| `Dropping send on eth1: no usable source IP` | The output interface has no IPv4 address. | Give the interface an address. |
+| `Dropping send on eth1 to 239.2.2.2:6000: socket setup failed` | The worker cannot create the egress socket. | Read the reason at the end of the message. |
+
+A Forward output does not fragment. If a packet is larger than the MTU of
+the output interface, the send fails.
+
+These Forward failures are logged but do not count in `tx_err`:
+
+- `Forward egress: no dst_mac for unicast 10.0.0.2 on 'eth1'`: a Forward
+  output with a unicast destination has no destination MAC address.
+- `Forward egress: interface 'eth1' lookup failed` and
+  `Forward egress: socket for ifindex=N failed`: the worker cannot use the
+  output interface.
 
 ## Dropped Packets
 
-Every drop is counted. The worker logs them in `[STATS:DROP]`:
+### `capture` increases
+
+**Cause:** The input is faster than the worker. The kernel drops frames when
+the queue of the capture socket is full.
+
+**Fix:**
+
+- Use fewer outputs for each packet.
+- Use more workers on the interface. `--num-workers` sets the number for the
+  interfaces in the configuration file. A `pinning` entry sets the number for
+  one interface. An interface from `mcrctl add` gets one worker. Workers on
+  one interface share the packets by receiving CPU. See
+  [RSS_CONFIGURATION.md](../developer_docs/RSS_CONFIGURATION.md).
+- Pin the workers to CPU cores with a `pinning` entry in the configuration
+  file. Without an entry, the scheduler places the workers. See
+  [REFERENCE.md](./REFERENCE.md).
+- Make sure that the queue has its full size (see below).
+
+The supervisor asks for a queue of 1 MB, and the kernel doubles it to 2 MB.
+With `CAP_NET_ADMIN` (for example as root), the supervisor always gets this
+size. Without it, the kernel limits the request to `net.core.rmem_max`:
+
+```bash
+sysctl net.core.rmem_max
+sudo sysctl -w net.core.rmem_max=1048576
+```
+
+Set the value before the supervisor starts its workers. A value above
+1048576 does not make the queue larger. At log level `debug`, the supervisor
+logs the size it got: `SO_RCVBUF set to 2048KB (requested 1MB)`.
+
+### `egress_full` increases
+
+**Cause:** One output is slower than the traffic sent to it. The send buffer
+of its egress socket is full. For a Forward output, the cause can also be
+that the qdisc of the output interface drops frames. The other copies of the
+packet are still sent.
+
+**Fix:** Send less traffic to that output, or use a faster link. For a
+Forward output, examine the qdisc with `tc -s qdisc show dev eth1`.
+
+Each egress socket asks for a send buffer of 212992 bytes, and the kernel
+doubles it to 416 KB. An increase of `net.core.wmem_max` does not make it
+larger. A `net.core.wmem_max` below 212992 makes it smaller.
+
+## Workers
+
+### A worker restarts again and again
+
+**Symptom:** The supervisor logs:
 
 ```text
-[STATS:DROP] if=eth0 t_ms=5000 fragments=0 capture=1200 oversize=0 egress_full=35
+Data Plane worker PID 4242 (interface=eth0, core=0) failed (status: exit status: 1), restarting after 250ms
 ```
 
-- **`capture`**: frames the kernel dropped because the capture socket's queue
-  (1 MB requested, 2 MB as the kernel doubles it) was full: the worker could not keep up with the input. This is
-  where overload shows. Fewer outputs per packet, or more workers on the
-  interface (`--num-workers`), raise the rate it can take.
-- **`egress_full`**: copies dropped because an output's socket send buffer
-  was full, or, for a Forward output, because its qdisc dropped the frame:
-  that output's interface (or its qdisc) is slower than the traffic sent to
-  it. The packet's other copies still go. A persistent count
-  on one output points at that link.
-- **`oversize`**: frames longer than a receive buffer (2048 bytes), dropped
-  rather than relayed short. Input links with an MTU above 1500 carry frames
-  MCR cannot relay.
-- **`fragments`**: IPv4 fragments that are not part of an ESP datagram an
-  ESP rule matches.
+The delay starts at 250 ms and doubles to a maximum of 16 s.
 
----
+**Cause:** The last line of the worker in the log gives the reason. It starts
+with `Data Plane worker process failed:`.
 
-## Performance Tuning
+| Reason in the log | Cause | Fix |
+| --- | --- | --- |
+| `capture socket on 'eth0' lost its device` or `egress interface 'eth1' (ifindex N) is gone` | The interface was deleted, or deleted and created again. | No fix is necessary. The supervisor starts a new worker when the interface exists. |
+| `Failed to set UID`, `Failed to set GID`, `Failed to initialize supplementary groups`, `capset failure` | The supervisor does not have the capabilities that the worker needs to drop its privileges. | See [SECURITY.md](./SECURITY.md). |
+| `User not found for uid 65534` | The host has no user with UID 65534 (`nobody`). | Add the user. |
+| An io_uring error | The kernel is too old, or io_uring is disabled. | See [REFERENCE.md](./REFERENCE.md) for the kernel version. |
 
-### Environment Variables
+If there is no reason in the log, examine the kernel log with `dmesg`. The
+kernel can stop a worker when the host has no free memory.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `MCR_STATS_INTERVAL_MS` | 10000 | Stats reporting interval in milliseconds |
+## Get Help
 
-Buffer sizes are fixed: 64 receive buffers per worker, a 2 MB capture queue
-and a 416 KB send buffer per output socket (on a 64-bit kernel; a 32-bit
-kernel before Linux 6.18 can clamp it lower).
-
-### System-Level Tuning
-
-#### Increase kernel socket buffer limits
-
-```bash
-# Check current limits
-sysctl net.core.rmem_max
-sysctl net.core.wmem_max
-
-# Increase limits (add to /etc/sysctl.conf for persistence)
-sudo sysctl -w net.core.rmem_max=16777216
-sudo sysctl -w net.core.wmem_max=16777216
-```
-
-#### CPU affinity (optional)
-
-For consistent latency, pin MCR to specific CPU cores using taskset or the systemd `CPUAffinity=` directive.
-
----
-
-## Connection Issues
-
-### No packets being forwarded
-
-**Symptom:** `matched=0` and `no_match` is increasing
-
-**Diagnosis:**
-
-```bash
-# Check active rules
-mcrctl list
-
-# Check if traffic is arriving, and whether it matched a rule
-mcrctl worker-stats
-```
-
-`packets_received` 0 means nothing arrived on the input interface. `rules_not_matched` rising means it arrived and matched no rule. `fragments_dropped` rising means the datagrams are larger than the input link's MTU; MCR does not relay fragments, and reassembles only ESP that an ESP rule matches.
-
-**Common causes:**
-
-1. **Wrong multicast group or port** - Verify the rule matches the source traffic
-2. **Wrong input interface** - Traffic may arrive on a different interface
-3. **Firewall blocking** - Check iptables/nftables rules
-4. **IGMP snooping** - Switch may not be forwarding multicast to MCR's port
-
-### Packets received but not sent
-
-**Symptom:** `recv` and `matched` increasing, but `sent=0`
-
-**Diagnosis:**
-
-```bash
-mcrctl stats
-# Look for errors > 0 in egress stats
-```
-
-**Common causes:**
-
-1. **Output interface down** - Check `ip link show <interface>`
-2. **Routing issue** - Check `ip route` for the output destination
-3. **ARP failure** - Check `ip neigh` for the next hop
-
-### High send errors
-
-**Symptom:** `errors > 0` in egress stats
-
-**Common causes:**
-
-1. **Network congestion** - Downstream switch or host is overwhelmed
-2. **Interface down** - Output interface went down
-3. **MTU mismatch** - Packet too large for output interface
-
----
-
-## Common Error Messages
-
-### "AF_PACKET socket creation failed"
-
-**Cause:** Missing `CAP_NET_RAW` capability or interface doesn't exist.
-
-**Solution:** See [Permission Errors](#permission-errors) section.
-
-### "Interface not found: eth0"
-
-**Cause:** The specified interface doesn't exist on the system.
-
-**Solution:**
-
-```bash
-# List available interfaces
-ip link show
-
-# Use the correct interface name (e.g., enp0s3, ens192)
-mcrctl add --input-interface enp0s3 ...
-```
-
-### "Address already in use"
-
-**Cause:** Another instance of mcrd is already running, or the control socket wasn't cleaned up.
-
-**Solution:**
-
-```bash
-# Check for running instances
-pgrep -a mcrd
-
-# If stale socket exists, remove it
-sudo rm /run/mcr/control.sock
-```
-
-### "Rule already exists"
-
-**Cause:** Attempting to add a rule that duplicates an existing rule's input tuple (interface + group + port).
-
-**Solution:**
-
-```bash
-# List existing rules
-mcrctl list
-
-# Remove the existing rule first, or modify outputs
-mcrctl remove --rule-id <existing-id>
-```
-
-### "Worker process exited unexpectedly"
-
-**Cause:** A data plane worker crashed. The supervisor will automatically restart it.
-
-**Diagnosis:**
-
-```bash
-# Check system logs for crash details
-journalctl -u mcrd -n 100
-
-# Check for kernel messages (OOM, segfault)
-dmesg | tail -50
-```
-
-**Common causes:**
-
-1. **Out of memory** - Increase system RAM, or run fewer workers (each holds a 2 MB capture queue)
-2. **io_uring issue** - Ensure kernel version is 5.10+ LTS
-3. **Bug** - Report with reproduction steps
-
----
-
-## Getting Help
-
-If you can't resolve an issue:
-
-1. **Check logs:** `journalctl -u mcrd -f` or stderr output
-2. **Enable debug logging:** `mcrctl log-level set --global debug`
-3. **Gather diagnostics:**
+1. Read the log: `journalctl -u mcrd -f`, or the `stderr` of the supervisor.
+2. Set the log level to `debug`: `mcrctl log-level set --global debug`.
+3. Collect this data:
 
    ```bash
+   mcrctl version
    mcrctl list
    mcrctl list-workers
+   mcrctl worker-stats
    mcrctl stats
-   uname -r  # kernel version
+   uname -r
    ```
 
-4. **Report issues:** Open an issue at the project repository with diagnostics
+4. Open an issue in the project repository and include the data. For a
+   security problem, see [SECURITY.md](../SECURITY.md).

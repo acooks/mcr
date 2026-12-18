@@ -1,143 +1,128 @@
 # Unsafe Code Policy
 
-## Overview
-
-This document defines the policy for using `unsafe` code in the mcrd project and describes the automated checks that enforce this policy.
+This document gives the rules for `unsafe` code in MCR and describes the checks.
 
 ## Policy
 
-### General Principles
+### Principles
 
-1. **Minimize Unsafe**: Unsafe code should be avoided unless absolutely necessary
-2. **Justify All Usage**: Every use of unsafe must be justified by one of the allowed reasons below
-3. **Document Safety**: All unsafe functions must have a `# Safety` section explaining invariants
-4. **Isolate Unsafe**: Unsafe code should be isolated in small, well-tested modules
-5. **Track Growth**: Unsafe code usage is tracked and must not exceed defined limits
+1. Use as little unsafe code as possible. Use it only when it is necessary.
+2. Give a reason for each use. The reason must be one of the permitted reasons below.
+3. Document safety. Each `unsafe fn` has a `# Safety` section that gives the invariants.
+4. Keep unsafe code apart. Put it in small modules that have tests.
+5. Record the quantity. The quantity of unsafe code must stay in the limits below.
 
-### Allowed Reasons for Unsafe Code
+### Permitted reasons
 
-Unsafe code is permitted only for:
+| Reason | Examples |
+| ------ | -------- |
+| FFI | Calls to libc and to kernel interfaces. |
+| Performance | Zero-copy operations, io_uring, batch socket calls. |
+| Security | Privilege separation, capability drop, raw socket operations. |
+| Low-level operations | File descriptor transfer, raw memory operations. |
 
-1. **FFI (Foreign Function Interface)**: Calling libc or kernel interfaces
-2. **Performance**: Zero-copy operations, io_uring, high-performance networking
-3. **Security**: Privilege separation, capability dropping, raw socket operations
-4. **Low-level Operations**: File descriptor passing, raw memory management
+### Limits
 
-### Current Limits
+The script `scripts/check_unsafe.sh` holds the limits.
 
-- **Maximum unsafe blocks in src/**: 20 blocks
-- **Maximum unsafe percentage**: 0.5% of total codebase
-- **Baseline tracking**: Changes in unsafe usage are flagged for review
+| Limit | Value |
+| ----- | ----- |
+| Maximum unsafe blocks in `src/` | 36 |
+| Maximum fraction of lines in `src/` that contain `unsafe` | 0.5% |
 
-## Automated Checks
+## Checks
 
-### 1. Daily Unsafe Check (`just unsafe-check`)
+### `just unsafe-check`
 
-Runs as part of `just check` and verifies:
-
-- ✅ Unsafe block count is within limits
-- ✅ Unsafe code percentage is acceptable
-- ⚠️ Safety documentation exists for unsafe functions
-- ⚠️ No dangerous patterns (excessive transmute, raw pointers)
-- 📊 Tracks changes from baseline
-
-**Usage**:
+The recipe runs `scripts/check_unsafe.sh`. The script needs `bc`.
 
 ```bash
-just unsafe-check         # Quick check (fails if limits exceeded)
-just unsafe-report        # Detailed cargo-geiger report
+just unsafe-check
 ```
 
-**Output Example**:
+The script counts lines in the `.rs` files below `src/`. The count includes test modules and comments.
 
-```text
-🔒 Checking unsafe code usage...
+- Unsafe blocks: the lines that contain `unsafe {`.
+- Unsafe lines: the lines that contain `unsafe`.
+- Unsafe percentage: the unsafe lines divided by all lines.
 
-Current Unsafe Usage:
-  Unsafe blocks:     17
-  Unsafe lines:      20
-  Total lines:       5768
-  Unsafe percentage: 0.3467%
+The script fails if the unsafe blocks or the unsafe percentage are more than the limit.
 
-✅ Unsafe usage unchanged from baseline (17 blocks)
-✅ Unsafe code check PASSED
-```
+The script also gives these warnings. A warning does not cause a failure.
 
-### 2. Clippy Lint Configuration
+- An `unsafe fn` that has no `# Safety` text in the three lines before it.
+- A block count that is more than the baseline in `.unsafe_baseline`.
+- A use of `transmute`.
+- More than five lines with a raw pointer type (`*const`, `*mut`).
 
-The `.clippy.toml` file configures Clippy to:
+The file `.unsafe_baseline` is local. Git ignores it. The script makes it on the first run.
 
-- Warn on missing safety documentation (`warn-on-missing-safety-doc = true`)
-- Catch common unsafe pitfalls during regular linting
+No other recipe runs the script. No CI workflow runs it.
 
-**Usage**:
+### Clippy
+
+`just clippy` runs Clippy with `-D warnings`.
+The default Clippy lint `missing_safety_doc` rejects a public `unsafe fn` without a `# Safety` section.
+The file `.clippy.toml` sets no options.
+
+### `just unsafe-report`
+
+The recipe runs `cargo geiger --all-features`, which reports the unsafe code in MCR and in each dependency.
+It writes the report to `target/geiger-report.txt`.
 
 ```bash
-just clippy   # Runs as part of quality checks
+just unsafe-report
 ```
 
-### 3. cargo-geiger Dependency Audit
+## Inventory
 
-Generates comprehensive reports on unsafe usage in dependencies.
+The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
-**Usage**:
+| File | Blocks | Purpose |
+| ---- | ------ | ------- |
+| `worker/unified_loop.rs` | 57 | io_uring submission, socket system calls (`recvmmsg`, `send`, `sendmsg`, `setsockopt`, `ioctl`), file descriptor ownership. The test module holds 20 of the blocks. |
+| `supervisor/socket_helpers.rs` | 21 | Socket creation, `setsockopt` and `getsockopt`, file descriptor ownership. One of the lines is a documentation comment. |
+| `supervisor/protocol_state.rs` | 14 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access. |
+| `logging/ringbuffer.rs` | 6 | Access to ring buffer slots through `UnsafeCell`. The file also has one `unsafe impl Sync`. |
+| `supervisor/netlink_monitor.rs` | 6 | Netlink socket: `socket`, `bind`, `recv`, `close`. |
+| `worker/mod.rs` | 5 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. |
+| `traffic_generator.rs` | 4 | `sendmmsg` and its message headers. |
+| `worker/tap_filter.rs` | 3 | `setsockopt(SO_ATTACH_FILTER)`. The test module holds 2 of the blocks. |
+| `logging/entry.rs` | 2 | A slice from a raw pointer, `gettid`. |
+| `logging/timestamp.rs` | 2 | `localtime_r`. |
+| `main.rs` | 1 | `mallopt`. |
+| `supervisor/mod.rs` | 1 | `if_nameindex`. |
+| `supervisor/worker_manager.rs` | 1 | `Command::pre_exec`. |
+
+| Measure | Value |
+| ------- | ----- |
+| Unsafe blocks | 123 |
+| Unsafe lines | 129 |
+| All lines in `src/` | 41599 |
+| Unsafe percentage | 0.31% |
+
+The block count is more than the limit of 36, so `just unsafe-check` fails.
+There is no `unsafe fn` in `src/`.
+
+To count again, run these commands:
 
 ```bash
-just unsafe-report   # Generates target/geiger-report.txt
+grep -rc "unsafe {" src/ --include="*.rs" | grep -v ":0$"
+grep -r "unsafe {" src/ --include="*.rs" | wc -l
 ```
 
-**Sample Output**:
+The dependencies `io-uring`, `tokio`, `socket2` and `libc` contain unsafe code.
+Run `just unsafe-report` for the quantities.
 
-```text
-Functions  Expressions  Impls  Traits  Methods  Dependency
-327/697    29568/43304  466/568 52/55  825/1120  mcrd
-0/90       34/687       0/2    0/0     8/92     ├── libc 0.2.177
-8/8        506/540      2/2    0/0     20/20    ├── io-uring 0.6.4
-21/25      2275/2761    110/114 3/3    108/117  └── tokio 1.48.0
-```
+## When you add unsafe code
 
-## Current Unsafe Usage Inventory
+1. Give the reason. Write why safe code cannot do the task.
+2. Add a `# Safety` section to each `unsafe fn`.
+3. Make the unsafe block as small as possible.
+4. Add tests for the code path.
+5. Run `just unsafe-check`. If a higher count is necessary, update the baseline: `echo <new_count> > .unsafe_baseline`.
 
-### Main Codebase (src/)
-
-**Total**: 17 unsafe blocks (0.35% of codebase)
-
-This table predates the unified data plane (`src/worker/unified_loop.rs`)
-and still lists files that no longer exist; count afresh before relying on
-it.
-
-| File                    | Count | Purpose                                  | Status       |
-| ----------------------- | ----- | ---------------------------------------- | ------------ |
-| `worker/ingress.rs`     | 6     | io_uring, AF_PACKET sockets, FFI         | ✅ Justified |
-| `worker/egress.rs`      | 4     | io_uring send operations, FD conversion  | ✅ Justified |
-| `worker/mod.rs`         | 4     | Privilege checks, Unix stream conversion | ✅ Justified |
-| `worker/data_plane.rs`  | 2     | Socket ownership transfer                | ✅ Justified |
-| `packet_parser.rs`      | 0     | (Future optimization candidate)          | N/A          |
-
-### Dependencies with Heavy Unsafe
-
-Expected for systems programming:
-
-- **io-uring** (94% unsafe): Kernel async I/O interface - no safe alternative
-- **tokio** (82% unsafe): Runtime requires unsafe for performance
-- **socket2** (81% unsafe): Low-level socket operations
-- **libc** (5% unsafe): FFI bindings by definition
-
-Zero unsafe (safe abstractions):
-
-- anyhow, clap, thiserror, serde, serde_json, uuid
-
-## Recommendations for Developers
-
-### When Adding Unsafe Code
-
-1. **Justify the need**: Document why unsafe is necessary
-2. **Add safety documentation**: Every unsafe function needs `# Safety` section
-3. **Keep it minimal**: Extract unsafe into smallest possible scope
-4. **Test thoroughly**: Unsafe code requires comprehensive testing
-5. **Update baseline**: Run `echo <new_count> > .unsafe_baseline` if increase is justified
-
-### Safety Documentation Template
+### Safety documentation template
 
 ````rust
 /// Brief description of what this does
@@ -159,54 +144,24 @@ pub unsafe fn dangerous_operation() {
 }
 ````
 
-### Code Review Checklist
+## Review checklist
 
-When reviewing PRs with unsafe code:
+Use this list when you review a change that has unsafe code.
 
-- [ ] Is unsafe necessary? Could this be done safely?
-- [ ] Is there a `# Safety` doc comment explaining invariants?
-- [ ] Is the unsafe scope as small as possible?
-- [ ] Are all invariants actually upheld by the code?
-- [ ] Is there test coverage for the unsafe code path?
-- [ ] Does it pass `just unsafe-check`?
+- [ ] The unsafe code is necessary. Safe code cannot do the task.
+- [ ] A `# Safety` section gives the invariants.
+- [ ] The unsafe block is as small as possible.
+- [ ] The code obeys each invariant.
+- [ ] Tests run the unsafe code path.
+- [ ] `just unsafe-check` passes.
 
-## CI Integration
+## Related recipes
 
-The unsafe check is integrated into CI as part of `just check`:
-
-```yaml
-# .github/workflows/ci.yml (example)
-- name: Run Quality Checks
-  run: just check # Includes unsafe-check
-```
-
-## Monitoring and Trends
-
-Track unsafe code growth over time:
-
-```bash
-# View historical trend (if using git)
-git log --all --oneline -- .unsafe_baseline
-
-# Current vs baseline
-./scripts/check_unsafe.sh
-```
-
-## Related Tools
-
-- **cargo-geiger**: Unsafe usage in dependency tree
-- **cargo-audit**: Security vulnerabilities in dependencies
-- **cargo-deny**: Ban specific unsafe dependencies if needed
-- **miri**: Detect undefined behavior (for future integration)
+- `just unsafe-report`: unsafe code in the dependency tree (`cargo-geiger`).
+- `just audit`: known vulnerabilities in the dependencies (`cargo-audit`).
 
 ## References
 
 - [Rust Unsafe Code Guidelines](https://rust-lang.github.io/unsafe-code-guidelines/)
 - [Rustonomicon](https://doc.rust-lang.org/nomicon/)
 - [cargo-geiger](https://github.com/geiger-rs/cargo-geiger)
-
----
-
-**Last Updated**: 2025-11-08
-**Policy Version**: 1.0
-**Current Baseline**: 17 unsafe blocks

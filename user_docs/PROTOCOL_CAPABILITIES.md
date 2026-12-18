@@ -1,459 +1,399 @@
 # MCR Protocol Capabilities
 
-This document describes MCR's multicast protocol support, including IGMP, PIM-SM, and MSDP, and how they integrate with static forwarding rules.
+This document tells you what MCR implements of IGMP, PIM-SM and MSDP. It also tells you how protocol state becomes rules.
 
-## Overview
-
-MCR supports three complementary approaches to multicast forwarding:
-
-| Approach | Use Case | Configuration |
-|----------|----------|---------------|
-| **Static Rules** | Known, fixed forwarding paths | `rules: [...]` in config |
-| **IGMP** | Local receiver discovery | `igmp: { enabled: true }` |
-| **PIM-SM** | Dynamic inter-router routing | `pim: { enabled: true }` |
-| **MSDP** | Cross-domain source discovery | `msdp: { peers: [...] }` |
-
-These can be used independently or combined for hybrid deployments.
-
-MCR also supports extended transport capabilities beyond standard UDP multicast:
-
-| Capability | Use Case | Configuration |
-|------------|----------|---------------|
-| **ESP Transport** | IPsec multicast (protocol 50) | `input: { protocol: "esp" }` |
-| **Forward Egress** | Transit relay with source IP preservation | `egress: "forward"` |
-
-See the [Reference Manual](./REFERENCE.md#59-egress-modes) for detailed configuration.
-
----
-
-## Static Rules
-
-Static rules define explicit forwarding paths that are always active.
-
-### Configuration
-
-```json5
-{
-  rules: [
-    {
-      name: "video-feed",
-      input: { interface: "eth0", group: "239.1.1.1", port: 5000 },
-      outputs: [
-        { interface: "eth1", group: "239.1.1.1", port: 5000 },
-        { interface: "eth2", group: "239.2.2.2", port: 6000 }  // NAT supported
-      ]
-    }
-  ]
-}
-```
-
-### CLI Management
-
-```bash
-# Add a rule
-mcrctl add --input-interface eth0 --input-group 239.1.1.1 --input-port 5000 \
-           --outputs 239.1.1.1:5000:eth1,239.2.2.2:6000:eth2
-
-# List rules
-mcrctl list
-
-# Remove by name
-mcrctl remove --name video-feed
-```
-
-### When to Use
-
-- Fixed source-to-destination mappings
-- Bypass RPF checks
-- Multicast NAT (group/port translation)
-- Guaranteed forwarding paths
-
----
-
-## IGMP (Internet Group Management Protocol)
-
-MCR runs an IGMP querier to discover local multicast receivers. Its queries are IGMPv3 (RFC 3376 §4.1) without source lists, so hosts stay in IGMPv3 mode (§7.2.1); it takes IGMPv1, v2 and v3 reports, and ignores leaves for a group while an IGMPv1 host is present (RFC 2236 §4).
-
-### Features
-
-| Feature | Status | Description |
-|---------|--------|-------------|
-| IGMP Querier | Supported | Sends periodic IGMPv3 General Queries |
-| Membership Reports | Supported | Tracks group joins from hosts |
-| Leave Processing | Supported | Removes groups when hosts leave |
-| Query Interval | Configurable | Default 125 seconds |
-| Interface Selection | Configurable | Enable per-interface |
-
-### Configuration
-
-```json5
-{
-  igmp: {
-    enabled: true,
-    querier_interfaces: ["eth1", "eth2"],  // Interfaces to query
-    query_interval: 125                     // Seconds between queries
-  }
-}
-```
-
-### CLI Commands
-
-```bash
-# View tracked groups
-mcrctl igmp groups
-
-# Example output:
-# Interface  Group        Members  Last Report
-# eth1       239.1.1.1    2        5s ago
-# eth1       239.255.0.1  1        45s ago
-# eth2       239.1.1.1    1        12s ago
-```
-
-### How IGMP Integrates with Forwarding
-
-When IGMP learns that receivers exist on an interface, MCR can add that interface as an output for matching traffic:
-
-1. Host on `eth1` sends IGMP Join for `239.1.1.1`
-2. MCR records: "eth1 has receivers for 239.1.1.1"
-3. If a static rule or PIM route matches `239.1.1.1`, `eth1` is added as output
-
----
-
-## PIM-SM (Protocol Independent Multicast - Sparse Mode)
-
-MCR implements PIM-SM for dynamic multicast routing between routers.
-
-### Features
-
-| Feature | Status | Description |
-|---------|--------|-------------|
-| Hello/Neighbor Discovery | Supported | Discovers adjacent PIM routers |
-| DR Election | Supported | Elects Designated Router per interface |
-| (*,G) Joins | Supported | Shared tree joins toward RP |
-| (S,G) Joins | Supported | Source-specific tree joins |
-| Static RP | Supported | Manual RP configuration |
-| Bootstrap (BSR) | Not yet | Dynamic RP discovery |
-| Assert | Not yet | Duplicate forwarder resolution |
-
-### Configuration
-
-```json5
-{
-  pim: {
-    enabled: true,
-    interfaces: [
-      { name: "eth0", dr_priority: 100 },  // Higher = more likely DR
-      { name: "eth1", dr_priority: 50 },
-      { name: "eth2" }                      // Default priority: 1
-    ],
-    static_rp: [
-      { rp: "10.0.0.1", group: "239.0.0.0/8" }  // RP for all 239.x.x.x
-    ],
-    hello_interval: 30,       // Seconds between hellos
-    hello_holdtime: 105       // Neighbor timeout
-  }
-}
-```
-
-### CLI Commands
-
-```bash
-# View PIM neighbors
-mcrctl pim neighbors
-
-# Example output:
-# Interface  Neighbor     DR Priority  Uptime   Holdtime
-# eth0       10.0.0.2     100          5m 23s   95s
-# eth1       10.1.0.5     1            2h 15m   102s
-
-# View multicast routes
-mcrctl mroute
-
-# Example output:
-# Type   Group        Source      Upstream    Downstream
-# (*,G)  239.1.1.1    -           eth0        [eth1, eth2]
-# (S,G)  239.1.1.1    192.168.1.5 eth0        [eth1]
-```
-
-### PIM Operation
-
-1. **Neighbor Discovery**: PIM routers exchange Hello messages to discover each other
-2. **DR Election**: On multi-access networks, one router is elected Designated Router
-3. **Join/Prune**: When receivers appear (via IGMP), PIM sends Joins toward the RP
-4. **Forwarding**: Traffic flows down the shared tree (*,G) or source tree (S,G)
-
----
-
-## MSDP (Multicast Source Discovery Protocol)
-
-MCR implements MSDP for sharing source information between PIM domains.
-
-### Features
-
-| Feature | Status | Description |
-|---------|--------|-------------|
-| TCP Peering | Supported | Establishes sessions with remote peers |
-| SA Messages | Supported | Advertises active sources |
-| SA Cache | Supported | Caches learned sources |
-| Mesh Groups | Not yet | Full-mesh peer optimization |
-| SA Filtering | Not yet | Policy-based SA acceptance |
-
-### Configuration
-
-```json5
-{
-  msdp: {
-    enabled: true,
-    local_address: "10.0.0.1",        // Source address for peering
-    peers: [
-      { address: "10.1.0.1", as_number: 65001 },
-      { address: "10.2.0.1", as_number: 65002 }
-    ],
-    sa_holdtime: 75,                  // Seconds to keep learned SAs
-    connect_retry_interval: 30        // Seconds between connection attempts
-  }
-}
-```
-
-### CLI Commands
-
-```bash
-# View MSDP peers
-mcrctl msdp peers
-
-# Example output:
-# Peer        State        AS      Uptime    SAs Received
-# 10.1.0.1    Established  65001   2h 15m    42
-# 10.2.0.1    Connecting   65002   -         0
-
-# View SA cache
-mcrctl msdp sa-cache
-
-# Example output:
-# Source       Group        Origin RP   Learned    Expires
-# 192.168.1.5  239.1.1.1    10.1.0.1    5m ago     70s
-# 192.168.2.8  239.255.0.1  10.2.0.1    2s ago     75s
-```
-
-### MSDP Operation
-
-1. **Peer Establishment**: MCR connects to configured MSDP peers via TCP
-2. **SA Origination**: When MCR's RP learns a new source, it sends SA to peers
-3. **SA Reception**: Received SAs are cached and can trigger (S,G) joins
-4. **Source Discovery**: Remote receivers can join sources learned via MSDP
-
----
-
-## Hybrid Deployments: Static + Dynamic Rules
-
-MCR supports combining static rules with dynamic protocol learning. This enables powerful hybrid deployments.
-
-### Additive Semantics
-
-When a static rule and PIM (*,G) route match the same group, their outputs are **merged**:
-
-```text
-Static rule:  eth0:239.1.1.1:5000 → [eth1]
-PIM (*,G):    upstream=eth2, downstream=[eth3, eth4]
-
-Compiled result:
-  eth0:5000 → [eth1, eth3, eth4]   (static + PIM merged)
-  eth2:0    → [eth3, eth4]         (pure protocol route)
-```
-
-### Use Cases for Hybrid Deployment
-
-#### 1. Guaranteed Base + Dynamic Extension
-
-Ensure traffic always reaches critical receivers while allowing dynamic receivers to join:
-
-```json5
-{
-  rules: [{
-    name: "critical-feed",
-    input: { interface: "eth0", group: "239.1.1.1", port: 5000 },
-    outputs: [
-      { interface: "eth1", group: "239.1.1.1", port: 5000 }  // Always on
-    ]
-  }],
-
-  pim: {
-    enabled: true,
-    interfaces: [
-      { name: "eth0" },  // Upstream
-      { name: "eth2" },  // Dynamic receivers here
-      { name: "eth3" }   // And here
-    ],
-    static_rp: [{ rp: "10.0.0.1", group: "239.0.0.0/8" }]
-  }
-}
-```
-
-**Result**: eth1 always receives traffic; eth2/eth3 receive when PIM learns receivers.
-
-#### 2. RPF Bypass + Protocol Learning
-
-Use static rules to bypass RPF on the ingress path, then let PIM handle distribution:
-
-```json5
-{
-  rules: [{
-    name: "rpf-bypass",
-    input: { interface: "eth0", group: "239.1.1.1", port: 5000 },
-    outputs: [
-      { interface: "eth-internal", group: "239.1.1.1", port: 5000 }
-    ]
-  }],
-
-  pim: {
-    enabled: true,
-    interfaces: [
-      { name: "eth-internal" },  // Receives from static rule
-      { name: "lan1" },
-      { name: "lan2" }
-    ]
-  }
-}
-```
-
-**Result**: Static rule injects traffic past RPF; PIM distributes to LANs.
-
-#### 3. Multicast NAT + Dynamic Receivers
-
-Translate group addresses while supporting dynamic receivers:
-
-```json5
-{
-  rules: [{
-    name: "nat-feed",
-    input: { interface: "eth0", group: "239.1.1.1", port: 5000 },
-    outputs: [
-      { interface: "eth1", group: "239.100.1.1", port: 5000 }  // Translated
-    ]
-  }],
-
-  igmp: {
-    enabled: true,
-    querier_interfaces: ["eth1"]  // Track receivers on translated group
-  }
-}
-```
-
----
-
-## Interface Capability Detection
-
-MCR automatically detects whether interfaces support multicast (IFF_MULTICAST flag).
-
-### Warnings for Non-Multicast Interfaces
-
-When enabling IGMP or PIM on interfaces that lack multicast support, MCR logs a warning:
-
-```text
-WARNING: IGMP on gre0: Interface gre0 does not support multicast: point-to-point interface without multicast support
-```
-
-### Interface Types
-
-| Interface Type | IFF_MULTICAST | Notes |
-|----------------|---------------|-------|
-| Ethernet (eth0) | Yes | Full multicast support |
-| VETH pairs | Yes | Full multicast support |
-| Bridge ports | Yes | Full multicast support |
-| GRE tunnels | Varies | Depends on configuration |
-| IPIP tunnels | No | Point-to-point only |
-| WireGuard | No | Point-to-point only |
-
-### Checking Interface Capabilities
-
-```bash
-# Check interface flags
-ip link show eth0 | grep -o 'MULTICAST'
-
-# Expected output for multicast-capable:
-# MULTICAST
-```
-
----
-
-## Viewing Compiled Routes
-
-The `mcrctl mroute` command shows the final compiled forwarding rules:
-
-```bash
-mcrctl mroute
-
-# Output shows merged static + protocol rules:
-# Source          Input Interface  Outputs
-# Static Rules:
-#   239.1.1.1:5000  eth0           → eth1:239.1.1.1:5000, eth3:239.1.1.1:5000
-#
-# Protocol Routes:
-#   (*,G) 239.1.1.1  eth2          → eth3, eth4
-#   (S,G) 239.1.1.1  eth0          → eth3
-```
-
----
-
-## Configuration Example: Complete Hybrid Setup
-
-```json5
-{
-  // Static rules for guaranteed paths and NAT
-  rules: [
-    {
-      name: "primary-feed",
-      input: { interface: "upstream", group: "239.1.1.1", port: 5000 },
-      outputs: [
-        { interface: "critical-receiver", group: "239.1.1.1", port: 5000 }
-      ]
-    }
-  ],
-
-  // IGMP for local receiver discovery
-  igmp: {
-    enabled: true,
-    querier_interfaces: ["lan1", "lan2"],
-    query_interval: 125
-  },
-
-  // PIM for inter-router communication
-  pim: {
-    enabled: true,
-    interfaces: [
-      { name: "upstream", dr_priority: 1 },
-      { name: "lan1", dr_priority: 100 },
-      { name: "lan2", dr_priority: 100 }
-    ],
-    static_rp: [
-      { rp: "10.0.0.1", group: "239.0.0.0/8" }
-    ]
-  },
-
-  // MSDP for cross-domain source discovery (optional)
-  msdp: {
-    enabled: true,
-    local_address: "10.0.0.5",
-    peers: [
-      { address: "10.1.0.1", as_number: 65001 }
-    ]
-  }
-}
-```
-
----
+The supervisor runs the three protocols. They use IPv4 only. For static rules and all config fields, see the [Reference Manual](./REFERENCE.md).
 
 ## Summary
 
-| Feature | Static Rules | IGMP | PIM-SM | MSDP |
-|---------|--------------|------|--------|------|
-| Manual control | Yes | - | - | - |
-| RPF bypass | Yes | - | - | - |
-| Group/port NAT | Yes | - | - | - |
-| Local receiver discovery | - | Yes | - | - |
-| Inter-router routing | - | - | Yes | - |
-| Cross-domain sources | - | - | - | Yes |
-| Dynamic membership | - | Yes | Yes | - |
-| Additive with static | - | Yes | Yes | - |
+| Protocol | Works | Does not work |
+| --- | --- | --- |
+| IGMP | Querier, querier election, group membership from IGMPv1, IGMPv2 and IGMPv3 hosts | Per-source state |
+| PIM-SM | Hello, DR election, static RP, (\*,G) Join for local IGMP members, rules from received Joins | Register send, Register-Stop, Join propagation, Prune send, (S,G) Join send, Assert, BSR, SPT switchover |
+| MSDP | TCP sessions, keepalive, SA send, SA cache, SA flood | Effect on rules, peer-RPF check, mesh groups, periodic SA |
 
-MCR's protocol support enables flexible deployments from simple static forwarding to complex multi-domain PIM/MSDP networks, with the ability to combine approaches for hybrid solutions.
+IGMP membership alone does not make a rule. A rule comes from a PIM route or from a static rule.
+
+PIM-SM works for these router roles:
+
+| Role | Status |
+| --- | --- |
+| Last-hop router | Works. An IGMP join makes a (\*,G) route and a Join to the RP. |
+| RP | Works for a source whose packets arrive on a PIM interface of the RP. |
+| Router between the last-hop router and the RP | Does not work. MCR does not send a Join upstream for a Join that it receives. |
+| First-hop router | Does not work. MCR does not send Register messages. |
+
+The topology tests `protocol_forward.sh`, `pim_join.sh` and `msdp_sa.sh` in `tests/topologies/` test the two roles that work. No test uses a PIM or MSDP router that is not MCR.
+
+## From Protocol State to Rules
+
+The supervisor reads protocol events each 100 ms. After an event, it makes rules from the PIM routes and sends all rules to the workers.
+
+A (\*,G) or (S,G) route makes a rule only when it has an upstream interface and one or more outputs. MCR finds the upstream interface in the kernel routing table: the interface of the route to the RP for (\*,G), or to the source for (S,G).
+
+A protocol-learned rule has these properties:
+
+| Property | Value |
+| --- | --- |
+| Input interface | The upstream interface. When MCR is the RP, a (\*,G) route makes one rule for each PIM interface. |
+| Input group | G |
+| Input source | S for an (S,G) route. Any source for a (\*,G) route. |
+| Input protocol and port | UDP, any port |
+| Outputs | The downstream interfaces of the route and the interfaces with IGMP members of G. The input interface is not an output. |
+| Output group and port | The group and the port of the packet |
+| Egress mode | Republish. The source address of a copy is the address of the MCR interface. |
+
+If the input interface has no worker, the supervisor starts one.
+
+### Static Rules and Protocol-Learned Rules
+
+Static rules and protocol-learned rules are different rules. MCR does not add protocol-learned outputs to a static rule.
+
+A worker uses one rule for each packet. On one input interface, a static rule for the group and port of the packet has priority over a protocol-learned rule for the group.
+
+When static rules exist, the periodic rule sync (each 300 s) sends only static rules to the workers. `mcrctl config load` and a worker restart do the same. The protocol-learned rules come back at the next protocol event, for example the next PIM Hello.
+
+### Commands That Show State
+
+`mcrctl` prints JSON.
+
+| Command | Shows |
+| --- | --- |
+| `mcrctl list` | Static rules only |
+| `mcrctl mroute` | The (\*,G) and (S,G) state of PIM: source, group, input interface, output interfaces, age |
+| `mcrctl igmp groups` | Groups for each interface: last reporter, seconds to expiry, querier status |
+| `mcrctl pim neighbors` | PIM neighbors: interface, address, DR priority, DR status, seconds to expiry |
+| `mcrctl msdp peers` | MSDP peers: address, state, uptime, SA counts |
+| `mcrctl msdp sa-cache` | SA cache: source, group, origin RP, peer, age, seconds to expiry |
+| `mcrctl subscribe` | A stream of events. `--events` selects from `igmp`, `pim-neighbor`, `pim-route`, `msdp`. |
+
+`mcrctl mroute` does not show static rules. An entry can stay in `mcrctl mroute` after its rule is removed.
+
+## IGMP
+
+MCR is an IGMP querier on the interfaces in `querier_interfaces`. It tracks group membership for each interface. It does not track sources.
+
+| Feature | Status | RFC section |
+| --- | --- | --- |
+| General Query in IGMPv3 format, no source list | Yes | RFC 3376 §4.1 |
+| Startup queries | Yes | RFC 3376 §8.6, §8.7 |
+| Querier election, lowest address wins | Yes | RFC 3376 §6.6.2 |
+| A query from 0.0.0.0 does not win the election | Yes | RFC 4541 §2.1.1 |
+| IGMPv1 and IGMPv2 reports | Yes | RFC 3376 §7.3.2 |
+| IGMPv2 Leave and Group-Specific Query | Yes | RFC 3376 §6.6.3.1 |
+| IGMPv3 reports | Group membership only | RFC 3376 §4.2, §7.3.2 |
+| Older Host Present timer for IGMPv1 | Yes | RFC 2236 §4, RFC 3376 §8.13 |
+| Per-source state, Group-and-Source-Specific Query | No | RFC 3376 §6.4, §6.6.3.2 |
+| IGMPv1 or IGMPv2 query format when an older querier is present | No | RFC 3376 §7.3.1 |
+
+### IGMP Configuration
+
+```json5
+{
+  igmp: {
+    querier_interfaces: ["eth1", "eth2"],
+    query_interval: 125,           // seconds
+    query_response_interval: 10,   // seconds
+    robustness: 2
+  }
+}
+```
+
+IGMP starts when `querier_interfaces` is not empty. There is no `enabled` field. Each interface must have an IPv4 address.
+
+MCR sets `IFF_ALLMULTI` on each querier interface and joins 224.0.0.22 there.
+
+To change querier interfaces while `mcrd` runs:
+
+```bash
+mcrctl igmp enable-querier --interface eth1
+mcrctl igmp disable-querier --interface eth1
+```
+
+A querier that you enable with `mcrctl` uses the default timer values, not the values in the config file.
+
+### IGMP Timers
+
+| Timer | Default | Source |
+| --- | --- | --- |
+| Query Interval | 125 s | `query_interval` |
+| Query Response Interval | 10 s | `query_response_interval`. It must be less than `query_interval`. |
+| Robustness Variable | 2 | `robustness` |
+| Group Membership Interval | 260 s | Robustness Variable × Query Interval + Query Response Interval |
+| Other Querier Present Interval | 255 s | Robustness Variable × Query Interval + Query Response Interval / 2 |
+| Startup Query Interval | 31.25 s | Query Interval / 4 |
+| Startup Query Count | 2 | Robustness Variable |
+| Last Member Query Interval | 1 s | Fixed |
+| Last Member Query Count | 2 | Robustness Variable |
+| Last Member Query Time | 2 s | Last Member Query Interval × Last Member Query Count |
+| Older Host Present Interval | 260 s | Group Membership Interval |
+
+### Queries and Querier Election
+
+MCR sends each General Query to 224.0.0.1 in IGMPv3 format without a source list. A host that receives an IGMPv2 query stops IGMPv3 reports (RFC 3376 §7.2.1), thus MCR does not send IGMPv2 queries. The query contains the Robustness Variable (QRV) and the Query Interval (QQIC).
+
+When a querier starts, it sends Startup Query Count queries with Startup Query Interval between them. Then it sends one query each Query Interval.
+
+The router with the lowest address is the querier. MCR stops its queries when it receives a query from a lower address. It starts again when the Other Querier Present Interval expires. Then it sends one query immediately and does not repeat the startup queries.
+
+MCR ignores a query from its own address and a query from 0.0.0.0 in the election. A query from 0.0.0.0 comes from a snooping switch, not from a router.
+
+### Reports and Leaves
+
+An IGMPv1 report (0x12) or an IGMPv2 report (0x16) is a join. A join starts or restarts the Group Membership Interval for the group. MCR ignores reports for 224.0.0.1 and 224.0.0.2.
+
+MCR reads each group record of an IGMPv3 report (0x22):
+
+| Record type | Source list | Effect |
+| --- | --- | --- |
+| `MODE_IS_EXCLUDE` (2), `CHANGE_TO_EXCLUDE_MODE` (4) | Any | Join |
+| `MODE_IS_INCLUDE` (1), `CHANGE_TO_INCLUDE_MODE` (3), `ALLOW_NEW_SOURCES` (5) | Not empty | Join |
+| `CHANGE_TO_INCLUDE_MODE` (3) | Empty | Leave |
+| `BLOCK_OLD_SOURCES` (6) | Any | Ignored |
+| `MODE_IS_INCLUDE` (1), `ALLOW_NEW_SOURCES` (5) | Empty | Ignored |
+| Other types | Any | Ignored |
+
+MCR ignores the source addresses in a record. A host that stops a source-specific membership sends `BLOCK_OLD_SOURCES`. Thus its group stays until the Group Membership Interval expires.
+
+When the querier receives a leave (IGMPv2 Leave, 0x17, or the IGMPv3 leave record), it does these steps:
+
+1. It decreases the group timer to the Last Member Query Time.
+2. It sends a Group-Specific Query to the group immediately.
+3. It sends more queries, one each Last Member Query Interval, until it has sent Last Member Query Count queries.
+4. It removes the group when the group timer expires. A report in that time keeps the group.
+
+When MCR is not the querier, it ignores leaves. The group stays until the Group Membership Interval expires.
+
+An IGMPv1 report also starts the Older Host Present timer for the group. Until that timer expires, MCR ignores leaves for the group, because an IGMPv1 host does not answer a Group-Specific Query.
+
+### Reports on Other Interfaces
+
+MCR also accepts a report on an interface that is not in `querier_interfaces`. This occurs only when IGMP or PIM is on, because only then does the supervisor have the IGMP receive socket.
+
+On such an interface MCR tracks membership with the default timers and does not send queries. It ignores leaves there. It does not set `IFF_ALLMULTI` there. If no other querier is on the link, the group expires after the Group Membership Interval.
+
+### IGMP and Rules
+
+IGMP membership has an effect on rules only together with PIM:
+
+- A new membership makes a (\*,G) route when PIM is on and a static RP exists for the group. See [PIM-SM](#pim-sm).
+- An interface with members of G is an output of each protocol-learned rule for G.
+
+MCR does not add an interface with IGMP members to the outputs of a static rule.
+
+## PIM-SM
+
+| Feature | Status | RFC 7761 section |
+| --- | --- | --- |
+| Hello send and receive, with Holdtime, DR Priority and Generation ID options | Yes | §4.3.1, §4.9.2 |
+| Neighbor expiry at the Holdtime | Yes | §4.3.1 |
+| LAN Prune Delay and Address List options | No. MCR ignores them. | §4.3.3, §4.3.4 |
+| DR election: highest priority, then highest address | Yes. MCR uses the result only to detect direct sources at the RP. | §4.3.2 |
+| Static RP | Partial. See [Static RP](#static-rp). | §4.7.1 |
+| BSR | No | RFC 5059 |
+| Receive (\*,G) and (S,G) Join/Prune | Yes. They change PIM state and rules. | §4.5.1, §4.5.2 |
+| Receive (S,G,rpt) Join/Prune | No. MCR reads the entry as (S,G). | §4.5.3 |
+| Send (\*,G) Join | Partial. Only for groups with local IGMP members. | §4.5.4 |
+| Send (\*,G) Prune | No | §4.5.4 |
+| Send (S,G) Join/Prune | No | §4.5.5 |
+| Send Register | No | §4.4.1 |
+| Receive Register at the RP | Partial. MCR makes (S,G) state and tells MSDP. It does not relay the packet in the Register and does not send Register-Stop. | §4.4.2 |
+| SPT switchover | No | §4.2.1 |
+| Assert | No. MCR ignores Assert messages. | §4.6 |
+| RPF check on data packets | No | §4.2 |
+| SSM | No | §4.8 |
+
+### PIM Configuration
+
+```json5
+{
+  pim: {
+    enabled: true,
+    rp_address: "10.0.0.1",        // only when this MCR is an RP
+    interfaces: [
+      { name: "eth0", dr_priority: 100, hello_period: 30 },
+      { name: "eth1" }             // dr_priority 1, hello_period 30 s
+    ],
+    static_rp: [
+      { group: "239.0.0.0/8", rp: "10.0.0.1" }
+    ]
+  }
+}
+```
+
+PIM starts when `enabled` is `true` and `interfaces` is not empty. Each interface must have an IPv4 address. `router_id` is optional and has no effect on protocol messages.
+
+To change PIM while `mcrd` runs:
+
+```bash
+mcrctl pim enable --interface eth0 --dr-priority 100
+mcrctl pim disable --interface eth0
+mcrctl pim set-rp --group 239.0.0.0/8 --rp 10.0.0.1
+mcrctl pim set-rp-address --address 10.0.0.1
+```
+
+An interface that you enable with `mcrctl` uses a Hello period of 30 s.
+
+### Hello and DR Election
+
+MCR sends a Hello to 224.0.0.13 when PIM starts on an interface and then each `hello_period`. The Holdtime in the Hello is 3.5 × `hello_period`. MCR removes a neighbor when the Holdtime of its last Hello expires.
+
+The router with the highest DR priority is the DR. If priorities are equal, the highest address wins.
+
+`mcrctl pim add-neighbor` adds a neighbor that sends no Hello. Such a neighbor does not expire and is a candidate in the DR election. `mcrctl pim external-neighbors`, `remove-neighbor` and `clear-neighbors` show and remove these neighbors.
+
+### Static RP
+
+MCR compares only the first octet of the group with each `static_rp` entry. It ignores the prefix length. Thus `239.1.0.0/16` matches all groups in 239.0.0.0/8.
+
+Use one entry for each first octet. If two entries have the same first octet, the entry that MCR uses is not defined.
+
+MCR is the RP for a group when `rp_address` is the same as the static RP address for the group.
+
+### Join/Prune
+
+When an interface gets its first IGMP member of G, MCR adds the interface to the (\*,G) route. A static RP for G must exist. If the route is new, MCR sends a (\*,G) Join immediately. Then it sends the Join each 60 s.
+
+MCR sends the Join to 224.0.0.13 on the upstream interface with a Holdtime of 210 s. PIM must be on for the upstream interface. The upstream neighbor in the Join is the RP if the RP is a neighbor on that interface. If not, it is one of the neighbors on that interface, or the RP address if there is no neighbor.
+
+A Join that MCR receives adds the receiving interface to the downstream interfaces of the route. MCR ignores a (\*,G) Join for a group that has no static RP. A route that gets no Join for the Holdtime in the last Join loses its rule.
+
+A Prune removes the receiving interface from the PIM state. The rule changes when the Prune removes the last downstream interface, or at the next Join for the group.
+
+MCR does not examine the upstream neighbor address in a Join/Prune that it receives.
+
+### Sources at the RP
+
+The RP makes (S,G) state for a source when all of these conditions are true:
+
+- A UDP packet to a group outside 224.0.0.0/24 arrives on a PIM interface.
+- MCR is the DR on that interface.
+- MCR is the RP for the group.
+
+The (S,G) route gets the downstream interfaces that the (\*,G) route has at that time. Its rule is removed after 210 s. The (\*,G) rules stay and continue to relay the group.
+
+### PIM Limits
+
+- When IGMP membership ends, MCR does not remove the interface from the (\*,G) route. The rule and the Join refresh stay until `mcrd` restarts or the interface is disabled for PIM.
+- MCR does not send a Prune.
+- Receivers must be on the RP or on an MCR that is a PIM neighbor of the RP.
+- A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP.
+- A downstream router sees the address of MCR as the source address, because protocol-learned rules use Republish.
+- The RPF provider (`control_plane.rpf_provider`, `mcrctl pim set-rpf`) and the static RPF routes (`mcrctl pim add-rpf-route`) are stored. `mcrctl pim query-rpf` shows them. MCR does not use them to make routes or to examine packets.
+
+## MSDP
+
+| Feature | Status | RFC 3618 section |
+| --- | --- | --- |
+| TCP session on port 639 | Yes. The side that connects is not the side that the RFC specifies. | §11 |
+| KeepAlive and hold timers | Yes | §5.4, §5.5 |
+| ConnectRetry timer | Yes, 30 s, fixed | §5.6 |
+| Send SA for a local source | Partial. MCR sends the SA one time. | §5.1, §12.2.1 |
+| Receive SA and keep it in the SA cache | Yes. An entry expires 60 s after the last SA. | §4, §5.3 |
+| Flood a new SA to the other peers | Yes | §10 |
+| Peer-RPF check | No. MCR accepts all SA messages. | §10.1.3 |
+| Mesh groups | No. `mesh_group` is stored and has no effect. | §10.2 |
+| Default peer | No. `default_peer` is stored and has no effect. | Not applicable |
+| Data packet in an SA | No | §8 |
+| Rule or (S,G) Join from a received SA | No | Not applicable |
+
+### MSDP Configuration
+
+```json5
+{
+  pim: {
+    enabled: true,
+    rp_address: "10.0.0.1",
+    interfaces: [{ name: "eth0" }],
+    static_rp: [{ group: "239.0.0.0/8", rp: "10.0.0.1" }]
+  },
+  msdp: {
+    enabled: true,
+    local_address: "10.0.0.1",
+    peers: [
+      { address: "10.1.0.1", description: "RP of domain 2" }
+    ],
+    keepalive_interval: 60,   // seconds
+    hold_time: 75             // seconds, more than keepalive_interval
+  }
+}
+```
+
+Set `local_address`. MCR listens on that address and connects from it. Without it, MCR uses the first address of `lo` that is not a loopback address. If `lo` has none, MCR uses 127.0.0.1 and peers cannot connect.
+
+To change peers while `mcrd` runs:
+
+```bash
+mcrctl msdp add-peer --address 10.1.0.1 --description "RP of domain 2"
+mcrctl msdp remove-peer --address 10.1.0.1
+mcrctl msdp clear-sa-cache
+```
+
+### MSDP Sessions
+
+Each MCR listens on TCP port 639. The peer with the higher address connects. RFC 3618 specifies that the peer with the lower address connects. Thus a session between two MCR routers starts, but a session with a different MSDP router can fail to start.
+
+MCR tries to connect again each 30 s. It sends a KeepAlive each `keepalive_interval`. It closes the session when it receives nothing for `hold_time`.
+
+MCR accepts a TCP connection on port 639 from an address that is not a configured peer, and it accepts SA messages on that connection. Use a packet filter to permit only your peers.
+
+### SA Messages
+
+MCR sends an SA only when it is an RP (`rp_address` is set) and MSDP is on. It sends one SA to all connected peers in two cases: it makes (S,G) state for a source at the RP, or it receives a Register for a new source. It does not send the SA again each 60 s as RFC 3618 §5.1 specifies. Thus the entry in the SA cache of an MCR peer expires after 60 s.
+
+MCR puts each SA that it receives in the SA cache. It sends a new entry to all other connected peers.
+
+A received SA does not make a rule and does not make MCR send a Join. Thus MSDP has no effect on the packets that MCR relays. In the `msdp_sa.sh` test, the two RPs relay the group because of a PIM (\*,G) Join between them, not because of the SA.
+
+## Interfaces Without Multicast
+
+When IGMP or PIM starts on an interface, MCR examines the interface flags. It writes a warning in these cases and then starts the protocol:
+
+- The interface is down.
+- The interface does not have the `IFF_MULTICAST` flag.
+
+MCR does not start a protocol on an interface that has no IPv4 address.
+
+Example of the warning text:
+
+```text
+IGMP on gre0: Interface gre0 does not support multicast: point-to-point interface without multicast support
+```
+
+To see the flag:
+
+```bash
+ip link show eth0 | grep -o MULTICAST
+```
+
+## Example: Last-Hop Router and RP
+
+The RP has the source on `eth0` and the last-hop router on `eth1`. Its address on `eth1` is 10.1.0.1:
+
+```json5
+{
+  pim: {
+    enabled: true,
+    rp_address: "10.1.0.1",
+    interfaces: [{ name: "eth0" }, { name: "eth1" }],
+    static_rp: [{ group: "239.0.0.0/8", rp: "10.1.0.1" }]
+  }
+}
+```
+
+The last-hop router has the RP on `eth0` and the receivers on `eth1`:
+
+```json5
+{
+  pim: {
+    enabled: true,
+    interfaces: [{ name: "eth0" }],
+    static_rp: [{ group: "239.0.0.0/8", rp: "10.1.0.1" }]
+  },
+  igmp: {
+    querier_interfaces: ["eth1"]
+  }
+}
+```
+
+When a host on `eth1` joins a group in 239.0.0.0/8, the last-hop router sends a (\*,G) Join to the RP. The RP then relays the group from `eth0` to `eth1`, and the last-hop router relays it from `eth0` to `eth1`.
