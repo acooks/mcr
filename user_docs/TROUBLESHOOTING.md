@@ -76,6 +76,7 @@ The supervisor does not set the owner or the mode of the socket.
 **Fix:**
 
 1. Make sure that the supervisor runs: `pgrep -a mcrd`.
+
 2. Give `mcrctl` the socket path of the supervisor. The default of the two
    programs is `/tmp/mcrd_control.sock`. The systemd service uses
    `/run/mcr/mcrd.sock`:
@@ -289,7 +290,9 @@ kernel can stop a worker when the host has no free memory.
 ## Get Help
 
 1. Read the log: `journalctl -u mcrd -f`, or the `stderr` of the supervisor.
+
 2. Set the log level to `debug`: `mcrctl log-level set --global debug`.
+
 3. Collect this data:
 
    ```bash

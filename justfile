@@ -93,7 +93,7 @@ test-integration: build-release
 
     cargo test --test integration --no-run --release 2>/dev/null
 
-    TEST_BINARY=$(find target/release/deps -name 'integration-*' -type f -executable ! -name '*.d' | head -1)
+    TEST_BINARY=$(cargo test --test integration --no-run --release --message-format=json 2>/dev/null | jq -r 'select(.target.name == "integration" and .executable != null) | .executable' | tail -1)
     if [ -z "$TEST_BINARY" ]; then
         echo "ERROR: Integration test binary not found"
         exit 1
@@ -214,7 +214,7 @@ coverage:
 
     echo ""
     echo "Running integration tests..."
-    TEST_BINARY=$(find target/release/deps -name 'integration-*' -type f -executable ! -name '*.d' | head -1)
+    TEST_BINARY=$(cargo test --test integration --no-run --release --message-format=json 2>/dev/null | jq -r 'select(.target.name == "integration" and .executable != null) | .executable' | tail -1)
     if [ -z "$TEST_BINARY" ]; then
         echo "ERROR: Integration test binary not found"
         exit 1

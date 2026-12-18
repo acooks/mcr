@@ -176,4 +176,4 @@ Each recipe from `test-integration` to `test-performance` and `set-caps` runs `b
 
 - Integration tests: each `mcrd` instance writes its log to `/tmp/test_mcr_<pid>_<n>.log`. Run the test binary with `--nocapture`.
 - Topology tests: run the script directly, for example `sudo -E tests/topologies/chain_3hop.sh`. Each `mcrd` instance writes its log to `/tmp/<name>.log`, for example `/tmp/mcr1.log`.
-- The recipes find the integration test binary with `find target/release/deps -name 'integration-*' | head -1`. If that directory holds more than one such binary, the recipe can run an old one. Run the path that `cargo test --no-run` prints.
+- The recipes ask Cargo for the path of the integration test binary (`--message-format=json`, read with `jq`). Since Rust 1.100, test binaries are not in `target/release/deps`.

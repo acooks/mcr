@@ -65,7 +65,6 @@ Open work:
 - **Defect: stale test helpers.** `tests/integration/common/stats.rs:99` has a fallback for a periodic `[STATS:Ingress]` line that the worker no longer writes. `tests/capabilities_test.sh` checks a relay socket and CAP_CHOWN that the code no longer uses.
 - **Defect: topology script errors.** The header of `tests/topologies/tunnel_multicast.sh` says it tests forwarding over GRE, but it checks interface flags only. `pim_join.sh` and `msdp_sa.sh` add the receiver namespace without first removing one that a killed run left, so the next run fails.
 - **Defect: unused files.** Nothing runs `scripts/run-tests-in-netns.sh`, `scripts/build_strategy_doc.sh` (its `strategy/` directory is gone), `.config/nextest.toml`, `tests/performance/compare_socat_bridge.sh` or `tests/performance/multi_stream_scaling.sh`. `tests/performance/compare_socat_chain.sh` and `tests/reference/socat_chain_test.sh` are used only by those scripts. Delete them or connect them to a recipe.
-- **Defect: `just test-integration` and `just coverage` can run an old binary.** They take the first `target/release/deps/integration-*` that `find` lists, and old builds leave more than one there. Use the path that `cargo test --no-run --message-format=json` gives.
 - **The `integration_test` feature enables nothing.** It gated an experiment binary that is gone. Remove it from `Cargo.toml`, the justfile, `scripts/pre-commit`, `tarpaulin.toml` and CI.
 
 ## Documentation
