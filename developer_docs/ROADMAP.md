@@ -58,5 +58,4 @@ Open work:
 
 ## Packaging
 
-- **Decap ports below 1024 do not bind.** Workers keep CAP_NET_RAW only. A decap listener on a port below 1024 needs CAP_NET_BIND_SERVICE, which the worker drops (`user_docs/REFERENCE.md`).
 - **The systemd unit is not tested on a real host.** The checks run in user namespaces and with `setcap`. Check on a host with systemd that the workers start, that `systemctl reload` is refused, and that SIGHUP does not stop `mcrd`.

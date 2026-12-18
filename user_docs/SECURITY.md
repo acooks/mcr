@@ -130,6 +130,22 @@ sudo mcrd supervisor --control-socket-path /run/mcr/mcrd.sock
 
 `packaging/systemd/mcrd.sysusers` creates the user `mcr`.
 
+The unit gives only the necessary capabilities. MSDP, a decap rule on a port
+below 1024, and the other uses of `CAP_NET_ADMIN` in [Capabilities](#capabilities)
+need more. Add them with a drop-in, in both lines:
+
+```bash
+sudo systemctl edit mcrd
+```
+
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE
+```
+
+The workers do not get the added capabilities.
+
 ## Scope
 
 MCR has these protections:

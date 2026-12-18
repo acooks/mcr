@@ -9,7 +9,8 @@ Type=simple
 User=mcr
 Group=mcr
 
-# Grant only the required capabilities
+# Grant only the required capabilities. MSDP (TCP port 639) and decap ports
+# below 1024 also need CAP_NET_BIND_SERVICE: see user_docs/SECURITY.md.
 AmbientCapabilities=CAP_NET_RAW CAP_SETUID CAP_SETGID
 CapabilityBoundingSet=CAP_NET_RAW CAP_SETUID CAP_SETGID
 
