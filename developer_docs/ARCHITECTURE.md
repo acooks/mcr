@@ -25,7 +25,7 @@ These functions are not in the code:
 
 ### 1. Simplicity Through Unification
 
-A worker has one thread and one `io_uring`. It waits on that ring for everything it serves: socket readiness, commands and timers. It does its packet I/O with direct non-blocking calls (`recvmmsg`, `send`, `sendmsg`). The supervisor runs its tasks, which are less time-critical, on `tokio`.
+A worker has one thread and one `io_uring`. It waits on that ring for everything it serves: socket readiness, commands and timers. It reads captured packets from a receive ring mapped into its memory, and sends with direct non-blocking calls (`send`, `sendmsg`). The supervisor runs its tasks, which are less time-critical, on `tokio`.
 
 ### 2. Kernel-Managed State
 
@@ -121,15 +121,15 @@ The workers of one interface share a `PACKET_FANOUT_CPU` group. The kernel gives
 ### Event Loop
 
 1. **Readiness:** A single-shot io_uring poll on the capture socket, and one on the decap listener, completes when the socket is readable. The worker arms the next poll only after a batch comes back short. A multishot poll stays armed while the worker reads. Under a flood, each arrival would then wake the worker and interrupt its CPU.
-2. **Ingress:** For each readable socket, the worker reads up to 64 packets with one non-blocking `recvmmsg` into its own fixed buffers. A full batch leaves the socket marked readable. The loop then handles its other completions without blocking and reads again. Thus a socket that never empties cannot delay commands or timers.
+2. **Ingress:** The capture socket has a TPACKET_V2 receive ring of 1024 slots of 2048 bytes, which the worker maps (`rx_ring.rs`). The kernel writes each frame into a slot and gives the slot to the worker at once. In each pass the worker relays up to 64 frames where they lie, and gives each slot back when its copies are sent. A frame longer than 1972 bytes does not fit in a slot: it is truncated and counted in `oversize_dropped`. The decap listener, and a capture socket that cannot have a ring, are read with one non-blocking `recvmmsg` of up to 64 packets into fixed buffers. A full batch, or a ring with more frames, leaves the socket marked readable. The loop then handles its other completions without blocking and reads again. Thus a socket that never empties cannot delay commands or timers.
 3. **Egress:** The worker sends each copy of a packet with a non-blocking `send` or `sendmsg` from the receive buffer. It sends all copies before it handles the next packet.
 4. **Waiting:** When no socket is readable, the worker makes its one blocking call. This is an `io_uring_enter` that submits the queued requests and waits for one completion. Where the kernel accepts `IORING_ENTER_NO_IOWAIT`, the worker sets it, so the kernel does not count an idle worker as waiting on I/O.
 
-A wakeup costs one `recvmmsg`, and each copy costs one send. At fan-out, the kernel send path (about 1 µs for each copy) sets the cost. Sends batched through io_uring measured the same as direct calls.
+Reading a frame from the ring costs no system call, and each copy costs one send. At fan-out, the kernel send path (about 1 µs for each copy) sets the cost. Sends batched through io_uring measured the same as direct calls.
 
 ### Capture
 
-- **Capture socket:** The supervisor opens one `AF_PACKET` socket for each worker and binds it to the interface with `ETH_P_ALL`. The socket requests a 1 MB receive queue. When the queue is full, the kernel drops frames, and the worker counts them in `capture_dropped`.
+- **Capture socket:** The supervisor opens one `AF_PACKET` socket for each worker and binds it to the interface with `ETH_P_ALL`. The worker gives the socket a receive ring of 1024 frames (2 MB). When the ring is full, the kernel drops frames, and the worker counts them in `capture_dropped`. The 1 MB receive queue the supervisor requests is used only if the ring cannot be set up.
 - **Group membership:** The supervisor does not join the group of a rule on the input interface. The interface must already receive the frames of the group. When an IGMP querier runs on an interface, the supervisor sets `IFF_ALLMULTI` on that interface.
 - **Kernel filter:** A classic BPF filter on the capture socket selects the frames that the kernel copies to userspace (`src/worker/tap_filter.rs`). The filter accepts only IPv4. It never accepts a frame that the host sent (`PACKET_OUTGOING`), because such a frame would loop. It accepts every multicast destination, so the worker still counts fragments and packets for groups without a rule. It accepts a unicast destination only when a rule with outputs names it. For a rule with input group `0.0.0.0`, it accepts the protocol and UDP port of the rule. The worker builds the filter again each time its rules change. Without the filter, the kernel would copy every unicast frame on the interface to each worker.
 - **Unfinished checksums:** A local sender with TX checksum offload leaves the L4 checksum for the interface to finish. A veth or tap interface passes the frame on unfinished. The worker opens the capture socket with `PACKET_VNET_HDR`, so each frame arrives after a `virtio_net_hdr`. When that header says the checksum is still necessary, the worker finishes it at `csum_start + csum_offset`. It does this before an egress mode uses the frame. For VXLAN from an interface with offload, the unfinished checksum is the inner one. Republish would otherwise send it unchanged.
@@ -189,7 +189,7 @@ A Decap rule names a UDP port. The worker binds a UDP listener to that port on i
 flowchart LR
     subgraph "Worker (one thread, one io_uring)"
         BPF[BPF Filter] --> AF[AF_PACKET Capture Socket];
-        AF --> RECV[recvmmsg Batch];
+        AF --> RECV[Receive Ring];
         RECV --> PARSE[Parse Headers];
         PARSE --> LOOKUP{Rule Lookup};
         LOOKUP -- Match --> MODE{Egress Mode};

@@ -21,7 +21,8 @@ MCR cannot relay without these kernel features:
 | Feature | Use |
 | :------ | :-- |
 | io_uring with the requests `IORING_OP_POLL_ADD`, `IORING_OP_POLL_REMOVE`, `IORING_OP_TIMEOUT` and `IORING_OP_READ` | A worker waits for packets, timers and supervisor commands. |
-| `recvmmsg` | A worker reads up to 64 packets in one call. |
+| `AF_PACKET` receive ring (`PACKET_RX_RING`, TPACKET_V2) | A worker reads captured packets from a ring mapped into its memory. |
+| `recvmmsg` | A worker reads up to 64 packets in one call from the decap listener, and from a capture socket that cannot have a ring. |
 | `AF_PACKET` sockets with a classic BPF socket filter | The capture socket, and the egress socket of Forward mode. |
 | `PACKET_FANOUT` in CPU mode | The kernel divides the packets of one interface between the workers of that interface. |
 

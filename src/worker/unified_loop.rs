@@ -327,6 +327,38 @@ impl std::hash::BuildHasher for PackedSipState {
 
 type SeededMap<K, V> = HashMap<K, V, PackedSipState>;
 
+/// A flow: (source, group, protocol, port) of the captured packet.
+type FlowKey = (Ipv4Addr, Ipv4Addr, u8, u16);
+
+/// Egress sockets kept in [`UnifiedDataPlane::sock_cache`].
+const SOCK_CACHE_LEN: usize = 16;
+
+/// Add to a flow's counters. When the table holds `max` flows (0: no
+/// limit), the flow with the fewest packets is evicted first.
+fn add_flow(
+    flows: &mut SeededMap<FlowKey, FlowCounters>,
+    evicted: &mut u64,
+    max: usize,
+    key: FlowKey,
+    packets: u64,
+    bytes: u64,
+) {
+    // TODO(perf): LRU or min-heap for O(1) eviction at high flow counts
+    if max > 0 && flows.len() >= max && !flows.contains_key(&key) {
+        if let Some(k) = flows
+            .iter()
+            .min_by_key(|(_, c)| c.packets_relayed)
+            .map(|(k, _)| *k)
+        {
+            flows.remove(&k);
+            *evicted += 1;
+        }
+    }
+    let counter = flows.entry(key).or_default();
+    counter.packets_relayed += packets;
+    counter.bytes_relayed += bytes;
+}
+
 /// Key for the egress socket cache: (interface, dest_addr, ttl, source_ip, protocol)
 type EgressSocketKey = (IfaceId, SocketAddr, u8, Ipv4Addr, u8);
 
@@ -425,6 +457,11 @@ pub struct UnifiedDataPlane {
     capture_poll_armed: bool,
     // Readable as last seen: a poll completion, or a full batch read.
     capture_readable: bool,
+    // The capture socket's receive ring, or None to read it with recvmmsg.
+    rx_ring: Option<super::rx_ring::RxRing>,
+    // Packets queued on the capture socket before its ring was set up; the
+    // ring never sees them, so they are read with recvmmsg first.
+    queued_before_ring: bool,
     decap_poll_armed: bool,
     decap_readable: bool,
     // Bumped whenever the decap listener is replaced or closed.
@@ -489,11 +526,19 @@ pub struct UnifiedDataPlane {
 
     // Per-flow counters for stats reporting (keyed by input_source,
     // input_group, input_protocol, input_port)
-    flow_counters: SeededMap<(Ipv4Addr, Ipv4Addr, u8, u16), FlowCounters>,
+    flow_counters: SeededMap<FlowKey, FlowCounters>,
+    // Packets and bytes of the last packet's flow not yet added to
+    // `flow_counters`: consecutive packets of one flow cost one hash, not
+    // one each. Added when the flow changes and before counters are read.
+    flow_pending: Option<(FlowKey, u64, u64)>,
 
     // Egress (keyed by interface, dest, TTL, source_ip, protocol)
     // Value: the socket and the ifindex of the device it is bound to.
     egress_sockets: SeededMap<EgressSocketKey, (OwnedFd, i32)>,
+    // The first SOCK_CACHE_LEN keys found in `egress_sockets`, with their
+    // descriptor and ifindex, searched before it: comparing a few keys costs
+    // less than hashing one with SipHash. Emptied whenever the map changes.
+    sock_cache: Vec<(EgressSocketKey, RawFd, i32)>,
     // Per-output AF_PACKET sockets for Forward-mode sends (keyed by ifindex).
     // Each socket is bound to its output interface so send() targets that interface.
     forward_sockets: FastMap<i32, OwnedFd>,
@@ -696,6 +741,10 @@ impl UnifiedDataPlane {
             decap_readable: false,
             decap_generation: 0,
             esp_reassembly: Default::default(),
+            rx_ring: None,
+            queued_before_ring: false,
+            flow_pending: None,
+            sock_cache: Vec::with_capacity(SOCK_CACHE_LEN),
             interface_name: interface_name.to_string(),
             bound_ifindex,
             capture_down: false,
@@ -734,6 +783,24 @@ impl UnifiedDataPlane {
         };
 
         // Submit initial command read
+        match super::rx_ring::RxRing::new(unified.recv_socket.as_raw_fd()) {
+            Ok(ring) => {
+                unified.rx_ring = Some(ring);
+                unified.queued_before_ring = true;
+                unified.logger.info(
+                    Facility::DataPlane,
+                    &format!(
+                        "capture: receive ring of {} frames of {} bytes",
+                        super::rx_ring::FRAMES,
+                        super::rx_ring::FRAME_SIZE
+                    ),
+                );
+            }
+            Err(e) => unified.logger.warning(
+                Facility::DataPlane,
+                &format!("capture: no receive ring ({e}); reading with recvmmsg"),
+            ),
+        }
         unified.submit_command_read()?;
         unified.ring.submit()?;
 
@@ -1015,6 +1082,16 @@ impl UnifiedDataPlane {
     /// Get current flow stats with calculated rates
     /// This method is mutable because it updates rate calculation snapshots
     pub fn get_flow_stats(&mut self) -> Vec<crate::FlowStats> {
+        if let Some((key, packets, bytes)) = self.flow_pending.take() {
+            add_flow(
+                &mut self.flow_counters,
+                &mut self.stats.flow_counters_evicted,
+                self.config.max_flow_counters,
+                key,
+                packets,
+                bytes,
+            );
+        }
         let now = Instant::now();
 
         self.flow_counters
@@ -1556,10 +1633,18 @@ impl UnifiedDataPlane {
 
     /// Read one batch from the capture socket and relay it.
     fn drain_capture(&mut self) -> Result<()> {
+        if self.rx_ring.is_some() && !self.queued_before_ring {
+            return self.drain_ring();
+        }
         let mut batch = std::mem::take(&mut self.recv_batch);
         let handled = match batch.recv(self.recv_socket.as_raw_fd()) {
             Ok(n) => {
                 self.capture_readable = n == RECV_BATCH;
+                if self.queued_before_ring && n < RECV_BATCH {
+                    // The queue is empty: read the ring from now on.
+                    self.queued_before_ring = false;
+                    self.capture_readable = true;
+                }
                 let mut handled = Ok(());
                 for (buf, len, truncated) in batch.datagrams(n) {
                     handled = if truncated {
@@ -1580,6 +1665,36 @@ impl UnifiedDataPlane {
             }
         };
         self.recv_batch = batch;
+        handled
+    }
+
+    /// Relay up to [`RECV_BATCH`] frames from the capture socket's ring.
+    fn drain_ring(&mut self) -> Result<()> {
+        let Some(mut ring) = self.rx_ring.take() else {
+            return Ok(());
+        };
+        let vnet = if self.vnet_hdr { VNET_HDR_LEN } else { 0 };
+        let mut handled = Ok(());
+        let n = ring.take(vnet, RECV_BATCH, |frame, truncated| {
+            handled = if truncated {
+                self.count_oversize();
+                Ok(())
+            } else {
+                let len = frame.len();
+                self.handle_frame(frame, len)
+            };
+            handled.is_ok()
+        });
+        self.capture_readable = ring.ready();
+        self.rx_ring = Some(ring);
+        if n == 0 {
+            // Woken with an empty ring: the socket has an error (ENETDOWN
+            // when the device goes down). Reading SO_ERROR clears it, which
+            // a recv would have done; left set, every poll ends at once.
+            if let Some(errno) = take_socket_error(self.recv_socket.as_raw_fd()) {
+                return self.handle_recv_error(-errno);
+            }
+        }
         handled
     }
 
@@ -2155,26 +2270,26 @@ impl UnifiedDataPlane {
                 // Update per-flow counters (use packet key for granular stats)
                 if self.config.track_stats && !self.targets.is_empty() {
                     let flow_key = (src_ip, dst_ip, protocol, port);
-                    // TODO(perf): LRU or min-heap for O(1) eviction at high flow counts
-                    if self.config.max_flow_counters > 0
-                        && self.flow_counters.len() >= self.config.max_flow_counters
-                        && !self.flow_counters.contains_key(&flow_key)
-                    {
-                        // Evict the flow with the lowest packet count (least active)
-                        if let Some(key_to_evict) = self
-                            .flow_counters
-                            .iter()
-                            .min_by_key(|(_, c)| c.packets_relayed)
-                            .map(|(k, _)| *k)
-                        {
-                            self.flow_counters.remove(&key_to_evict);
-                            self.stats.flow_counters_evicted += 1;
+                    let bytes = fwd_payload_len as u64;
+                    match &mut self.flow_pending {
+                        Some((key, packets, sum)) if *key == flow_key => {
+                            *packets += 1;
+                            *sum += bytes;
+                        }
+                        pending => {
+                            if let Some((key, packets, sum)) = pending.replace((flow_key, 1, bytes))
+                            {
+                                add_flow(
+                                    &mut self.flow_counters,
+                                    &mut self.stats.flow_counters_evicted,
+                                    self.config.max_flow_counters,
+                                    key,
+                                    packets,
+                                    sum,
+                                );
+                            }
                         }
                     }
-
-                    let counter = self.flow_counters.entry(flow_key).or_default();
-                    counter.packets_relayed += 1;
-                    counter.bytes_relayed += fwd_payload_len as u64;
                 }
             }
         }
@@ -2387,12 +2502,26 @@ impl UnifiedDataPlane {
             source_ip,
             target.protocol,
         );
-        if let Some((socket_fd, ifindex)) = self.egress_sockets.get(&key) {
-            let (fd, ifindex) = (socket_fd.as_raw_fd(), *ifindex);
+        let cached = self
+            .sock_cache
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|&(_, fd, ifindex)| (fd, ifindex));
+        let found = cached.or_else(|| {
+            let (socket, ifindex) = self.egress_sockets.get(&key)?;
+            let entry = (socket.as_raw_fd(), *ifindex);
+            if self.sock_cache.len() < SOCK_CACHE_LEN {
+                self.sock_cache.push((key, entry.0, entry.1));
+            }
+            Some(entry)
+        });
+        if let Some((fd, ifindex)) = found {
             let prefix = target.shim.as_ref().map_or(&[][..], |s| &s[..]);
             let sent = send_from(fd, prefix, payload, target.tos);
             return self.count_send(sent, target.iface, ifindex);
         }
+        // The map changes below: cached descriptors may be closed.
+        self.sock_cache.clear();
         let name = Arc::clone(&self.ifaces[target.iface as usize].name);
         // Check if we need to evict old sockets
         if self.config.max_egress_sockets > 0
@@ -2960,6 +3089,24 @@ fn send_from(fd: RawFd, prefix: &[u8], payload: &[u8], tos: u8) -> std::io::Resu
     } else {
         Ok(sent as usize)
     }
+}
+
+/// Read and clear a socket's pending error (SO_ERROR): `Some(errno)`, or
+/// `None` if there is none.
+fn take_socket_error(fd: RawFd) -> Option<i32> {
+    let mut err: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `err` and `len` outlive the call, and `len` is its size.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut err as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    (r == 0 && err != 0).then_some(err)
 }
 
 /// [`RECV_BATCH`] buffers of [`RECV_BUF_LEN`] bytes and the `recvmmsg`
@@ -5406,6 +5553,42 @@ mod tests {
         packet
     }
 
+    /// Given packets of two flows interleaved, and the flow stats read
+    /// between them, every packet is counted once in its own flow: the
+    /// count kept for the last flow is added before the stats are read and
+    /// when the flow changes.
+    #[test]
+    fn interleaved_flows_are_each_counted_once() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_esp_rule("esp-any", "239.0.0.42"))
+            .unwrap();
+        let a = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1]);
+        let b = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 2]);
+        let count = |dp: &mut UnifiedDataPlane| {
+            let mut flows: Vec<(Option<Ipv4Addr>, u64)> = dp
+                .get_flow_stats()
+                .into_iter()
+                .map(|f| (f.input_source, f.packets_relayed))
+                .collect();
+            flows.sort();
+            flows
+        };
+
+        for frame in [&a, &a, &b, &a] {
+            recv_frame(&mut dp, frame).unwrap();
+        }
+        let (src_a, src_b) = (
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
+            Some(Ipv4Addr::new(10, 0, 0, 2)),
+        );
+        assert_eq!(count(&mut dp), vec![(src_a, 3), (src_b, 1)]);
+
+        for frame in [&a, &b, &b] {
+            recv_frame(&mut dp, frame).unwrap();
+        }
+        assert_eq!(count(&mut dp), vec![(src_a, 4), (src_b, 3)]);
+    }
+
     /// Given one any-source rule for a group and packets to that group from
     /// two sources, the flow stats count each source apart and name the
     /// interface the packets arrived on. A reader can then tell that one
@@ -6337,6 +6520,106 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "no send waited: {elapsed:?}"
         );
+    }
+
+    /// Given room for one egress socket and copies to two groups, every
+    /// copy reaches its own group. The second copy to group 3 finds its
+    /// socket in the map and caches it; the copy to group 4 evicts that
+    /// socket, and the next socket gets its descriptor number, so a cache
+    /// entry kept past the eviction would send group 3's copy to group 4.
+    ///
+    /// Needs CAP_NET_ADMIN and CAP_SYS_ADMIN for a private network
+    /// namespace: `unshare -Urn <test binary> --ignored <name>`, or root.
+    #[test]
+    #[ignore]
+    fn evicted_egress_sockets_are_not_used_from_the_cache() {
+        let dests = std::thread::spawn(|| {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            // SAFETY: unshare(2) with a flag constant; this thread only.
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+            assert_eq!(rc, 0, "unshare: {}", std::io::Error::last_os_error());
+            for cmd in [
+                "ip link add ev0 type dummy",
+                "ip addr add 10.78.0.1/24 dev ev0",
+                "ip link set ev0 up",
+            ] {
+                let ok = std::process::Command::new("sh")
+                    .args(["-c", cmd])
+                    .status()
+                    .unwrap();
+                assert!(ok.success(), "{cmd}");
+            }
+            let ifindex = socket_helpers::get_interface_index("ev0").unwrap();
+            let eth_p_all = (libc::ETH_P_ALL as u16).to_be();
+            // SAFETY: socket(2); the fd is owned by `tap` from here on.
+            let tap = unsafe {
+                let fd = libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, i32::from(eth_p_all));
+                assert!(fd >= 0, "AF_PACKET: {}", std::io::Error::last_os_error());
+                OwnedFd::from_raw_fd(fd)
+            };
+            // SAFETY: a zeroed sockaddr_ll is valid; bind reads its size.
+            unsafe {
+                let mut sll: libc::sockaddr_ll = std::mem::zeroed();
+                sll.sll_family = libc::AF_PACKET as u16;
+                sll.sll_protocol = eth_p_all;
+                sll.sll_ifindex = ifindex;
+                let r = libc::bind(
+                    tap.as_raw_fd(),
+                    (&sll as *const libc::sockaddr_ll).cast(),
+                    std::mem::size_of::<libc::sockaddr_ll>() as u32,
+                );
+                assert_eq!(r, 0);
+            }
+
+            let (mut dp, _sup) = create_test_data_plane();
+            dp.config.max_egress_sockets = 1;
+            let ev0 = dp.intern(&Arc::from("ev0"));
+            let body = b"copy";
+            let groups = [3u8, 3, 4, 3, 4, 4, 3];
+            for group in groups {
+                let target = ForwardingTarget {
+                    payload_offset: 0,
+                    payload_len: body.len(),
+                    shim: None,
+                    dest_addr: format!("239.1.2.{group}:5000").parse().unwrap(),
+                    iface: ev0,
+                    multicast_ttl: 4,
+                    source_ip: None,
+                    protocol: 17,
+                    egress: crate::EgressMode::Republish,
+                    ttl_policy: crate::TtlPolicy::Decrement,
+                    dst_mac: None,
+                    tos: 0,
+                };
+                dp.send_target(body, &target).unwrap();
+            }
+            assert_eq!(dp.stats.packets_sent, 7);
+            assert_eq!(dp.stats.egress_sockets_evicted, 4);
+
+            let mut dests = Vec::new();
+            let mut buf = [0u8; 2048];
+            while dests.len() < groups.len() {
+                // SAFETY: recv writes at most buf.len() bytes into buf.
+                let n = unsafe {
+                    libc::recv(
+                        tap.as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n < 0 {
+                    break;
+                }
+                if n >= 20 && buf[9] == 17 {
+                    dests.push(buf[19]);
+                }
+            }
+            dests
+        })
+        .join()
+        .unwrap();
+        assert_eq!(dests, [3, 3, 4, 3, 4, 4, 3]);
     }
 
     /// Given Republish sends queued with two TOS values and an unmarked one

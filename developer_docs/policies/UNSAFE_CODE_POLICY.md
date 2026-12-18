@@ -80,11 +80,12 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
 | File | Blocks | Purpose |
 | ---- | ------ | ------- |
-| `worker/unified_loop.rs` | 57 | io_uring submission, socket system calls (`recvmmsg`, `send`, `sendmsg`, `setsockopt`, `ioctl`), file descriptor ownership. The test module holds 20 of the blocks. |
+| `worker/unified_loop.rs` | 62 | io_uring submission, socket system calls (`recvmmsg`, `getsockopt`, `send`, `sendmsg`, `setsockopt`, `ioctl`), file descriptor ownership. The test module holds 24 of the blocks. |
+| `worker/rx_ring.rs` | 14 | The capture receive ring: `setsockopt`, `mmap` and `munmap`, reads and writes of the slot headers the kernel shares, `unsafe impl Send`. The test module holds 5 of the blocks. |
 | `supervisor/socket_helpers.rs` | 21 | Socket creation, `setsockopt` and `getsockopt`, file descriptor ownership. One of the lines is a documentation comment. |
-| `supervisor/protocol_state.rs` | 14 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access. |
+| `supervisor/protocol_state.rs` | 16 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. |
 | `logging/ringbuffer.rs` | 6 | Access to ring buffer slots through `UnsafeCell`. The file also has one `unsafe impl Sync`. |
-| `supervisor/netlink_monitor.rs` | 6 | Netlink socket: `socket`, `bind`, `recv`, `close`. |
+| `supervisor/netlink_monitor.rs` | 7 | Netlink socket: `socket`, `bind`, `recv`, `close`, `AsyncFd::register`. |
 | `worker/mod.rs` | 5 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. |
 | `traffic_generator.rs` | 4 | `sendmmsg` and its message headers. |
 | `worker/tap_filter.rs` | 3 | `setsockopt(SO_ATTACH_FILTER)`. The test module holds 2 of the blocks. |
@@ -96,10 +97,10 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
 | Measure | Value |
 | ------- | ----- |
-| Unsafe blocks | 123 |
-| Unsafe lines | 129 |
-| All lines in `src/` | 41599 |
-| Unsafe percentage | 0.31% |
+| Unsafe blocks | 145 |
+| Unsafe lines | 152 |
+| All lines in `src/` | 42206 |
+| Unsafe percentage | 0.36% |
 
 The block count is more than the limit of 36, so `just unsafe-check` fails.
 There is no `unsafe fn` in `src/`.

@@ -11,6 +11,7 @@ pub mod command_reader;
 pub mod data_plane_integrated;
 pub mod esp_reassembly;
 pub mod packet_parser;
+pub mod rx_ring;
 pub mod stats_writer;
 pub mod tap_filter;
 pub mod unified_loop;

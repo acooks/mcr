@@ -1,7 +1,7 @@
 # ADR 001: Data Plane Buffer Management Strategy
 
-- **Status:** Accepted. Analysis corrected 2026-10-16 (see Correction). Measured
-  comparison of 2026-12-18: [PERFORMANCE.md](../PERFORMANCE.md).
+- **Status:** Superseded 2026-12-18: the capture socket now has a `PACKET_MMAP`
+  receive ring (see Outcome). Analysis corrected 2026-10-16 (see Correction).
 - **Date:** 2025-12-03
 - **Subject:** Zero-copy ingress (`PACKET_MMAP`, `IORING_OP_RECV_ZC`) compared with the implementation of that date.
 
@@ -59,3 +59,20 @@ The data plane now works as follows:
 The head-of-line argument against `PACKET_MMAP` is no longer correct as written. Sends are synchronous, so a ring slot would be free when its sends return. This has not been measured. At fan-out, the kernel send path (about 1 µs for each copy) costs more than the receive copy.
 
 For the current data plane, see [ARCHITECTURE.md](../ARCHITECTURE.md), section 4.
+
+## Outcome (2026-12-18)
+
+The capture socket now has a TPACKET_V2 receive ring (`PACKET_MMAP`). The
+reasons for the rejection do not apply to the current data plane:
+
+- **Buffer lifetime:** sends are synchronous, so a slot is free when the
+  copies of its frame are sent. The worker gives it back then.
+- **Polling model:** the ring is polled with the same single-shot io_uring
+  poll as before. There is no second polling model.
+- **Cost:** reading from the ring removes the copy and the `recvmmsg` call.
+  For the measured effect, see [PERFORMANCE.md](../PERFORMANCE.md).
+
+TPACKET_V3 was measured too, and is not used. It gives the worker blocks of
+frames, when a block is full or after a timeout of at least 1 ms. At steady
+moderate rates it costs less, but it holds packets back by up to the timeout.
+`IORING_OP_RECV_ZC` is still not used: it serves TCP only.

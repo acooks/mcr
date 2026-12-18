@@ -29,7 +29,8 @@ It starts the workers, sends them the rules, and serves the control socket.
 Each worker relays the packets of one interface on one thread.
 
 A worker polls its capture socket, an `AF_PACKET` socket, with `io_uring`.
-When the capture socket is readable, the worker reads up to 64 packets with one `recvmmsg` call.
+The kernel writes each captured packet into a receive ring that the worker maps into its memory.
+The worker reads the packets there, without a system call or a copy.
 The worker sends each copy with a non-blocking `send` or `sendmsg` call.
 If an egress socket cannot take a copy, the worker drops the copy and counts the drop.
 
