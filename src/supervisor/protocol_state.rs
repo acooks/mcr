@@ -2283,6 +2283,7 @@ impl ProtocolState {
                 result.add_action(MribAction::RemoveStarGRoute { group });
             }
             TimerType::PimSGExpiry { source, group } => {
+                self.pim_state.sg.remove(&(source, group));
                 result.add_action(MribAction::RemoveSgRoute { source, group });
             }
             TimerType::PimJoinExpiry {
@@ -4484,6 +4485,33 @@ mod tests {
         }));
         assert!(!state.pim_state.star_g.contains_key(&LEAVE_GROUP));
         assert!(state.mrib.get_star_g_route(LEAVE_GROUP).is_none());
+    }
+
+    /// When the (S,G) expiry timer fires, the (S,G) entry leaves the PIM
+    /// state as well as the MRIB.
+    #[test]
+    fn sg_expiry_removes_the_pim_state_entry() {
+        use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
+        use crate::protocols::PacketBuilder;
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        let mut builder = PimJoinPruneBuilder::new(Ipv4Addr::new(10, 0, 1, 1), 210);
+        builder.add_group(JoinPruneGroup::sg_join(LEAVE_GROUP, source));
+        state.process_event(ProtocolEvent::Pim(PimEvent::PacketReceived {
+            interface: "eth1".to_string(),
+            src_ip: Ipv4Addr::new(10, 0, 1, 2),
+            msg_type: 3,
+            payload: builder.build()[4..].to_vec(),
+        }));
+        assert!(state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimSGExpiry {
+            source,
+            group: LEAVE_GROUP,
+        }));
+        assert!(!state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+        assert!(state.mrib.get_sg_route(source, LEAVE_GROUP).is_none());
     }
 
     /// RFC 3376 6.6.3.1: after a Leave, the querier sends Group-Specific
