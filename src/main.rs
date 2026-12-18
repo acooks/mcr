@@ -195,7 +195,7 @@ fn main() -> Result<()> {
                 fanout_group_id,
             };
             // Worker uses single-threaded tokio runtime for FD receiving,
-            // then runs synchronous io_uring-based data plane loop.
+            // then runs the data plane loop (io_uring waits, plain socket I/O).
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
