@@ -64,8 +64,12 @@ pub enum TimerType {
         interface: String,
         neighbor: Ipv4Addr,
     },
-    /// PIM Join/Prune timer
-    PimJoinPrune { interface: String, group: Ipv4Addr },
+    /// PIM upstream Join Timer (RFC 7761 §4.5.4 JT(*,G) for no `source`,
+    /// §4.5.5 JT(S,G)): send the periodic Join upstream
+    PimJoinPrune {
+        source: Option<Ipv4Addr>,
+        group: Ipv4Addr,
+    },
     /// PIM (*,G) state expiry
     PimStarGExpiry { group: Ipv4Addr },
     /// PIM (S,G) state expiry

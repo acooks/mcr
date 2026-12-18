@@ -5,6 +5,7 @@ mod actions;
 mod command_handler;
 mod event_subscription;
 mod netlink_monitor;
+mod pim_upstream;
 mod protocol_state;
 pub mod socket_helpers;
 mod timer_manager;

@@ -9,7 +9,7 @@ The supervisor runs the three protocols. They use IPv4 only. For static rules an
 | Protocol | Works | Does not work |
 | --- | --- | --- |
 | IGMP | Querier, querier election, group membership from IGMPv1, IGMPv2 and IGMPv3 hosts | Per-source state |
-| PIM-SM | Hello, DR election, static RP, (\*,G) Join for local IGMP members, rules from received Joins | Register send, Register-Stop, Join propagation, Prune send, (S,G) Join send, Assert, BSR, SPT switchover |
+| PIM-SM | Hello, DR election, static RP, rules from received Joins, (\*,G) and (S,G) Join and Prune send | Register send, Register-Stop, Join suppression, Prune override, Assert, BSR, SPT switchover |
 | MSDP | TCP sessions, keepalive, SA send, SA cache, SA flood | Effect on rules, peer-RPF check, mesh groups, periodic SA |
 
 IGMP membership alone does not make a rule. A rule comes from a PIM route or from a static rule. An interface with IGMP members can become an output of such a rule.
@@ -20,10 +20,10 @@ PIM-SM works for these router roles:
 | --- | --- |
 | Last-hop router | Works. An IGMP join makes a (\*,G) route and a Join to the RP. |
 | RP | Works for a source whose packets arrive on a PIM interface of the RP. |
-| Router between the last-hop router and the RP | Does not work. MCR does not send a Join upstream for a Join that it receives. |
+| Router between the last-hop router and the RP (transit router) | Works for (\*,G) and (S,G) on point-to-point links. MCR sends a Join upstream for a Join that it receives, and a Prune when the last downstream goes. See [Join/Prune](#joinprune). |
 | First-hop router | Does not work. MCR does not send Register messages. |
 
-The topology tests `protocol_forward.sh`, `pim_join.sh` and `msdp_sa.sh` in `tests/topologies/` test the two roles that work. No test uses a PIM or MSDP router that is not MCR.
+The topology tests `protocol_forward.sh`, `pim_join.sh`, `pim_transit.sh` and `msdp_sa.sh` in `tests/topologies/` test the three roles that work. No test uses a PIM or MSDP router that is not MCR.
 
 ## From Protocol State to Rules
 
@@ -189,7 +189,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 - A new membership makes a (\*,G) route when PIM is on and a static RP exists for the group. See [PIM-SM](#pim-sm).
 - An interface with members of G is an output of each protocol-learned rule for G.
 - An interface with members of G is an output of each static rule for G, except Encap and Decap rules. See [Static Rules and Protocol-Learned Rules](#static-rules-and-protocol-learned-rules).
-- When the group expires on an interface (after a leave, or at the end of the Group Membership Interval), the interface stops being an output of the (\*,G) and (S,G) routes for G. MCR removes a (\*,G) route that has no output left. It does not send a Prune. An (S,G) route stays. MCR sends the changed rules to the workers.
+- When the group expires on an interface (after a leave, or at the end of the Group Membership Interval), the interface stops being an output of the (\*,G) and (S,G) routes for G. MCR removes a (\*,G) route that has no output left and sends a Prune(\*,G) upstream. An (S,G) route stays. MCR sends the changed rules to the workers.
 - An interface that a received PIM Join also holds stays an output when its IGMP membership ends. A (\*,G) Join holds the interface in each (S,G) route for G too.
 
 ## PIM-SM
@@ -204,9 +204,9 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 | BSR | No | RFC 5059 |
 | Receive (\*,G) and (S,G) Join/Prune | Partial. They change PIM state and rules. Each Join expires at its Holdtime. A Prune takes effect at once, with no Prune-Pending state. | §4.5.1, §4.5.2 |
 | Receive (S,G,rpt) Join/Prune | No. MCR ignores the entry (WC bit clear, RPT bit set). | §4.5.3 |
-| Send (\*,G) Join | Partial. Only for groups with local IGMP members. | §4.5.4 |
-| Send (\*,G) Prune | No | §4.5.4 |
-| Send (S,G) Join/Prune | No | §4.5.5 |
+| Send (\*,G) Join and Prune | Partial. For received Joins and local IGMP members. No Join suppression, no Prune override, no GenID or Assert events. | §4.5.4 |
+| Send (S,G) Join and Prune | Partial. For received (S,G) Joins. As for (\*,G). JoinDesired(S,G) does not use the Keepalive Timer. | §4.5.5 |
+| Send (S,G,rpt) Join/Prune | No | §4.5.6, §4.5.7 |
 | Send Register | No | §4.4.1 |
 | Receive Register at the RP | Partial. MCR makes (S,G) state and tells MSDP. It does not relay the packet in the Register and does not send Register-Stop. | §4.4.2 |
 | SPT switchover | No | §4.2.1 |
@@ -268,9 +268,7 @@ MCR is the RP for a group when `rp_address` is the same as the static RP address
 
 ### Join/Prune
 
-When an interface gets its first IGMP member of G, MCR adds the interface to the (\*,G) route. A static RP for G must exist. If the route is new, MCR sends a (\*,G) Join immediately. Then it sends the Join each 60 s.
-
-MCR sends the Join to 224.0.0.13 on the upstream interface with a Holdtime of 210 s. PIM must be on for the upstream interface. The upstream neighbor in the Join is the RP if the RP is a neighbor on that interface. If not, it is one of the neighbors on that interface, or the RP address if there is no neighbor.
+When an interface gets its first IGMP member of G, MCR adds the interface to the (\*,G) route. A static RP for G must exist. If there is no route, MCR makes it.
 
 A Join that MCR receives adds the receiving interface to the downstream interfaces of the route. MCR ignores a (\*,G) Join for a group that has no static RP. A route that gets no Join for the Holdtime in the last Join loses its rule.
 
@@ -285,7 +283,35 @@ When a Join ends, the interface stops being an output of the route, and MCR send
 
 MCR removes a (\*,G) route that has no output left. It removes an (S,G) route that has no output left only when an (S,G) Join for that route ends.
 
-MCR does not examine the upstream neighbor address in a Join/Prune that it receives.
+The upstream interface of a route is never an output, also when a Join arrives on it (RFC 7761 §4.2).
+
+MCR does not examine the upstream neighbor address in a Join/Prune that it receives. Thus, on a LAN with more than one router, MCR also acts on a Join for another router and sends a Join upstream for it.
+
+#### Joins and Prunes That MCR Sends
+
+Each (\*,G) and (S,G) route has the upstream state machine of RFC 7761 §4.5.4 and §4.5.5, with the states NotJoined and Joined. JoinDesired is true when the route has an output: a downstream interface with a received Join or with IGMP members, other than the upstream interface.
+
+| Event | Action |
+| --- | --- |
+| JoinDesired becomes true | Send a Join upstream. Set the Join Timer to 60 s. |
+| The Join Timer expires | Send the Join again. Set the Join Timer to 60 s. |
+| JoinDesired becomes false, or the route goes | Send a Prune upstream. Stop the Join Timer. |
+| The upstream neighbor changes | Send a Prune to the old neighbor and a Join to the new neighbor. MCR finds the change when the route changes or when the Join Timer expires. |
+
+A (\*,G) Join goes towards the RP, and an (S,G) Join goes towards the source. MCR sends no Join in these cases:
+
+- MCR is the RP for G (`rp_address` is the RP of G). This applies to (\*,G) only.
+- The source of an (S,G) route is on the subnet of the upstream interface.
+- The route has no upstream interface, because the kernel has no route to the RP or the source. MCR looks for the upstream interface again only when it receives a Join for the route.
+- PIM is off on the upstream interface.
+
+MCR sends each Join and Prune to 224.0.0.13 on the upstream interface with a Holdtime of 210 s. The upstream neighbor in the message is the RP or the source, if it is a neighbor on that interface. If not, it is the neighbor on that interface with the lowest address, or the RP or source address if there is no neighbor. MCR does not read the next hop from the kernel routing table. Thus, on an upstream LAN with more than one PIM neighbor, the Join can go to the wrong neighbor.
+
+MCR does not do these parts of §4.5.4 and §4.5.5:
+
+- Join suppression and Prune override: MCR does not examine the Joins and Prunes that other routers send on its upstream interface.
+- A new Generation ID of the upstream neighbor, and Assert. MCR sends the next Join when the Join Timer expires.
+- The Keepalive Timer term of JoinDesired(S,G), and (S,G,rpt) state.
 
 ### Sources at the RP
 
@@ -299,8 +325,7 @@ The (S,G) route gets the downstream interfaces that the (\*,G) route has at that
 
 ### PIM Limits
 
-- MCR does not send a Prune.
-- Receivers must be on the RP or on an MCR that is a PIM neighbor of the RP.
+- Receivers must be on the RP or on a chain of MCR routers to the RP. The routers in the chain must use point-to-point links, or links with one PIM router on each side, because MCR does no Join suppression or Prune override.
 - A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP.
 - A downstream router sees the address of MCR as the source address, because protocol-learned rules use Republish.
 - The RPF provider (`control_plane.rpf_provider`, `mcrctl pim set-rpf`) and the static RPF routes (`mcrctl pim add-rpf-route`) are stored. `mcrctl pim query-rpf` shows them. MCR does not use them to make routes or to examine packets. The provider is `disabled` or `static`. MCR has no external RPF provider, and it rejects a socket path.

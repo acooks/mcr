@@ -31,7 +31,7 @@ impl ProtocolType {
 }
 
 /// An outgoing protocol packet to be transmitted
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutgoingPacket {
     /// The protocol type (determines IP protocol number)
     pub protocol: ProtocolType,

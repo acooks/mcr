@@ -416,6 +416,24 @@ pub struct PimState {
     pub sg: HashMap<(Ipv4Addr, Ipv4Addr), SGState>,
     /// Static RPF entries (source -> RPF info)
     pub static_rpf: HashMap<Ipv4Addr, RpfInfo>,
+    /// The upstream (*,G) and (S,G) state machines in the Joined state
+    /// (RFC 7761 §4.5.4, §4.5.5), keyed by (source, group); no source is
+    /// (*,G). An entry that is not here is in the NotJoined state. The key
+    /// stays after its (*,G) or (S,G) entry goes, so that MCR can still send
+    /// the Prune.
+    pub upstream_joins: HashMap<(Option<Ipv4Addr>, Ipv4Addr), UpstreamJoin>,
+}
+
+/// Where MCR sent its Join for an upstream state machine in the Joined
+/// state: RPF'(*,G) or RPF'(S,G) (RFC 7761 §4.1.6)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamJoin {
+    /// The upstream interface, RPF_interface(RP(G)) or RPF_interface(S)
+    pub interface: String,
+    /// The upstream neighbor in the Join, RPF'(*,G) or RPF'(S,G)
+    pub neighbor: Ipv4Addr,
+    /// The RP for (*,G), the source for (S,G)
+    pub target: Ipv4Addr,
 }
 
 /// (*,G) shared tree state
