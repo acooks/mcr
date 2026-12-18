@@ -202,7 +202,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 | DR election: highest priority, then highest address | Yes. MCR uses the result only to detect direct sources at the RP. | §4.3.2 |
 | Static RP | Partial. See [Static RP](#static-rp). | §4.7.1 |
 | BSR | No | RFC 5059 |
-| Receive (\*,G) and (S,G) Join/Prune | Partial. They change PIM state and rules. Each Join expires at its Holdtime. A Prune takes effect at once, with no Prune-Pending state. | §4.5.1, §4.5.2 |
+| Receive (\*,G) and (S,G) Join/Prune | Partial. A Join/Prune for this router changes PIM state and rules. Each Join expires at its Holdtime. A Prune takes effect at once, with no Prune-Pending state. | §4.5.1, §4.5.2 |
 | Receive (S,G,rpt) Join/Prune | No. MCR ignores the entry (WC bit clear, RPT bit set). | §4.5.3 |
 | Send (\*,G) Join and Prune | Partial. For received Joins and local IGMP members. No Join suppression, no Prune override, no GenID or Assert events. | §4.5.4 |
 | Send (S,G) Join and Prune | Partial. For received (S,G) Joins. As for (\*,G). JoinDesired(S,G) does not use the Keepalive Timer. | §4.5.5 |
@@ -285,7 +285,7 @@ MCR removes a (\*,G) route that has no output left. It removes an (S,G) route th
 
 The upstream interface of a route is never an output, also when a Join arrives on it (RFC 7761 §4.2).
 
-MCR does not examine the upstream neighbor address in a Join/Prune that it receives. Thus, on a LAN with more than one router, MCR also acts on a Join for another router and sends a Join upstream for it.
+MCR acts on a received Join/Prune only when its upstream neighbor address is the address of MCR on the receiving interface (the address that MCR sends its Hellos from). MCR ignores a Join/Prune for another router and a Join/Prune on an interface without PIM. It does not use a Join or Prune for another router to suppress or override its own Joins.
 
 #### Joins and Prunes That MCR Sends
 

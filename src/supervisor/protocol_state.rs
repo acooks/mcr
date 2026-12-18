@@ -829,13 +829,11 @@ impl ProtocolState {
                         // Then for each group: encoded group, num_joins, num_prunes, sources
                         if let Some(jp) = parse_pim_join_prune(&payload) {
                             // Ignore our own Join/Prune messages (can happen due to multicast loopback)
-                            let is_own_message = if let Some(iface_state) =
-                                self.pim_state.get_interface(&reported_interface)
-                            {
-                                src_ip == iface_state.address
-                            } else {
-                                false
-                            };
+                            let primary_address = self
+                                .pim_state
+                                .get_interface(&reported_interface)
+                                .map(|iface_state| iface_state.address);
+                            let is_own_message = primary_address == Some(src_ip);
 
                             if is_own_message {
                                 log_debug!(
@@ -844,6 +842,20 @@ impl ProtocolState {
                                     &format!(
                                         "PIM: Ignoring own Join/Prune on {}",
                                         reported_interface
+                                    )
+                                );
+                            } else if primary_address != Some(jp.upstream) {
+                                // RFC 7761 §4.5.1, §4.5.2: the downstream
+                                // state machines act on a Join or Prune "with
+                                // its Upstream Neighbor Address set to the
+                                // router's primary IP address on I". A message
+                                // for another router changes nothing here.
+                                log_debug!(
+                                    self.logger,
+                                    Facility::Supervisor,
+                                    &format!(
+                                        "PIM: Ignoring Join/Prune from {} on {} for upstream neighbor {}",
+                                        src_ip, reported_interface, jp.upstream
                                     )
                                 );
                             } else {
@@ -4210,7 +4222,8 @@ mod tests {
         let mut state = create_test_state();
         state.pim_enabled = true;
         let source = Ipv4Addr::new(10, 0, 3, 7);
-        let mut builder = PimJoinPruneBuilder::new(Ipv4Addr::new(10, 0, 1, 1), 210);
+        enable_downstream_pim(&mut state, "eth1");
+        let mut builder = PimJoinPruneBuilder::new(DOWNSTREAM_ADDRESS, 210);
         builder.add_group(JoinPruneGroup::sg_join(LEAVE_GROUP, source));
         state.process_event(ProtocolEvent::Pim(PimEvent::PacketReceived {
             interface: "eth1".to_string(),
@@ -4615,6 +4628,22 @@ mod tests {
         pim_join_prune(state, interface, None, join);
     }
 
+    /// The address of this router on the downstream interfaces of the
+    /// tests: a received Join/Prune names it as its upstream neighbor.
+    const DOWNSTREAM_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
+
+    /// Turn PIM on for `interface`, with address DOWNSTREAM_ADDRESS, if it
+    /// is off.
+    fn enable_downstream_pim(state: &mut ProtocolState, interface: &str) {
+        if state.pim_state.get_interface(interface).is_none() {
+            let _ = state.pim_state.enable_interface(
+                interface,
+                DOWNSTREAM_ADDRESS,
+                PimInterfaceConfig::default(),
+            );
+        }
+    }
+
     /// A (*,G) (no `source`) or (S,G) Join or Prune for LEAVE_GROUP from a
     /// PIM neighbor on `interface`, through the PIM packet path. Returns the
     /// timer requests.
@@ -4626,7 +4655,8 @@ mod tests {
     ) -> Vec<TimerRequest> {
         use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
         use crate::protocols::PacketBuilder;
-        let mut builder = PimJoinPruneBuilder::new(Ipv4Addr::new(10, 0, 1, 1), 210);
+        enable_downstream_pim(state, interface);
+        let mut builder = PimJoinPruneBuilder::new(DOWNSTREAM_ADDRESS, 210);
         builder.add_group(JoinPruneGroup {
             group: LEAVE_GROUP,
             joins: if join { vec![source] } else { vec![] },
@@ -4920,17 +4950,30 @@ mod tests {
     }
 
     /// A (*,G) or (S,G) Join or Prune for LEAVE_GROUP from a downstream
-    /// neighbor on `interface`. The MRIB actions are applied; the packets
-    /// that MCR sends are returned in the result.
+    /// neighbor on `interface`, addressed to this router. The MRIB actions
+    /// are applied; the packets that MCR sends are returned in the result.
     fn receive_join_prune(
         state: &mut ProtocolState,
         interface: &str,
         source: Option<Ipv4Addr>,
         join: bool,
     ) -> ProtocolHandlerResult {
+        let primary = state.pim_state.get_interface(interface).unwrap().address;
+        receive_join_prune_for(state, interface, primary, source, join)
+    }
+
+    /// As `receive_join_prune`, with `upstream` as the Upstream Neighbor
+    /// Address of the message.
+    fn receive_join_prune_for(
+        state: &mut ProtocolState,
+        interface: &str,
+        upstream: Ipv4Addr,
+        source: Option<Ipv4Addr>,
+        join: bool,
+    ) -> ProtocolHandlerResult {
         use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
         use crate::protocols::PacketBuilder;
-        let mut builder = PimJoinPruneBuilder::new(Ipv4Addr::new(10, 77, 1, 1), 210);
+        let mut builder = PimJoinPruneBuilder::new(upstream, 210);
         builder.add_group(JoinPruneGroup {
             group: LEAVE_GROUP,
             joins: if join { vec![source] } else { vec![] },
@@ -5174,5 +5217,34 @@ mod tests {
             ]
         );
         assert!(sets_join_timer(&result, None));
+    }
+
+    /// RFC 7761 §4.5.1 and §4.5.2: the downstream state machines act on a
+    /// Join or Prune "with its Upstream Neighbor Address set to the
+    /// router's primary IP address on I". A Join for another router on the
+    /// LAN makes no state, no rule and no upstream Join. A Prune for
+    /// another router does not end this router's downstream Join.
+    #[test]
+    fn a_join_prune_for_another_router_changes_nothing() {
+        let mut state = transit_state();
+        with_upstream(&mut state, None);
+        let other_router = Ipv4Addr::new(10, 77, 1, 9);
+
+        let result = receive_join_prune_for(&mut state, "dn0", other_router, None, true);
+        assert!(result.packets.is_empty());
+        assert!(!state.pim_state.star_g[&LEAVE_GROUP].has_downstream());
+        assert!(state.mrib.get_star_g_route(LEAVE_GROUP).is_none());
+        assert!(state.pim_state.upstream_joins.is_empty());
+
+        receive_join_prune(&mut state, "dn0", None, true);
+        let result = receive_join_prune_for(&mut state, "dn0", other_router, None, false);
+        assert!(result.packets.is_empty());
+        assert!(state.pim_state.star_g[&LEAVE_GROUP]
+            .pim_joined
+            .contains_key("dn0"));
+        assert!(state
+            .pim_state
+            .upstream_joins
+            .contains_key(&(None, LEAVE_GROUP)));
     }
 }
