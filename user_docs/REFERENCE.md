@@ -484,7 +484,7 @@ The worker makes the Ethernet header. The source MAC address is the address of t
 - The `dst_mac` field of the output, if the output has one.
 - The RFC 1112 mapping of the destination address, if that address is a group (`01:00:5e:xx:xx:xx`).
 
-A Forward copy to a unicast address needs `dst_mac`. Without it, the worker logs a warning and drops the copy. Only the `AddRule` command on the control socket can set `dst_mac`. See [Rule fields on the control socket](#rule-fields-on-the-control-socket).
+A Forward copy to a unicast address needs `dst_mac`. Without it, the worker logs a warning, drops the copy and counts it in `send_errors`. Only the `AddRule` command on the control socket can set `dst_mac`. See [Rule fields on the control socket](#rule-fields-on-the-control-socket).
 
 These conditions apply to Forward:
 

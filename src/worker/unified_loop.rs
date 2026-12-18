@@ -2588,6 +2588,7 @@ impl UnifiedDataPlane {
         let (out_ifindex, src_mac) = match self.resolve_output_interface(target.iface) {
             Ok(info) => info,
             Err(e) => {
+                self.stats.send_errors += 1;
                 self.logger.warning(
                     Facility::Egress,
                     &format!(
@@ -2609,6 +2610,7 @@ impl UnifiedDataPlane {
             match target.dest_addr.ip() {
                 IpAddr::V4(v4) if v4.is_multicast() => multicast_mac(v4),
                 other => {
+                    self.stats.send_errors += 1;
                     self.logger.warning(
                         Facility::Egress,
                         &format!(
@@ -2622,7 +2624,8 @@ impl UnifiedDataPlane {
         };
 
         // Track Forward ESP per (SPI, src, dst) — dumped in maybe_push_stats.
-        if self.config.track_stats && ip.len() >= 24 {
+        // Only an ESP packet has an SPI after the IP header.
+        if self.config.track_stats && ip.len() >= 24 && ip[9] == crate::IP_PROTO_ESP {
             let ihl = ((ip[0] & 0x0f) as usize) * 4;
             if ihl >= 20 && ip.len() >= ihl + 4 {
                 let spi = u32::from_be_bytes([ip[ihl], ip[ihl + 1], ip[ihl + 2], ip[ihl + 3]]);
@@ -2656,6 +2659,7 @@ impl UnifiedDataPlane {
         let forward_fd = match self.get_forward_socket(out_ifindex) {
             Ok(fd) => fd,
             Err(e) => {
+                self.stats.send_errors += 1;
                 self.logger.warning(
                     Facility::Egress,
                     &format!(
@@ -4820,6 +4824,76 @@ mod tests {
         }
         assert_eq!(dp.stats.send_errors, 101);
         assert_eq!(dp.stats.egress_full_dropped, 0);
+    }
+
+    /// A Forward target for `dest` on `iface`.
+    fn forward_target(iface: IfaceId, dest: &str) -> ForwardingTarget {
+        ForwardingTarget {
+            payload_offset: 0,
+            payload_len: 0,
+            shim: None,
+            dest_addr: dest.parse().unwrap(),
+            iface,
+            multicast_ttl: 4,
+            source_ip: None,
+            protocol: 0,
+            egress: crate::EgressMode::Forward,
+            ttl_policy: crate::TtlPolicy::Preserve,
+            dst_mac: None,
+            tos: 0,
+        }
+    }
+
+    /// Each of the three Forward failures before the send (no such
+    /// interface, a unicast destination without a MAC, and an AF_PACKET
+    /// socket that cannot be made or bound) drops the copy and counts it in
+    /// `send_errors`. The socket fails without root (no CAP_NET_RAW) and
+    /// with root (bind to an ifindex that does not exist).
+    #[test]
+    fn forward_failures_before_the_send_are_counted() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let ip = make_ip_payload(64, [10, 0, 0, 1], [239, 1, 1, 1]);
+
+        let missing = dp.intern(&Arc::from("nosuchif0"));
+        dp.send_forward(&ip, &forward_target(missing, "239.1.1.1:0"))
+            .unwrap();
+        assert_eq!(dp.stats.send_errors, 1, "interface lookup");
+
+        let out = dp.intern(&Arc::from("fwdtest0"));
+        dp.ifaces[out as usize].info = Some((i32::MAX, [0x02, 0, 0, 0, 0, 1]));
+        dp.send_forward(&ip, &forward_target(out, "10.0.0.2:0"))
+            .unwrap();
+        assert_eq!(dp.stats.send_errors, 2, "unicast without dst_mac");
+
+        dp.send_forward(&ip, &forward_target(out, "239.1.1.1:0"))
+            .unwrap();
+        assert_eq!(dp.stats.send_errors, 3, "AF_PACKET socket setup");
+        assert_eq!(dp.stats.packets_sent, 0);
+    }
+
+    /// Forward records a `[FWD_ESP]` count only for an ESP packet, keyed by
+    /// its real SPI. A UDP packet adds nothing.
+    #[test]
+    fn forward_esp_counts_hold_only_esp_packets() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let out = dp.intern(&Arc::from("fwdtest0"));
+        dp.ifaces[out as usize].info = Some((i32::MAX, [0x02, 0, 0, 0, 0, 1]));
+        let target = forward_target(out, "239.1.1.1:0");
+
+        let udp = make_udp_packet([239, 1, 1, 1], 5000, [10, 0, 0, 1]);
+        dp.send_forward(&udp[ETHERNET_HEADER_LEN..], &target)
+            .unwrap();
+        assert!(
+            dp.forward_esp_counts.is_empty(),
+            "UDP must not count as ESP"
+        );
+
+        let esp = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 1]);
+        dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
+            .unwrap();
+        let key = (256, 0x0a00_0001, 0xef01_0101);
+        assert_eq!(dp.forward_esp_counts.len(), 1);
+        assert_eq!(dp.forward_esp_counts.get(&key), Some(&1));
     }
 
     /// The packet-keyed maps' hasher keeps the contract `HashMap` relies on

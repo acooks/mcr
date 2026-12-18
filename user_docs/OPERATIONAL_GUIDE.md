@@ -60,7 +60,7 @@ has no row.
 | `not_matched` | `rules_not_matched` | UDP or ESP packets that matched no rule. |
 | `filtered` | `packets_filtered` | Packets that are not UDP or ESP, or that have a header MCR cannot parse. |
 | `rx_err` | `recv_errors` | Reads from the capture socket that failed. |
-| `tx_err` | `send_errors` | Sends that failed for a reason other than a full egress socket. |
+| `tx_err` | `send_errors` | Copies that failed for a reason other than a full egress socket. This includes an egress socket that the worker cannot set up. |
 | `oversize` | `oversize_dropped` | Frames longer than a receive buffer (2048 bytes). MCR drops them. |
 | `default_dropped` | `rules_default_dropped` | Packets that matched a rule with no outputs. They also count in `matched`. |
 
@@ -135,16 +135,16 @@ flow:
 
 `mcrctl stats` returns the same flow counters, added across all workers.
 
-For Forward outputs, each report has one `[FWD_ESP]` line for each SPI,
-source and destination. `pkts` is the count for the last interval, not a
-total:
+For ESP packets to Forward outputs, each report has one `[FWD_ESP]` line for
+each SPI, source and destination. `pkts` is the count for the last interval,
+not a total:
 
 ```text
 [FWD_ESP] SPI=0000beef src=10.0.0.1 dst=239.1.1.1 pkts=50000
 ```
 
-`SPI` is the first four bytes after the IP header. For a UDP packet, these
-bytes are the source port and the destination port.
+`SPI` is the SPI field of the ESP header. A UDP packet to a Forward output
+does not make a `[FWD_ESP]` line.
 
 ## Final Lines
 

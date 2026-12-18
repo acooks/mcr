@@ -149,7 +149,7 @@ Each rule has an egress mode in its `egress` field.
 
 **Republish:** The worker connects each egress socket to its destination. It binds the socket to the output interface with `SO_BINDTODEVICE`. The kernel does routing, neighbour resolution and IP fragmentation. Thus Republish works on each interface type that the kernel can send IP on. The copy keeps the TOS byte of the packet. An output with port 0 keeps the destination port of the packet.
 
-**Forward:** The worker builds the Ethernet header and sends the frame on the output interface. The send does not go through kernel routing, fragmentation or XFRM. The destination MAC address comes from the group address (RFC 1112). For a unicast destination, the output must give a `dst_mac`. Without one, the worker does not send the copy and logs a warning.
+**Forward:** The worker builds the Ethernet header and sends the frame on the output interface. The send does not go through kernel routing, fragmentation or XFRM. The destination MAC address comes from the group address (RFC 1112). For a unicast destination, the output must give a `dst_mac`. Without one, the worker does not send the copy, logs a warning and counts it in `send_errors`.
 
 Forward keeps the address of the original sender. Thus, in a chain of MCR nodes, a rule for one source (`input_source`) matches at every node. Republish changes the source address at each node.
 
