@@ -23,12 +23,14 @@ full privileges.
    interface. This needs `CAP_NET_RAW`.
 2. The supervisor starts the worker process. The worker gets a socket pair as
    file descriptor 3, a pipe for its log and a pipe for its statistics.
-3. The supervisor sends the command socket and the capture socket to the
-   worker with `SCM_RIGHTS`.
-4. The worker creates the UDP socket that it uses for decap rules.
-5. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
+3. The worker creates the UDP socket that it uses for decap rules.
+4. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
    `CAP_SETUID` and `CAP_SETGID`.
-6. The worker keeps `CAP_NET_RAW` and drops all other capabilities.
+5. The worker keeps `CAP_NET_RAW` and drops all other capabilities. It does
+   this before it starts other threads, because a thread keeps the
+   capabilities that it had when it started.
+6. The worker receives the command socket and the capture socket from the
+   supervisor with `SCM_RIGHTS`.
 
 The channels between the supervisor and a worker are socket pairs and pipes.
 They have no path in the filesystem, thus other processes cannot open them.

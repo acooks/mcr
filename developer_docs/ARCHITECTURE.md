@@ -303,9 +303,9 @@ The supervisor runs with privileges. It needs `CAP_NET_RAW` to open capture sock
 A worker starts in this sequence:
 
 1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, binds it, adds it to the fanout group and attaches the first BPF filter.
-2. **The supervisor passes file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
-3. **The worker opens its decap listener.** A receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, so the worker opens the listener before it drops privileges.
-4. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps only `CAP_NET_RAW`, to open Forward and ESP egress sockets. It reduces its Effective set before its Permitted set: when the supervisor does not run as root, the UID change does not clear the Effective set.
+2. **The worker opens its decap listener.** A receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, so the worker opens the listener before it drops privileges.
+3. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps only `CAP_NET_RAW`, to open Forward and ESP egress sockets. It reduces its Effective set before its Permitted set: when the supervisor does not run as root, the UID change does not clear the Effective set. It drops privileges before it makes its logger, because `capset` changes only the calling thread, and the logger starts a thread.
+4. **The worker receives file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
 5. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them.
 
 The worker parses packets from the network, which are not trusted. A fault in that code gives an attacker the rights of `nobody` with `CAP_NET_RAW`, not root.

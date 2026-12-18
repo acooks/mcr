@@ -221,8 +221,8 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     lifecycle: T,
 ) -> Result<()> {
     // AF_PACKET socket is created by the supervisor and passed to us via SCM_RIGHTS.
-    // This allows workers to drop ALL privileges after receiving the pre-configured socket.
-    // Privilege dropping happens after we receive all FDs from the supervisor.
+    // This allows workers to drop ALL privileges before they receive the
+    // pre-configured socket: receiving a file descriptor needs no capability.
 
     let core_id = config
         .core_id
@@ -230,6 +230,31 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     if config.pin_cpu {
         lifecycle.set_cpu_affinity(core_id as usize)?;
     }
+
+    // Always drop privileges to nobody:nobody (uid=65534, gid=65534)
+    // This is a standard Linux pattern for unprivileged daemons.
+    const NOBODY_UID: u32 = 65534;
+    const NOBODY_GID: u32 = 65534;
+
+    // The decap listener's queue must be forced past rmem_max, which needs
+    // CAP_NET_ADMIN, so it is made now; the worker binds it when a decap
+    // rule names a port.
+    let decap_listener = crate::supervisor::socket_helpers::decap_listener_socket();
+
+    // Drop privileges but retain CAP_NET_RAW — needed for ESP egress sockets
+    // (create_raw_esp_socket creates SOCK_RAW for protocol 50 on demand).
+    // The pre-configured AF_PACKET ingress socket doesn't need capabilities,
+    // but ESP rules require creating new raw sockets at runtime.
+    //
+    // This must come before the logger, which starts a thread: capset
+    // changes only the calling thread, so a thread made earlier keeps the
+    // supervisor's CAP_SETUID and CAP_SETGID when the supervisor is not root.
+    let caps_to_keep: HashSet<Capability> = WORKER_CAPABILITIES.into_iter().collect();
+    lifecycle.drop_privileges(
+        Uid::from_raw(NOBODY_UID),
+        Gid::from_raw(NOBODY_GID),
+        Some(&caps_to_keep),
+    )?;
 
     // For testing, use MPSC ring buffer logging
     #[cfg(feature = "testing")]
@@ -251,30 +276,7 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
         &format!("Worker started on core {}", core_id),
     );
 
-    // Get FD 3 from supervisor and set it to non-blocking before wrapping in tokio UnixStream
-    let supervisor_sock = unsafe {
-        let std_sock = std::os::unix::net::UnixStream::from_raw_fd(3);
-        std_sock.set_nonblocking(true)?;
-        UnixStream::from_std(std_sock)?
-    };
-
-    // Receive FDs from supervisor
-    let ingress_cmd_fd = recv_fd(&supervisor_sock).await?;
-    let af_packet_fd = recv_fd(&supervisor_sock).await?;
-
-    // Now that we have the pre-configured AF_PACKET socket from the supervisor,
-    // we can safely drop all privileges. The socket is already bound to the
-    // interface and has PACKET_FANOUT configured.
-    //
-    // Always drop privileges to nobody:nobody (uid=65534, gid=65534)
-    // This is a standard Linux pattern for unprivileged daemons.
-    const NOBODY_UID: u32 = 65534;
-    const NOBODY_GID: u32 = 65534;
-
-    // The decap listener's queue must be forced past rmem_max, which needs
-    // CAP_NET_ADMIN, so it is made now; the worker binds it when a decap
-    // rule names a port.
-    let decap_listener = crate::supervisor::socket_helpers::decap_listener_socket()
+    let decap_listener = decap_listener
         .map_err(|e| {
             logger.error(Facility::DataPlane, &format!("decap listener: {e}"));
         })
@@ -290,18 +292,18 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
         }
     }
 
-    // Drop privileges but retain CAP_NET_RAW — needed for ESP egress sockets
-    // (create_raw_esp_socket creates SOCK_RAW for protocol 50 on demand).
-    // The pre-configured AF_PACKET ingress socket doesn't need capabilities,
-    // but ESP rules require creating new raw sockets at runtime.
-    let caps_to_keep: HashSet<Capability> = WORKER_CAPABILITIES.into_iter().collect();
-    lifecycle.drop_privileges(
-        Uid::from_raw(NOBODY_UID),
-        Gid::from_raw(NOBODY_GID),
-        Some(&caps_to_keep),
-    )?;
-
     logger.debug(Facility::DataPlane, "Privileges dropped");
+
+    // Get FD 3 from supervisor and set it to non-blocking before wrapping in tokio UnixStream
+    let supervisor_sock = unsafe {
+        let std_sock = std::os::unix::net::UnixStream::from_raw_fd(3);
+        std_sock.set_nonblocking(true)?;
+        UnixStream::from_std(std_sock)?
+    };
+
+    // Receive FDs from supervisor
+    let ingress_cmd_fd = recv_fd(&supervisor_sock).await?;
+    let af_packet_fd = recv_fd(&supervisor_sock).await?;
 
     // Convert raw FDs to OwnedFd for channel sets
     let ingress_cmd_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(ingress_cmd_fd) };

@@ -4,7 +4,8 @@
 # The test starts the supervisor as the current user, with a rule on lo,
 # and checks these things:
 # 1. The supervisor starts.
-# 2. Each worker changes to nobody, keeps only CAP_NET_RAW, and stays up.
+# 2. Each thread of each worker runs as nobody with only CAP_NET_RAW, and
+#    the workers stay up.
 # 3. The control socket responds.
 #
 # Prerequisites:
@@ -103,11 +104,15 @@ echo ""
 echo "Test 2: Checking the workers..."
 WORKERS=$(pgrep -P "$MCR_PID" -f "mcrd worker" | sort || true)
 [[ -n "$WORKERS" ]] || fail "no worker runs"
+# capset changes one thread, so examine each thread of each worker.
 for pid in $WORKERS; do
-    uid=$(awk '/^Uid:/ {print $2}' "/proc/$pid/status")
-    prm=$(awk '/^CapPrm:/ {print $2}' "/proc/$pid/status")
-    [[ "$uid" == "$NOBODY_UID" ]] || fail "worker $pid runs as UID $uid, expected $NOBODY_UID"
-    [[ "$prm" == "$WORKER_CAPS" ]] || fail "worker $pid has CapPrm $prm, expected $WORKER_CAPS"
+    for task in /proc/"$pid"/task/*; do
+        tid=$(basename "$task")
+        uid=$(awk '/^Uid:/ {print $2}' "$task/status")
+        prm=$(awk '/^CapPrm:/ {print $2}' "$task/status")
+        [[ "$uid" == "$NOBODY_UID" ]] || fail "worker $pid thread $tid runs as UID $uid, expected $NOBODY_UID"
+        [[ "$prm" == "$WORKER_CAPS" ]] || fail "worker $pid thread $tid has CapPrm $prm, expected $WORKER_CAPS"
+    done
 done
 sleep 2
 AGAIN=$(pgrep -P "$MCR_PID" -f "mcrd worker" | sort || true)
