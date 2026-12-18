@@ -27,7 +27,7 @@ Implemented external control plane APIs for overlay/mesh network integration:
 - **Namespace Documentation:** Deployment guide for network namespace environments
 
 **Status:** Complete (93%) - External RPF socket protocol intentionally deferred
-**Plan:** [plans/archive/CONTROL_PLANE_INTEGRATION.md](plans/archive/CONTROL_PLANE_INTEGRATION.md)
+**Plan:** CONTROL_PLANE_INTEGRATION (removed; see the git history)
 
 ### MSDP Protocol Support (January 2026)
 
@@ -39,7 +39,7 @@ Implemented Multicast Source Discovery Protocol (RFC 3618):
 - **CLI Commands:** `msdp peers`, `msdp sa-cache`, `msdp add-peer`, etc.
 
 **Status:** Complete (95%) - Integration tests deferred
-**Plan:** [plans/archive/MSDP_IMPLEMENTATION.md](plans/archive/MSDP_IMPLEMENTATION.md)
+**Plan:** MSDP_IMPLEMENTATION (removed; see the git history)
 
 ### Multi-Interface Architecture (December 2025)
 
@@ -51,7 +51,7 @@ Redesigned MCR for multiple input interfaces from a single daemon:
 - **CLI:** Full mcrctl command set (23/25 commands)
 
 **Status:** Complete (94%) - Minor CLI polish remaining
-**Plan:** [plans/archive/MULTI_INTERFACE_DESIGN.md](plans/archive/MULTI_INTERFACE_DESIGN.md)
+**Plan:** MULTI_INTERFACE_DESIGN (removed; see the git history)
 
 ### PIM-SM and IGMP Protocol Support (January 2026)
 
@@ -103,7 +103,7 @@ src/supervisor/
 ```
 
 **Status:** Complete - All 313 unit tests pass. Handlers are now pure functions.
-**Plan:** [plans/archive/REFACTORING_PLAN.md](plans/archive/REFACTORING_PLAN.md) (Section 2)
+**Plan:** REFACTORING_PLAN (removed; see the git history) (Section 2)
 
 ---
 
@@ -125,7 +125,7 @@ Missing:
 - Packet send loop in supervisor
 - IP header construction for raw sockets
 
-**Report:** [reports/PROTOCOL_IMPLEMENTATION_GAP_ANALYSIS.md](reports/PROTOCOL_IMPLEMENTATION_GAP_ANALYSIS.md)
+**Report:** PROTOCOL_IMPLEMENTATION_GAP_ANALYSIS (removed; see the git history)
 
 #### 2. PIM Hello Send/Receive
 
@@ -302,11 +302,11 @@ All development plans have been consolidated into this document. Original plans 
 
 | Plan | Status | Location |
 |------|--------|----------|
-| CONTROL_PLANE_INTEGRATION | **Archived** (93%) | plans/archive/ |
-| MSDP_IMPLEMENTATION | **Archived** (95%) | plans/archive/ |
-| MULTI_INTERFACE_DESIGN | **Archived** (97%) | plans/archive/ |
-| CAPABILITIES_AND_PACKAGING | **Archived** (89%) | plans/archive/ |
-| REFACTORING_PLAN | **Archived** (100% HIGH) | plans/archive/ |
+| CONTROL_PLANE_INTEGRATION | **Archived** (93%) | git history |
+| MSDP_IMPLEMENTATION | **Archived** (95%) | git history |
+| MULTI_INTERFACE_DESIGN | **Archived** (97%) | git history |
+| CAPABILITIES_AND_PACKAGING | **Archived** (89%) | git history |
+| REFACTORING_PLAN | **Archived** (100% HIGH) | git history |
 
 ---
 
