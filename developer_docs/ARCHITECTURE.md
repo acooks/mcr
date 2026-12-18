@@ -276,6 +276,7 @@ stateDiagram-v2
 ```
 
 - **Backoff:** The backoff starts at 250 ms and doubles to a maximum of 16 s. The supervisor restarts a worker that exited with status 0, or that it stopped, without backoff.
+- **First start fails:** The first start of a worker can fail, for example because its interface does not exist yet. This applies to a worker for a static rule and to a worker that the protocol tick starts for a protocol-learned route. The supervisor keeps the start as pending, and the 250 ms check tries it again with the same backoff. When netlink reports that the interface came up, the supervisor tries it again at once.
 - **Rules after a restart:** The supervisor sends `SyncRules` with the rules from `master_rules` to the new worker.
 - **Supervisor loss:** A worker exits with status 0 when its command socket closes or resets. Thus it learns that the supervisor is gone, also after a SIGKILL. Other errors on the command socket make the worker exit with a non-zero status. Each worker runs in its own process group, so a signal to the supervisor does not reach the workers.
 - **Shutdown:** The supervisor sends `Shutdown` to each worker. It kills workers that still run after 10 s.

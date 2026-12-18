@@ -454,6 +454,18 @@ async fn ensure_interface_workers(
     let Some(core_ids) = plan else {
         return;
     };
+    spawn_planned_workers(interface, core_ids, worker_manager, logger).await;
+}
+
+/// Spawn and register the workers that `plan_workers_for_interface` planned
+/// for `interface`. A spawn that fails is tracked as a pending spawn, so the
+/// health tick retries it with backoff.
+async fn spawn_planned_workers(
+    interface: &str,
+    core_ids: Vec<u32>,
+    worker_manager: &Mutex<WorkerManager>,
+    logger: &Logger,
+) {
     for core_id in core_ids {
         match worker_manager::spawn_worker(worker_manager, core_id, interface, logger).await {
             Ok(spawned) => {
@@ -2547,29 +2559,8 @@ pub async fn run(
                                 let rules = Arc::clone(&master_rules);
                                 let coordinator = Arc::clone(&protocol_coordinator);
                                 tokio::spawn(async move {
-                                    for core_id in core_ids {
-                                        match worker_manager::spawn_worker(
-                                            &wm, core_id, &iface, &logger_clone,
-                                        ).await {
-                                            Ok(spawned) => {
-                                                let mut mgr = wm.lock().unwrap();
-                                                if let Err(e) = mgr.register_spawned_worker(
-                                                    spawned, &iface, core_id,
-                                                ) {
-                                                    log_warning!(
-                                                        logger_clone, Facility::Supervisor,
-                                                        &format!("Failed to register worker for '{}' core {}: {}", iface, core_id, e)
-                                                    );
-                                                }
-                                            }
-                                            Err(e) => {
-                                                log_warning!(
-                                                    logger_clone, Facility::Supervisor,
-                                                    &format!("Failed to spawn worker for '{}' core {}: {}", iface, core_id, e)
-                                                );
-                                            }
-                                        }
-                                    }
+                                    // A failed spawn is tracked for the health tick to retry
+                                    spawn_planned_workers(&iface, core_ids, &wm, &logger_clone).await;
                                     sync_interface_workers(
                                         &iface, &rules, &coordinator, &wm, &logger_clone, "spawn",
                                     ).await;
@@ -3717,5 +3708,27 @@ mod tests {
         assert!(sync_rules_to_workers(&[elsewhere], &manager, &logger).await);
         assert!(sync_rules_to_workers(&[], &manager, &logger).await);
         assert_eq!(fake_worker.await.unwrap(), vec![0, 0]);
+    }
+
+    /// The protocol tick spawns workers through `spawn_planned_workers`. A
+    /// spawn that fails (here: no such interface) must be tracked as a
+    /// pending spawn, so the health tick retries it, and the interface must
+    /// count as having workers, so the next tick does not plan it again.
+    #[tokio::test]
+    async fn failed_planned_spawn_is_tracked_for_retry() {
+        let logger = create_test_logger();
+        let manager = Mutex::new(WorkerManager::new(1, logger.clone(), HashMap::new()));
+        let iface = "mcr-nosuch0";
+        let core_ids = manager
+            .lock()
+            .unwrap()
+            .plan_workers_for_interface(iface, false)
+            .unwrap();
+
+        spawn_planned_workers(iface, core_ids, &manager, &logger).await;
+
+        let mgr = manager.lock().unwrap();
+        assert!(mgr.pending_spawns.contains_key(&(iface.to_string(), 0)));
+        assert!(mgr.has_workers_for_interface(iface));
     }
 }
