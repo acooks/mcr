@@ -96,8 +96,9 @@ async fn test_get_stats_e2e() -> Result<()> {
     // 2. CREATE TEST INTERFACE: Set up veth pair for output interface
     // We need a different interface from "lo" to satisfy self-loop validation
     // Use unique interface names to avoid conflicts when running tests concurrently
-    use uuid::Uuid;
-    let iface_id = Uuid::new_v4().to_string().replace("-", "")[..8].to_string();
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let iface_id = format!("{:05x}{:03x}", std::process::id() & 0xfffff, n & 0xfff);
     let veth_a = format!("tveth{}", iface_id);
     let veth_b = format!("tvethp{}", iface_id);
     let _veth = VethPair::create(&veth_a, &veth_b)

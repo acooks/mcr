@@ -5,7 +5,7 @@
 //! This module handles spawning, monitoring, and managing data plane worker processes.
 //! Workers are spawned per-interface with configurable core pinning and fanout groups.
 
-use super::send_sink;
+use super::{frame, send_frame};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::Duration;
-use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use crate::logging::{Facility, Logger};
 use crate::{log_debug, log_info, log_warning, RelayCommand};
@@ -838,7 +837,7 @@ impl WorkerManager {
         let mut shutdown_tasks = Vec::new();
 
         for worker in self.workers.values() {
-            let cmd_bytes = serde_json::to_vec(&RelayCommand::Shutdown).unwrap();
+            let cmd_bytes = frame(&serde_json::to_vec(&RelayCommand::Shutdown).unwrap()).unwrap();
 
             if let Some(ingress_stream) = &worker.ingress_cmd_stream {
                 let stream_mutex = ingress_stream.clone();
@@ -847,8 +846,7 @@ impl WorkerManager {
 
                 let task = tokio::spawn(async move {
                     let mut stream = stream_mutex.lock().await;
-                    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                    if let Err(e) = send_sink(&mut framed, cmd_bytes_clone.into()).await {
+                    if let Err(e) = send_frame(&mut *stream, &cmd_bytes_clone).await {
                         eprintln!(
                             "[Supervisor] Failed to send Shutdown to {} ingress: {}",
                             worker_type_desc, e

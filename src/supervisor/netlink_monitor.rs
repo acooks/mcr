@@ -270,7 +270,9 @@ async fn run_netlink_monitor(
     tx: mpsc::Sender<InterfaceEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sock = create_netlink_socket()?;
-    let async_fd = AsyncFd::new(sock)?;
+    // SAFETY: `NetlinkSocket` owns its descriptor and closes it only on drop,
+    // so it stays open for the life of the AsyncFd.
+    let async_fd = unsafe { AsyncFd::register(sock) }.map_err(std::io::Error::from)?;
 
     logger.info(
         Facility::Supervisor,

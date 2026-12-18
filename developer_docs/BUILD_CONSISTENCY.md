@@ -62,9 +62,8 @@ Test compilation includes all `[dev-dependencies]`:
 
 ```toml
 [dev-dependencies]
-proptest = "1.9.0"
-rusty-fork = "0.3.1"
-tempfile = "3.23.0"
+proptest = "1.12.0"
+tempfile = "3.27.0"
 # ... etc
 ```
 

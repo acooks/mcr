@@ -22,10 +22,8 @@ use protocol_state::unix_timestamp;
 use worker_manager::WorkerManager;
 
 use anyhow::Result;
-use bytes::Bytes;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::time::Duration;
 
@@ -37,27 +35,63 @@ use crate::{
 };
 use std::net::Ipv4Addr;
 use tokio::sync::mpsc;
-use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 const SHUTDOWN_TIMEOUT_SECS: u64 = 10; // Timeout for graceful worker shutdown
 const PERIODIC_SYNC_INTERVAL_SECS: u64 = 300; // 5 minutes - periodic full ruleset sync to all workers
 
-/// Send an item through a `Sink`, flushing afterward.
-async fn send_sink<S, I>(sink: &mut S, item: I) -> Result<(), S::Error>
-where
-    S: futures_sink::Sink<I> + Unpin,
-{
-    std::future::poll_fn(|cx| Pin::new(&mut *sink).poll_ready(cx)).await?;
-    Pin::new(&mut *sink).start_send(item)?;
-    std::future::poll_fn(|cx| Pin::new(&mut *sink).poll_flush(cx)).await
+/// Largest command frame, in bytes. It is the default of tokio-util's
+/// `LengthDelimitedCodec`, which the supervisor used before.
+const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
+
+/// Make one frame: `payload` after its length as a 4-byte big-endian number.
+/// The worker's command reader parses this format. The frame is shared, so a
+/// command sent to many workers is encoded once.
+pub(super) fn frame(payload: &[u8]) -> std::io::Result<Arc<[u8]>> {
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("frame of {} bytes is over {MAX_FRAME_LEN}", payload.len()),
+        ));
+    }
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out.into())
 }
 
-/// Get the next item from a `Stream`.
-async fn next_stream<S>(stream: &mut S) -> Option<S::Item>
+/// Write one frame made by [`frame`] and flush it.
+pub(super) async fn send_frame<W>(w: &mut W, frame: &[u8]) -> std::io::Result<()>
 where
-    S: futures_core::Stream + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+    use tokio::io::AsyncWriteExt;
+    w.write_all(frame).await?;
+    w.flush().await
+}
+
+/// Read one frame and return its payload. Returns `Ok(None)` if the stream
+/// ends before a frame starts.
+pub(super) async fn recv_frame<R>(r: &mut R) -> std::io::Result<Option<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+{
+    use tokio::io::AsyncReadExt;
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame of {len} bytes is over {MAX_FRAME_LEN}"),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await?;
+    Ok(Some(payload))
 }
 
 /// How long the supervisor waits for a worker to answer `SyncRules`.
@@ -78,15 +112,14 @@ async fn sync_worker(
     reply_timeout: Duration,
 ) -> Result<usize> {
     let expected = crate::compute_ruleset_hash(rules.iter());
-    let cmd: Bytes = serde_json::to_vec(&RelayCommand::SyncRules(rules))?.into();
+    let cmd = frame(&serde_json::to_vec(&RelayCommand::SyncRules(rules))?)?;
     let mut stream = stream.lock().await;
-    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
     let exchange = async {
-        send_sink(&mut framed, cmd).await?;
+        send_frame(&mut *stream, &cmd).await?;
         loop {
-            let frame = next_stream(&mut framed)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("worker stream closed"))??;
+            let frame = recv_frame(&mut *stream)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("worker stream closed"))?;
             match serde_json::from_slice::<WorkerResponse>(&frame)? {
                 WorkerResponse::SyncRulesAck {
                     rule_count,
@@ -255,8 +288,8 @@ pub fn initialize_protocol_subsystem(
     state.event_tx = Some(event_tx.clone());
 
     // Get socket file descriptors for the receiver loop
-    let igmp_fd = state.igmp_socket_fd();
-    let pim_fd = state.pim_socket_fd();
+    let igmp_fd = state.igmp_socket_dup();
+    let pim_fd = state.pim_socket_dup();
 
     // Mark receiver loop as running if we have sockets
     let receiver_will_run = igmp_fd.is_some() || pim_fd.is_some();
@@ -1263,8 +1296,8 @@ async fn handle_client(
                 }
             } else {
                 // For non-SyncRules commands, broadcast same command to all workers
-                // Convert to Bytes upfront for cheap Arc-based cloning
-                let cmd_bytes: Bytes = serde_json::to_vec(&relay_cmd)?.into();
+                // Encode once; each task shares the frame
+                let cmd_bytes = frame(&serde_json::to_vec(&relay_cmd)?)?;
 
                 // Get cmd stream pairs from WorkerManager
                 let stream_pairs = {
@@ -1280,8 +1313,7 @@ async fn handle_client(
                         let cmd_bytes_clone = cmd_bytes.clone();
                         let task = tokio::spawn(async move {
                             let mut stream = ingress_stream.lock().await;
-                            let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                            send_sink(&mut framed, cmd_bytes_clone).await
+                            send_frame(&mut *stream, &cmd_bytes_clone).await
                         });
                         send_tasks.push(task);
                     }
@@ -1321,8 +1353,7 @@ async fn handle_client(
                         let cmd_bytes_clone = cmd_bytes.clone();
                         tokio::spawn(async move {
                             let mut stream = ingress_stream.lock().await;
-                            let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                            let _ = send_sink(&mut framed, cmd_bytes_clone).await;
+                            let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
                         });
                     }
                 }
@@ -1393,7 +1424,7 @@ async fn handle_client(
             }
 
             // Send the command to workers for the specified interface
-            let cmd_bytes: Bytes = serde_json::to_vec(&command)?.into();
+            let cmd_bytes = frame(&serde_json::to_vec(&command)?)?;
             let stream_pairs_with_iface = {
                 let manager = worker_manager.lock().unwrap();
                 manager.get_all_dp_cmd_streams_with_interface()
@@ -1407,8 +1438,7 @@ async fn handle_client(
                 let cmd_bytes_clone = cmd_bytes.clone();
                 tokio::spawn(async move {
                     let mut stream = ingress_stream.lock().await;
-                    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                    let _ = send_sink(&mut framed, cmd_bytes_clone).await;
+                    let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
                 });
             }
         }
@@ -3352,15 +3382,14 @@ mod tests {
 
         let stream = Arc::new(tokio::sync::Mutex::new(write_half));
         let cmd = RelayCommand::SyncRules(vec![]);
-        let cmd_bytes: Bytes = serde_json::to_vec(&cmd).unwrap().into();
+        let cmd_bytes = frame(&serde_json::to_vec(&cmd).unwrap()).unwrap();
 
         let mut guard = stream.lock().await;
-        let mut framed = Framed::new(&mut *guard, LengthDelimitedCodec::new());
 
         // With the read half dropped, the send should either fail immediately
         // or be caught by our timeout — it must NOT block forever.
         let result =
-            tokio::time::timeout(Duration::from_secs(1), send_sink(&mut framed, cmd_bytes)).await;
+            tokio::time::timeout(Duration::from_secs(1), send_frame(&mut *guard, &cmd_bytes)).await;
 
         // Either the timeout fired (Err) or the send completed with an error (Ok(Err)).
         // Both are acceptable — the key property is we didn't block forever.
@@ -3375,28 +3404,32 @@ mod tests {
         }
     }
 
-    /// Verify send_sink + next_stream round-trip through a Framed codec.
+    /// A frame from `send_frame` reads back with `recv_frame`, and its first
+    /// 4 bytes are the payload length, big-endian, as the worker expects.
     #[tokio::test]
-    async fn test_send_sink_next_stream_round_trip() {
-        let (client, server) = tokio::io::duplex(4096);
+    async fn test_send_frame_recv_frame_round_trip() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let payload = b"hello world";
+        let f = frame(payload).unwrap();
+        assert_eq!(&f[..4], &(payload.len() as u32).to_be_bytes());
 
-        let payload: Bytes = b"hello world".to_vec().into();
-        let payload_clone = payload.clone();
+        send_frame(&mut client, &f).await.unwrap();
+        drop(client);
+        assert_eq!(
+            recv_frame(&mut server).await.unwrap().as_deref(),
+            Some(&payload[..])
+        );
+        assert_eq!(recv_frame(&mut server).await.unwrap(), None);
+    }
 
-        // Send side
-        let send_task = tokio::spawn(async move {
-            let mut framed = Framed::new(client, LengthDelimitedCodec::new());
-            send_sink(&mut framed, payload_clone).await.unwrap();
-        });
-
-        // Receive side
-        let mut framed = Framed::new(server, LengthDelimitedCodec::new());
-        let received = next_stream(&mut framed).await;
-
-        send_task.await.unwrap();
-
-        let received = received.expect("should receive a frame").unwrap();
-        assert_eq!(&received[..], &payload[..]);
+    /// A length over the limit is refused before any payload is read.
+    #[tokio::test]
+    async fn test_recv_frame_refuses_an_oversized_length() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        send_frame(&mut client, &((MAX_FRAME_LEN as u32 + 1).to_be_bytes()))
+            .await
+            .unwrap();
+        assert!(recv_frame(&mut server).await.is_err());
     }
 
     fn sync_test_rule(rule_id: &str) -> ForwardingRule {
@@ -3422,22 +3455,22 @@ mod tests {
     async fn sync_worker_skips_an_ack_for_an_earlier_sync() {
         let (supervisor_end, worker_end) = tokio::net::UnixStream::pair().unwrap();
         let stream: worker_manager::CmdStream = Arc::new(tokio::sync::Mutex::new(supervisor_end));
-        let mut worker = Framed::new(worker_end, LengthDelimitedCodec::new());
+        let mut worker = worker_end;
 
         let earlier = [sync_test_rule("earlier-a"), sync_test_rule("earlier-b")];
         let late_ack = WorkerResponse::SyncRulesAck {
             rule_count: earlier.len(),
             ruleset_hash: crate::compute_ruleset_hash(earlier.iter()),
         };
-        send_sink(
+        send_frame(
             &mut worker,
-            Bytes::from(serde_json::to_vec(&late_ack).unwrap()),
+            &frame(&serde_json::to_vec(&late_ack).unwrap()).unwrap(),
         )
         .await
         .unwrap();
 
         let fake_worker = tokio::spawn(async move {
-            let frame = next_stream(&mut worker).await.unwrap().unwrap();
+            let frame = recv_frame(&mut worker).await.unwrap().unwrap();
             let RelayCommand::SyncRules(rules) = serde_json::from_slice(&frame).unwrap() else {
                 panic!("expected SyncRules");
             };
@@ -3445,9 +3478,12 @@ mod tests {
                 rule_count: rules.len(),
                 ruleset_hash: crate::compute_ruleset_hash(rules.iter()),
             };
-            send_sink(&mut worker, Bytes::from(serde_json::to_vec(&ack).unwrap()))
-                .await
-                .unwrap();
+            send_frame(
+                &mut worker,
+                &super::frame(&serde_json::to_vec(&ack).unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
         });
 
         let rule_count = sync_worker(

@@ -2752,10 +2752,14 @@ impl ProtocolState {
         Ok(())
     }
 
-    /// Get the IGMP socket fd for async monitoring
-    /// Get the IGMP receive socket fd for async monitoring (AF_PACKET)
-    pub fn igmp_socket_fd(&self) -> Option<RawFd> {
-        self.igmp_recv_socket.as_ref().map(|s| s.as_raw_fd())
+    /// A duplicate of the IGMP receive socket (AF_PACKET) for the receiver
+    /// loop. The loop owns the duplicate, so its descriptor stays open while
+    /// the loop runs, even if this socket is replaced. `None` if there is no
+    /// socket or the duplicate fails.
+    pub fn igmp_socket_dup(&self) -> Option<OwnedFd> {
+        self.igmp_recv_socket
+            .as_ref()
+            .and_then(|s| s.try_clone().ok())
     }
 
     /// Get the IGMP send socket fd for sending packets (raw IP)
@@ -2763,9 +2767,10 @@ impl ProtocolState {
         self.igmp_send_socket.as_ref().map(|s| s.as_raw_fd())
     }
 
-    /// Get the PIM socket fd for async monitoring
-    pub fn pim_socket_fd(&self) -> Option<RawFd> {
-        self.pim_socket.as_ref().map(|s| s.as_raw_fd())
+    /// A duplicate of the PIM socket for the receiver loop. See
+    /// [`Self::igmp_socket_dup`].
+    pub fn pim_socket_dup(&self) -> Option<OwnedFd> {
+        self.pim_socket.as_ref().and_then(|s| s.try_clone().ok())
     }
 
     /// Spawn the protocol receiver loop if it's not already running and we have sockets.
@@ -2781,8 +2786,9 @@ impl ProtocolState {
         }
 
         // Check if we have any sockets to receive on
-        let igmp_fd = self.igmp_socket_fd();
-        let pim_fd = self.pim_socket_fd();
+        let igmp_fd = self.igmp_socket_dup();
+        let pim_fd = self.pim_socket_dup();
+        let (has_igmp, has_pim) = (igmp_fd.is_some(), pim_fd.is_some());
 
         if igmp_fd.is_none() && pim_fd.is_none() {
             return false;
@@ -2825,8 +2831,7 @@ impl ProtocolState {
             Facility::Supervisor,
             &format!(
                 "Spawned protocol receiver loop (IGMP: {}, PIM: {})",
-                igmp_fd.is_some(),
-                pim_fd.is_some()
+                has_igmp, has_pim
             )
         );
 
@@ -3043,7 +3048,7 @@ fn build_ip_packet(source: Ipv4Addr, dest: Ipv4Addr, protocol: u8, payload: &[u8
 ///
 /// This allows us to use raw sockets in an async context with tokio.
 struct AsyncRawSocket {
-    fd: RawFd,
+    fd: OwnedFd,
 }
 
 /// Result of reading a packet with interface information
@@ -3066,7 +3071,7 @@ fn interface_name_from_index(index: i32) -> Option<String> {
 }
 
 impl AsyncRawSocket {
-    fn new(fd: RawFd) -> Self {
+    fn new(fd: OwnedFd) -> Self {
         Self { fd }
     }
 
@@ -3087,7 +3092,7 @@ impl AsyncRawSocket {
         msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = cmsg_buf.len() as _;
 
-        let n = unsafe { libc::recvmsg(self.fd, &mut msg, 0) };
+        let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &mut msg, 0) };
         if n < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -3126,7 +3131,7 @@ impl AsyncRawSocket {
 
         let n = unsafe {
             libc::recvfrom(
-                self.fd,
+                self.fd.as_raw_fd(),
                 buf.as_mut_ptr() as *mut libc::c_void,
                 buf.len(),
                 0,
@@ -3148,7 +3153,7 @@ impl AsyncRawSocket {
 
 impl std::os::unix::io::AsRawFd for AsyncRawSocket {
     fn as_raw_fd(&self) -> RawFd {
-        self.fd
+        self.fd.as_raw_fd()
     }
 }
 
@@ -3158,8 +3163,8 @@ impl std::os::unix::io::AsRawFd for AsyncRawSocket {
 /// and dispatches them to the event channel for processing by ProtocolState.
 /// It also performs direct-connect source detection for multicast traffic.
 pub async fn protocol_receiver_loop(
-    igmp_fd: Option<RawFd>,
-    pim_fd: Option<RawFd>,
+    igmp_fd: Option<OwnedFd>,
+    pim_fd: Option<OwnedFd>,
     event_tx: mpsc::Sender<ProtocolEvent>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     logger: Logger,
@@ -3179,18 +3184,19 @@ pub async fn protocol_receiver_loop(
     let mut source_cache: HashMap<(Ipv4Addr, Ipv4Addr), Instant> = HashMap::new();
     let mut last_cache_cleanup = Instant::now();
 
-    // Create async fds for non-blocking socket I/O
-    // Log errors instead of silently discarding them - AsyncFd creation can fail
-    // if the fd is already registered (race condition during restart)
+    // Register the loop's own descriptors with tokio. A failure is logged and
+    // that protocol is not received.
     let igmp_async = igmp_fd.and_then(|fd| {
-        let sock = AsyncRawSocket::new(fd);
-        match AsyncFd::new(sock) {
+        let raw = fd.as_raw_fd();
+        // SAFETY: the socket owns its descriptor (a duplicate made for this
+        // loop), so it stays open until the AsyncFd drops it.
+        match unsafe { AsyncFd::register(AsyncRawSocket::new(fd)) } {
             Ok(async_fd) => Some(async_fd),
             Err(e) => {
                 log_warning!(
                     logger,
                     Facility::Supervisor,
-                    &format!("Failed to create AsyncFd for IGMP socket (fd={}): {} - IGMP packets will not be received", fd, e)
+                    &format!("Failed to create AsyncFd for IGMP socket (fd={}): {} - IGMP packets will not be received", raw, std::io::Error::from(e))
                 );
                 None
             }
@@ -3198,14 +3204,16 @@ pub async fn protocol_receiver_loop(
     });
 
     let pim_async = pim_fd.and_then(|fd| {
-        let sock = AsyncRawSocket::new(fd);
-        match AsyncFd::new(sock) {
+        let raw = fd.as_raw_fd();
+        // SAFETY: the socket owns its descriptor (a duplicate made for this
+        // loop), so it stays open until the AsyncFd drops it.
+        match unsafe { AsyncFd::register(AsyncRawSocket::new(fd)) } {
             Ok(async_fd) => Some(async_fd),
             Err(e) => {
                 log_warning!(
                     logger,
                     Facility::Supervisor,
-                    &format!("Failed to create AsyncFd for PIM socket (fd={}): {} - PIM packets will not be received", fd, e)
+                    &format!("Failed to create AsyncFd for PIM socket (fd={}): {} - PIM packets will not be received", raw, std::io::Error::from(e))
                 );
                 None
             }
@@ -3816,7 +3824,7 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let receiver = tokio::spawn(protocol_receiver_loop(
-            Some(rx_sock.as_raw_fd()),
+            Some(OwnedFd::from(rx_sock.try_clone().expect("dup"))),
             None,
             event_tx,
             shutdown_rx,

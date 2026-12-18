@@ -15,38 +15,29 @@
 //! (Packet Parsing Performance) to evaluate unsafe pointer manipulation.
 
 use std::net::Ipv4Addr;
-use thiserror::Error;
 
 use crate::{IP_PROTO_ESP, IP_PROTO_IGMP, IP_PROTO_PIM};
 
 /// Errors that can occur during packet parsing
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
-    #[error("Packet too short: expected at least {expected} bytes, got {actual}")]
-    PacketTooShort { expected: usize, actual: usize },
-
-    #[error("Invalid EtherType: expected 0x0800 (IPv4), got {0:#06x}")]
+    PacketTooShort {
+        expected: usize,
+        actual: usize,
+    },
     InvalidEtherType(u16),
-
-    #[error("Invalid IP version: expected 4, got {0}")]
     InvalidIpVersion(u8),
-
-    #[error("Unsupported IP protocol: {0}")]
     InvalidIpProtocol(u8),
-
-    #[error("IP header checksum mismatch: expected {expected:#06x}, got {actual:#06x}")]
-    IpChecksumMismatch { expected: u16, actual: u16 },
-
-    #[error("UDP checksum mismatch: expected {expected:#06x}, got {actual:#06x}")]
-    UdpChecksumMismatch { expected: u16, actual: u16 },
-
-    #[error("Fragmented packet (D30: fragments are not supported)")]
+    IpChecksumMismatch {
+        expected: u16,
+        actual: u16,
+    },
+    UdpChecksumMismatch {
+        expected: u16,
+        actual: u16,
+    },
     FragmentedPacket,
-
-    #[error("IP header length too small: {0} bytes")]
     IpHeaderTooSmall(u8),
-
-    #[error("IP total length {total} outside header {header} to captured {captured} bytes")]
     BadTotalLength {
         total: usize,
         header: usize,
@@ -68,6 +59,44 @@ pub struct EthernetHeader {
     pub src_mac: [u8; 6],
     pub ether_type: u16,
 }
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PacketTooShort { expected, actual } => write!(
+                f,
+                "Packet too short: expected at least {expected} bytes, got {actual}"
+            ),
+            Self::InvalidEtherType(v) => {
+                write!(f, "Invalid EtherType: expected 0x0800 (IPv4), got {v:#06x}")
+            }
+            Self::InvalidIpVersion(v) => write!(f, "Invalid IP version: expected 4, got {v}"),
+            Self::InvalidIpProtocol(v) => write!(f, "Unsupported IP protocol: {v}"),
+            Self::IpChecksumMismatch { expected, actual } => write!(
+                f,
+                "IP header checksum mismatch: expected {expected:#06x}, got {actual:#06x}"
+            ),
+            Self::UdpChecksumMismatch { expected, actual } => write!(
+                f,
+                "UDP checksum mismatch: expected {expected:#06x}, got {actual:#06x}"
+            ),
+            Self::FragmentedPacket => {
+                write!(f, "Fragmented packet (D30: fragments are not supported)")
+            }
+            Self::IpHeaderTooSmall(v) => write!(f, "IP header length too small: {v} bytes"),
+            Self::BadTotalLength {
+                total,
+                header,
+                captured,
+            } => write!(
+                f,
+                "IP total length {total} outside header {header} to captured {captured} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
 
 /// Parsed IPv4 header
 #[derive(Debug, Clone, PartialEq, Eq)]

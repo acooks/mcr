@@ -35,7 +35,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 use tempfile::NamedTempFile;
-use wait_timeout::ChildExt;
 
 static INSTANCE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -556,7 +555,10 @@ impl McrInstance {
         .context("Failed to send SIGTERM")?;
 
         // Wait for process to exit
-        let _ = self.process.wait_timeout(Duration::from_secs(5))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.process.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
 
         // Force kill if still running
         let _ = self.process.kill();
