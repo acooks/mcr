@@ -7,11 +7,11 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 ## Data Plane
 
 - **Jumbo frames.** A receive ring slot is 2048 bytes (`FRAME_SIZE`, `src/worker/rx_ring.rs:27`). The worker drops a longer frame and counts it in `oversize_dropped`. Thus MCR cannot relay jumbo frames.
-- **Split `unified_loop.rs`.** The file has 6,800 lines. Move egress, Forward mode, encap and decap, and statistics into their own modules.
 - **A crashed worker loses frames for up to 250 ms.** The supervisor keeps each capture socket until it reaps the worker, so that the fanout group stays open. Until the next health tick, the kernel gives a share of the frames to the dead socket.
 
 ## Protocols
 
+- **IGMP-made (\*,G) routes have gaps.** A (\*,G) route that IGMP makes gets no `PimStarGExpiry` timer. If the RPF lookup fails, or PIM does not run on the upstream interface, the route has no Join and no refresh timer, and nothing tries again. The passive IGMP path adds a membership without the "new group" check of the querier path (`add_igmp_downstream_to_pim`, `src/supervisor/protocol_state.rs`).
 - **PIM downstream state is partial.** A Prune takes effect at once: there is no Prune-Pending state (RFC 7761 §4.5.1), so a downstream router cannot override a Prune. A Holdtime of 0xFFFF expires after 65535 s; RFC 7761 §4.9.5 says to hold the state until a Prune cancels it. `disable_interface` does not clear the interface from `pim_joined`. `process_join_prune` in `src/protocols/pim.rs` still has prune code that the supervisor no longer calls.
 - **Unused MSDP code.** `start_msdp_listener` in `src/protocols/msdp_tcp.rs` has no caller.
 - **Mixed MCR versions cannot peer with MSDP.** MCR now connects from the lower address (RFC 3618 §11). Earlier MCR connected from the higher address. Upgrade both peers together.
@@ -19,7 +19,6 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 - **PIM does not propagate Joins.** A received Join changes local state and rules (`protocol_state.rs:1104`) but MCR sends no Join upstream. MCR sends a (\*,G) Join only for groups with local IGMP members. It sends no Prunes and no (S,G) Join/Prune. Thus MCR can be an RP or a last-hop router, but not a transit router.
 - **MSDP does not change forwarding.** An SA for a group with local members makes an (S,G) route with no upstream interface and no (S,G) Join toward the source (`protocol_state.rs:1632`). There is no peer-RPF check (`src/protocols/msdp.rs:590`). The config accepts `mesh_group` (`src/config.rs:181`), but MSDP ignores it. The RP does not send SAs again each SA-Advertisement-Period.
 - **The external RPF provider is never queried.** `RpfProvider::External` accepts a socket path, but `lookup_rpf` (`pim.rs:834`) reads only the static entries. `check_rpf` accepts all sources that have no entry. Either implement the socket protocol or remove the variant.
-- **Remove the duplicate IGMP-to-PIM code.** The active and passive IGMP paths in `protocol_state.rs` (about lines 407 to 560 and 620 to 760) make the (\*,G) route and send the first Join with almost the same code, nested 7 levels deep. Extract one helper.
 - **IGMPv3 source lists are ignored.** MCR keeps per-group state only. A host that blocks a source keeps the group until the Group Membership Interval expires.
 - **Not planned now:** Assert, SPT switchover, BSR, SSM, (S,G,rpt) entries, and an RPF check on data packets. Add an item here before work starts on one.
 
