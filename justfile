@@ -166,11 +166,13 @@ test-topology-protocol: build-release
     echo ""
     echo "All protocol integration tests passed!"
 
-# Run performance tests (calls sudo internally)
+# Run every test that needs root: integration tests, then topology tests
+test-root: test-integration test-topologies
+
+# Run the baseline throughput test (calls sudo internally)
 test-performance: build-release
     @echo "--- Running performance tests ---"
-    @sudo bash scripts/setup_kernel_tuning.sh
-    @sudo bash tests/data_plane_pipeline_veth.sh
+    @sudo -E bash tests/topologies/baseline_test.sh
 
 # =============================================================================
 # COVERAGE
