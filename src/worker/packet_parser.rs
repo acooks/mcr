@@ -849,12 +849,12 @@ pub fn finish_offloaded_checksum(hdr: &[u8; VNET_HDR_LEN], frame: &mut [u8]) -> 
 /// modulo 0xffff, so a 32-bit word adds its two 16-bit halves.
 fn ones_complement_sum(data: &[u8]) -> u16 {
     let mut sum: u64 = 0;
-    let mut words = data.chunks_exact(4);
-    for w in &mut words {
-        sum += u32::from_ne_bytes([w[0], w[1], w[2], w[3]]) as u64;
+    let (words, rest) = data.as_chunks::<4>();
+    for w in words {
+        sum += u32::from_ne_bytes(*w) as u64;
     }
     let mut tail = [0u8; 4];
-    tail[..words.remainder().len()].copy_from_slice(words.remainder());
+    tail[..rest.len()].copy_from_slice(rest);
     sum += u32::from_ne_bytes(tail) as u64;
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
