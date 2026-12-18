@@ -116,8 +116,23 @@ Then run the baseline throughput test.
 just test-performance
 ```
 
-## 6. More information
+## 6. When Cargo compiles again
 
-- [JUSTFILE_QUICK_REFERENCE.md](JUSTFILE_QUICK_REFERENCE.md): each `just` recipe.
-- [testing/PRACTICAL_TESTING_GUIDE.md](testing/PRACTICAL_TESTING_GUIDE.md): the test types and how to run them.
+Cargo keeps one compiled copy of a crate for each set of build settings.
+The test scripts do not start their own builds with different settings. Two recipes use settings that differ from `just build-release`:
+
+| Recipe | Different setting | Effect |
+| ------ | ----------------- | ------ |
+| `just test-integration`, `just test-root` | `cargo test --release`. The release profile sets `panic = "abort"`, but a test needs `unwind`. Cargo compiles the library and all its dependencies again with `unwind`. | After each source change, the first integration test run does a second full release compile. Cargo keeps both copies, so the next runs do not compile again. |
+| `just test`, `just coverage` | `cargo llvm-cov show-env` adds coverage instrumentation to `RUSTFLAGS`. The recipe builds into the same `target/release/`. | The next release recipe compiles all crates again. The next `just test` also compiles all crates again. |
+
+What to do:
+
+- For fast work, use `just dev`. It does not compile a second time.
+- Run `just test-root` or `just test` when the change is ready, not after each edit.
+- After `just test`, the binaries in `target/release/` have coverage instrumentation. Run `just build-release` before you run a test script directly or measure performance.
+
+## 7. More information
+
+- [TESTING.md](TESTING.md): the test types, how to run them, what CI runs, and each `just` recipe.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the code works.

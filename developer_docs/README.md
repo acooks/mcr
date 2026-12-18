@@ -1,41 +1,22 @@
 # Developer Documentation
 
-This directory holds the documents for developers of MCR.
+This directory holds the documents for developers of MCR. The documents for operators are in [user_docs/](../user_docs/).
 
-## Start here
+## Start Here
 
-- [DEVELOPER_GUIDE.md](./DEVELOPER_GUIDE.md): set up the tools, build, and run the tests.
+- [DEVELOPER_GUIDE.md](./DEVELOPER_GUIDE.md): set up the tools, build, and avoid rebuilds.
 - [CONTRIBUTING.md](./CONTRIBUTING.md): the rules for a change.
-- [JUSTFILE_QUICK_REFERENCE.md](./JUSTFILE_QUICK_REFERENCE.md): each `just` recipe.
+- [TESTING.md](./TESTING.md): the test types, how to run them, what CI runs, and each `just` recipe.
 
-## Architecture
+## Design
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md): how the code works.
-- [PERFORMANCE.md](./PERFORMANCE.md): measured performance, method and raw data.
 - [WORKERS_AND_CPUS.md](./WORKERS_AND_CPUS.md): workers, fanout groups, CPUs, and RSS and RPS setup.
-- [NAMESPACE_DEPLOYMENT.md](./NAMESPACE_DEPLOYMENT.md): MCR in Linux network namespaces.
-- [decisions/001_buffer_management_strategy.md](./decisions/001_buffer_management_strategy.md): decision record for data plane buffer management.
-- [design/](../design/): design specifications, and older research in `design/archive/`.
+- [PERFORMANCE.md](./PERFORMANCE.md): measured cost, throughput and delay, with the method and raw data.
+- [decisions/](./decisions/): decision records.
+- [UNSAFE_CODE_POLICY.md](./UNSAFE_CODE_POLICY.md): rules for `unsafe` code, and where it is.
+- [design/LOGGING_DESIGN.md](../design/LOGGING_DESIGN.md): the logging system.
 
-## Build and test
+## Open Work
 
-- [BUILD_CONSISTENCY.md](./BUILD_CONSISTENCY.md): why Cargo rebuilds between a build and a test run, and how to prevent it.
-- [testing/README.md](./testing/README.md): index of the test documents.
-- [testing/PRACTICAL_TESTING_GUIDE.md](./testing/PRACTICAL_TESTING_GUIDE.md): the test types, how to run them, and what CI runs.
-
-## Policies
-
-- [policies/README.md](./policies/README.md): index of the policies.
-- [policies/UNSAFE_CODE_POLICY.md](./policies/UNSAFE_CODE_POLICY.md): rules for `unsafe` code.
-
-## Comparisons
-
-- [comparisons/README.md](./comparisons/README.md): index of the comparisons.
-- [comparisons/MCR_vs_socat.md](./comparisons/MCR_vs_socat.md): MCR compared with `socat`.
-
-## Plans
-
-- [IMPROVEMENT_PLAN.md](./IMPROVEMENT_PLAN.md): the list of planned work.
-- [PIM_SM_IMPLEMENTATION_PLAN.md](./PIM_SM_IMPLEMENTATION_PLAN.md): the plan for PIM-SM.
-- [future_work/HEAD_END_REPLICATION.md](./future_work/HEAD_END_REPLICATION.md): plan for multicast-to-unicast relay.
-- [future_work/INTERACTIVE_CLI_DESIGN.md](./future_work/INTERACTIVE_CLI_DESIGN.md): design for runtime log control and an interactive interface.
+- [ROADMAP.md](./ROADMAP.md): open work and known defects.

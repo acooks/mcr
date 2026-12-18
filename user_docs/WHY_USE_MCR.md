@@ -69,4 +69,4 @@ Use MCR when you need one or more of these:
 - Rule changes while the relay runs.
 - Capture below the IP stack, with outputs to VPN tunnels and unicast addresses.
 
-For measurements, see the [MCR and socat comparison](../developer_docs/comparisons/MCR_vs_socat.md).
+For measurements, see [PERFORMANCE.md](../developer_docs/PERFORMANCE.md).

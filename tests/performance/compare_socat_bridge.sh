@@ -2,7 +2,7 @@
 #
 # Performance Comparison Test: MCR vs. socat (Dual-Bridge Topology)
 #
-# This test implements the dual-bridge topology described in docs/MCR_vs_socat.md
+# This test implements a dual-bridge topology: socat and MCR side by side.
 # to simulate MCR acting as a router between two separate Layer 2 network segments.
 #
 # Topology: Generator (br0) → Relay (veth-mcr0 | veth-mcr1) → Sink (br1)
@@ -15,8 +15,7 @@
 # IMPORTANT NOTE (2025-11-15):
 #   Current socat configuration uses ip-multicast-if=10.0.1.20 to specify egress
 #   interface. Testing shows this does NOT work in the dual-bridge topology - socat
-#   receives packets but fails to forward them (0% delivery). See
-#   docs/experiments/multicast_routing_analysis.md for details. This test may show
+#   receives packets but fails to forward them (0% delivery). This test may show
 #   socat with 100% packet loss, which reflects a real limitation of Layer 4
 #   (UDP socket) approaches in this topology.
 #

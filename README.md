@@ -72,6 +72,7 @@ For users:
 - [Security Model](./user_docs/SECURITY.md): privileges and capabilities.
 - [Protocol Capabilities](./user_docs/PROTOCOL_CAPABILITIES.md): IGMP, PIM-SM and MSDP.
 - [Quick Performance Test](./user_docs/QUICK_TEST.md): a throughput check in a network namespace.
+- [Network Namespaces](./user_docs/NAMESPACE_DEPLOYMENT.md): MCR in Linux network namespaces, and more than one instance on a host.
 - [Why Use MCR](./user_docs/WHY_USE_MCR.md): the RPF problem, the method, and a comparison with `socat`.
 
 For developers:

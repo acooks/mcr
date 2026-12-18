@@ -14,7 +14,7 @@ sudo -E tests/topologies/chain_3hop.sh   # one script
 just test-topologies                     # all scripts
 ```
 
-The `just` recipes are in [the testing guide](../../developer_docs/testing/PRACTICAL_TESTING_GUIDE.md).
+The `just` recipes are in [the testing guide](../../developer_docs/TESTING.md).
 They set `MCR_STATS_INTERVAL_MS=100`. Use `sudo -E` to keep such variables.
 
 Run one script at a time.

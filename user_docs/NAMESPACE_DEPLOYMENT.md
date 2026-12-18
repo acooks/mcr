@@ -323,6 +323,6 @@ ip netns exec <namespace> mcrd listen --interface eth0 --group 239.1.1.1
 
 ## See Also
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) - MCR architecture overview
+- [ARCHITECTURE.md](../developer_docs/ARCHITECTURE.md) - MCR architecture overview
 - CONTROL_PLANE_INTEGRATION (removed; see the git history) - External control plane integration
 - [../packaging/systemd/mcrd.service](../packaging/systemd/mcrd.service) - Standard systemd unit

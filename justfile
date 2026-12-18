@@ -258,12 +258,11 @@ coverage:
 
     echo ""
     echo "Generating report..."
-    # Exclude experiments/ directory from coverage (not part of the test suite)
-    cargo llvm-cov report --release --html --output-dir target/coverage --ignore-filename-regex 'experiments/'
+    cargo llvm-cov report --release --html --output-dir target/coverage
 
     echo ""
     echo "=== Coverage Summary ==="
-    cargo llvm-cov report --release --ignore-filename-regex 'experiments/'
+    cargo llvm-cov report --release
 
     echo ""
     echo "Report: target/coverage/html/index.html"
@@ -272,7 +271,7 @@ coverage:
 coverage-quick:
     #!/usr/bin/env bash
     set -euxo pipefail
-    cargo llvm-cov --lib --html --output-dir target/coverage --ignore-filename-regex 'experiments/'
+    cargo llvm-cov --lib --html --output-dir target/coverage
     echo "Report: target/coverage/html/index.html"
 
 # =============================================================================

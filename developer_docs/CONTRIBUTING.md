@@ -65,7 +65,7 @@ Define an error enum for the specific errors of one component.
 
 ### Unsafe code
 
-Obey the [Unsafe Code Policy](policies/UNSAFE_CODE_POLICY.md).
+Obey the [Unsafe Code Policy](UNSAFE_CODE_POLICY.md).
 
 ### Dependencies
 
@@ -83,7 +83,7 @@ Report a problem that comes from a difference in environment. The fix is a code 
 2. Run `just test` before a commit. It runs the unit, integration and topology tests and writes a coverage report to `target/coverage/html/index.html`. The recipe calls `sudo`.
 3. If you changed a Markdown file, run `just lint-docs`.
 
-[JUSTFILE_QUICK_REFERENCE.md](JUSTFILE_QUICK_REFERENCE.md) lists each recipe.
+[TESTING.md](TESTING.md#10-just-recipes) lists each recipe.
 
 ## Enforcement
 
