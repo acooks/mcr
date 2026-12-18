@@ -24,17 +24,18 @@ This document gives the rules for `unsafe` code in MCR and describes the checks.
 ### Limits
 
 The script `scripts/check_unsafe.sh` holds the limits.
+The block limit is the current block count. Thus a new unsafe block makes the check fail.
 
 | Limit | Value |
 | ----- | ----- |
-| Maximum unsafe blocks in `src/` | 36 |
+| Maximum unsafe blocks in `src/` | 145 |
 | Maximum fraction of lines in `src/` that contain `unsafe` | 0.5% |
 
 ## Checks
 
 ### `just unsafe-check`
 
-The recipe runs `scripts/check_unsafe.sh`. The script needs `bc`.
+The recipe runs `scripts/check_unsafe.sh`.
 
 ```bash
 just unsafe-check
@@ -51,13 +52,11 @@ The script fails if the unsafe blocks or the unsafe percentage are more than the
 The script also gives these warnings. A warning does not cause a failure.
 
 - An `unsafe fn` that has no `# Safety` text in the three lines before it.
-- A block count that is more than the baseline in `.unsafe_baseline`.
+- A block count that is less than the limit. Then lower the limit to the count.
 - A use of `transmute`.
 - More than five lines with a raw pointer type (`*const`, `*mut`).
 
-The file `.unsafe_baseline` is local. Git ignores it. The script makes it on the first run.
-
-No other recipe runs the script. No CI workflow runs it.
+The `lint` job in `.github/workflows/rust.yml` runs the script on each push and pull request.
 
 ### Clippy
 
@@ -99,10 +98,10 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 | ------- | ----- |
 | Unsafe blocks | 145 |
 | Unsafe lines | 152 |
-| All lines in `src/` | 42206 |
+| All lines in `src/` | 42203 |
 | Unsafe percentage | 0.36% |
 
-The block count is more than the limit of 36, so `just unsafe-check` fails.
+The block count is equal to the limit.
 There is no `unsafe fn` in `src/`.
 
 To count again, run these commands:
@@ -121,7 +120,7 @@ Run `just unsafe-report` for the quantities.
 2. Add a `# Safety` section to each `unsafe fn`.
 3. Make the unsafe block as small as possible.
 4. Add tests for the code path.
-5. Run `just unsafe-check`. If a higher count is necessary, update the baseline: `echo <new_count> > .unsafe_baseline`.
+5. Run `just unsafe-check`. It fails because the count is more than the limit. Raise `MAX_UNSAFE_BLOCKS` in `scripts/check_unsafe.sh` and the limit in this document to the new count. Update the inventory. Do these in the same commit, and give the reason in the commit message.
 
 ### Safety documentation template
 

@@ -5,9 +5,12 @@
 set -euo pipefail
 
 # Configuration
-MAX_UNSAFE_BLOCKS=36        # Maximum allowed unsafe blocks in src/ (updated for Phase 4 data plane)
+# MAX_UNSAFE_BLOCKS is the current count of lines in src/ that contain
+# "unsafe {". A new unsafe block makes the check fail. To add one, raise
+# this value and the value in developer_docs/UNSAFE_CODE_POLICY.md in the
+# same commit, and give the reason in the commit message.
+MAX_UNSAFE_BLOCKS=145       # Maximum allowed unsafe blocks in src/
 MAX_UNSAFE_PERCENTAGE=0.5   # Maximum percentage of codebase with unsafe
-BASELINE_FILE=".unsafe_baseline"
 
 # Colors
 RED='\033[0;31m'
@@ -19,12 +22,12 @@ NC='\033[0m' # No Color
 echo -e "${BLUE}🔒 Checking unsafe code usage...${NC}"
 
 # Count unsafe blocks in src/
-UNSAFE_BLOCKS=$(grep -r "unsafe {" src/ --include="*.rs" 2>/dev/null | wc -l || echo "0")
-UNSAFE_LINES=$(grep -r "unsafe" src/ --include="*.rs" 2>/dev/null | wc -l || echo "0")
-TOTAL_LINES=$(find src -name "*.rs" -exec wc -l {} + 2>/dev/null | tail -1 | awk '{print $1}' || echo "1")
+UNSAFE_BLOCKS=$( (grep -r "unsafe {" src/ --include="*.rs" || true) | wc -l)
+UNSAFE_LINES=$( (grep -r "unsafe" src/ --include="*.rs" || true) | wc -l)
+TOTAL_LINES=$(find src -name "*.rs" -exec cat {} + | wc -l)
 
 # Calculate percentage
-UNSAFE_PERCENTAGE=$(echo "scale=4; ($UNSAFE_LINES / $TOTAL_LINES) * 100" | bc)
+UNSAFE_PERCENTAGE=$(awk -v u="$UNSAFE_LINES" -v t="$TOTAL_LINES" 'BEGIN { printf "%.4f", u * 100 / t }')
 
 # Display current statistics
 echo -e "\n${BLUE}Current Unsafe Usage:${NC}"
@@ -42,11 +45,7 @@ if [ "$UNSAFE_BLOCKS" -gt "$MAX_UNSAFE_BLOCKS" ]; then
     FAIL=1
 fi
 
-# Check percentage (convert to integer comparison by multiplying by 10000)
-UNSAFE_PCT_INT=$(echo "$UNSAFE_PERCENTAGE * 10000" | bc | cut -d. -f1)
-MAX_PCT_INT=$(echo "$MAX_UNSAFE_PERCENTAGE * 10000" | bc | cut -d. -f1)
-
-if [ "$UNSAFE_PCT_INT" -gt "$MAX_PCT_INT" 2>/dev/null ]; then
+if awk -v p="$UNSAFE_PERCENTAGE" -v m="$MAX_UNSAFE_PERCENTAGE" 'BEGIN { exit !(p > m) }'; then
     echo -e "\n${RED}❌ FAIL: Unsafe code percentage too high!${NC}"
     echo "  Found: ${UNSAFE_PERCENTAGE}%, Maximum allowed: ${MAX_UNSAFE_PERCENTAGE}%"
     FAIL=1
@@ -64,39 +63,24 @@ if [ -n "$UNDOCUMENTED" ]; then
     echo -e "\n${YELLOW}Consider adding safety documentation to these functions.${NC}"
 fi
 
-# Update baseline if it doesn't exist
-if [ ! -f "$BASELINE_FILE" ]; then
-    echo "$UNSAFE_BLOCKS" > "$BASELINE_FILE"
-    echo -e "\n${GREEN}📊 Created baseline: $UNSAFE_BLOCKS unsafe blocks${NC}"
-else
-    BASELINE=$(cat "$BASELINE_FILE")
-    if [ "$UNSAFE_BLOCKS" -gt "$BASELINE" ]; then
-        INCREASE=$((UNSAFE_BLOCKS - BASELINE))
-        echo -e "\n${YELLOW}⚠️  WARNING: Unsafe code increased by $INCREASE blocks (was $BASELINE, now $UNSAFE_BLOCKS)${NC}"
-        echo "  If this increase is justified, update baseline with:"
-        echo "  echo $UNSAFE_BLOCKS > $BASELINE_FILE"
-    elif [ "$UNSAFE_BLOCKS" -lt "$BASELINE" ]; then
-        DECREASE=$((BASELINE - UNSAFE_BLOCKS))
-        echo -e "\n${GREEN}✅ Unsafe code decreased by $DECREASE blocks (was $BASELINE, now $UNSAFE_BLOCKS)${NC}"
-        echo "  Update baseline with:"
-        echo "  echo $UNSAFE_BLOCKS > $BASELINE_FILE"
-    else
-        echo -e "\n${GREEN}✅ Unsafe usage unchanged from baseline ($BASELINE blocks)${NC}"
-    fi
+if [ "$UNSAFE_BLOCKS" -lt "$MAX_UNSAFE_BLOCKS" ]; then
+    echo -e "\n${GREEN}Unsafe blocks decreased to $UNSAFE_BLOCKS (limit $MAX_UNSAFE_BLOCKS).${NC}"
+    echo "  Lower MAX_UNSAFE_BLOCKS in scripts/check_unsafe.sh and the limit in"
+    echo "  developer_docs/UNSAFE_CODE_POLICY.md to $UNSAFE_BLOCKS."
 fi
 
 # Check for specific unsafe patterns that should be avoided
 echo -e "\n${BLUE}Checking for dangerous unsafe patterns...${NC}"
 
 # Check for transmute
-TRANSMUTE_COUNT=$(grep -r "transmute" src/ --include="*.rs" 2>/dev/null | wc -l || echo "0")
+TRANSMUTE_COUNT=$( (grep -r "transmute" src/ --include="*.rs" || true) | wc -l)
 if [ "$TRANSMUTE_COUNT" -gt "0" ]; then
     echo -e "${YELLOW}⚠️  Found $TRANSMUTE_COUNT use(s) of std::mem::transmute${NC}"
     grep -n "transmute" src/ --include="*.rs" 2>/dev/null || true
 fi
 
 # Check for raw pointer dereference
-RAW_DEREF_COUNT=$(grep -r "\*const\|\*mut" src/ --include="*.rs" | grep -v "// " | grep -v "//" | wc -l || echo "0")
+RAW_DEREF_COUNT=$( (grep -r "\*const\|\*mut" src/ --include="*.rs" || true) | (grep -v "//" || true) | wc -l)
 if [ "$RAW_DEREF_COUNT" -gt "5" ]; then
     echo -e "${YELLOW}⚠️  Found $RAW_DEREF_COUNT raw pointer type declarations${NC}"
 fi

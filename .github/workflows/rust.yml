@@ -99,6 +99,9 @@ jobs:
     - name: Run Clippy linter
       run: cargo clippy --all-targets --features integration_test -- -D warnings
 
+    - name: Check unsafe code count
+      run: ./scripts/check_unsafe.sh
+
     - name: Install cargo-audit
       run: command -v cargo-audit >/dev/null || cargo install cargo-audit
 

@@ -124,7 +124,7 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 | Workflow and job | Trigger | Runs |
 | ---------------- | ------- | ---- |
 | `rust.yml`, `test` | Push and pull request to `main` | `just test`, then uploads the coverage to Codecov |
-| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets --features integration_test -- -D warnings`, `cargo audit`, `cargo outdated` (cannot fail) |
+| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets --features integration_test -- -D warnings`, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
 | `nightly.yml`, `topology-tests` | 02:00 UTC each day | Nine scripts, one job each (see below) |
