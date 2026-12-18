@@ -353,6 +353,8 @@ mcrctl msdp remove-peer --address 10.1.0.1
 mcrctl msdp clear-sa-cache
 ```
 
+`remove-peer` closes the session with the peer. MCR then sends no SA to the peer, does not connect to it again, and closes each new connection from it. MCR also removes the SA cache entries learned from the peer.
+
 ### MSDP Sessions
 
 Each MCR listens on TCP port 639. As RFC 3618 §11 specifies, the peer with the lower address connects and the peer with the higher address listens. MCR closes each incoming connection from an address that is not a configured peer. It also closes each incoming connection from an address that is higher than its own MSDP address, because that peer must listen.

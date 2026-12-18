@@ -698,6 +698,11 @@ impl MsdpTcpRunner {
             return;
         }
 
+        // A Connect command can arrive after the peer was removed.
+        if !self.configured_peers.contains(peer) {
+            return;
+        }
+
         let peer_addr = SocketAddr::V4(SocketAddrV4::new(peer, MSDP_PORT));
 
         // Bind to our local address to ensure correct source IP
@@ -1108,6 +1113,45 @@ mod tests {
                 other => panic!("unexpected event: {:?}", other.map(|_| ())),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn runner_disconnect_closes_session_and_stops_floods() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.1"]);
+        let peer: Ipv4Addr = "192.0.2.1".parse().unwrap();
+        let (server, mut client) = loopback_pair().await;
+        runner
+            .handle_incoming_connection(server, SocketAddr::V4(SocketAddrV4::new(peer, 40000)))
+            .await;
+        assert!(runner.writers.contains_key(&peer));
+        let _ = event_rx.try_recv();
+
+        // The supervisor sends Disconnect when the peer is removed.
+        runner.handle_disconnect(peer).await;
+        assert!(runner.writers.is_empty());
+        assert!(runner.reader_tasks.is_empty());
+
+        // A flood after the removal does not reach the peer: it reads end
+        // of stream, not an SA.
+        runner
+            .handle_flood_sa(
+                "192.0.2.2".parse().unwrap(),
+                &[("10.0.0.5".parse().unwrap(), "239.1.1.1".parse().unwrap())],
+                None,
+            )
+            .await;
+        assert!(peer_sees_close(&mut client).await);
+    }
+
+    #[tokio::test]
+    async fn runner_does_not_connect_to_unconfigured_peer() {
+        // A Connect command that arrives after the peer was removed.
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.2", &[]);
+
+        runner.handle_connect("127.0.0.3".parse().unwrap()).await;
+
+        assert!(runner.writers.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no connect attempt expected");
     }
 
     #[tokio::test]

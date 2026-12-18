@@ -337,7 +337,7 @@ These commands show and change IGMP, PIM-SM and MSDP state. [Protocol Capabiliti
 | `mcrctl msdp peers` | Show the MSDP peers. |
 | `mcrctl msdp sa-cache` | Show the MSDP SA cache. |
 | `mcrctl msdp add-peer --address <ADDRESS> [--description <TEXT>] [--mesh-group <NAME>] [--default-peer]` | Add an MSDP peer. |
-| `mcrctl msdp remove-peer --address <ADDRESS>` | Remove an MSDP peer. |
+| `mcrctl msdp remove-peer --address <ADDRESS>` | Remove an MSDP peer. MCR closes the session with the peer and removes the SA cache entries learned from it. |
 | `mcrctl msdp clear-sa-cache` | Remove all entries of the MSDP SA cache. |
 | `mcrctl subscribe [--events <LIST>]` | Print protocol events until you stop the command. |
 

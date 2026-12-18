@@ -1677,7 +1677,7 @@ async fn handle_client(
         CommandAction::RemoveMsdpPeer { address } => {
             let mut coordinator_guard = protocol_coordinator.lock().unwrap();
             if let Some(ref mut coordinator) = *coordinator_guard {
-                coordinator.state.msdp_state.remove_peer(address);
+                coordinator.state.remove_msdp_peer(address);
                 log_info!(
                     logger,
                     Facility::Supervisor,

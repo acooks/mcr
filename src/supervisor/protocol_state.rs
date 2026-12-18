@@ -1697,7 +1697,7 @@ impl ProtocolState {
                     Facility::Supervisor,
                     &format!("MSDP: removing peer {}", peer)
                 );
-                self.msdp_state.remove_peer(peer);
+                self.remove_msdp_peer(peer);
             }
             MsdpEvent::Enable => {
                 log_info!(self.logger, Facility::Supervisor, "MSDP: enabled");
@@ -1905,6 +1905,26 @@ impl ProtocolState {
         }
     }
 
+    /// Remove an MSDP peer and close its TCP session.
+    ///
+    /// RFC 3618 §11.2, A8: "Close the TCP connection. Release resources
+    /// allocated for peering with P". The runner then sends no SA to the
+    /// peer and accepts no new connection from it.
+    pub fn remove_msdp_peer(&mut self, peer: Ipv4Addr) {
+        use crate::protocols::msdp_tcp::MsdpTcpCommand;
+
+        self.msdp_state.remove_peer(peer);
+        if let Some(ref tcp_tx) = self.msdp_tcp_tx {
+            if let Err(e) = tcp_tx.try_send(MsdpTcpCommand::Disconnect { peer }) {
+                log_warning!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!("MSDP: failed to send disconnect for {}: {}", peer, e)
+                );
+            }
+        }
+    }
+
     /// Handle MSDP Connect Retry timer expiration
     fn handle_msdp_connect_retry_timer(
         &mut self,
@@ -1920,12 +1940,14 @@ impl ProtocolState {
             &format!("MSDP: connect retry timer expired for {}", peer)
         );
 
-        // Update peer state to Connecting
-        if let Some(msdp_peer) = self.msdp_state.get_peer_mut(peer) {
-            // Only transition to Connecting if currently Disabled
-            if msdp_peer.state == crate::protocols::msdp::MsdpPeerState::Disabled {
-                msdp_peer.state = crate::protocols::msdp::MsdpPeerState::Connecting;
-            }
+        // Update peer state to Connecting. A removed peer has no state:
+        // stop its timer and do not connect.
+        let Some(msdp_peer) = self.msdp_state.get_peer_mut(peer) else {
+            return;
+        };
+        // Only transition to Connecting if currently Disabled
+        if msdp_peer.state == crate::protocols::msdp::MsdpPeerState::Disabled {
+            msdp_peer.state = crate::protocols::msdp::MsdpPeerState::Connecting;
         }
 
         // Send connect command to TCP runner
@@ -4189,18 +4211,39 @@ mod tests {
     #[test]
     fn test_handle_msdp_connect_retry_timer_no_peer() {
         let mut state = create_test_state();
+        let (tcp_tx, mut tcp_rx) = mpsc::channel(16);
+        state.msdp_tcp_tx = Some(tcp_tx);
         let now = Instant::now();
         let mut result = ProtocolHandlerResult::new();
 
-        // No peer configured - should still reschedule timer
+        // No peer configured (for example, it was removed): no connect
+        // attempt, and the timer stops.
         let peer = Ipv4Addr::new(10, 0, 0, 2);
         state.handle_msdp_connect_retry_timer(peer, now, &mut result);
 
-        // Should reschedule connect retry timer
-        assert_eq!(result.timers.len(), 1);
-        match &result.timers[0].timer_type {
-            TimerType::MsdpConnectRetry { peer: p } => assert_eq!(*p, peer),
-            _ => panic!("Wrong timer type"),
+        assert!(result.timers.is_empty());
+        assert!(tcp_rx.try_recv().is_err(), "no connect command expected");
+    }
+
+    #[test]
+    fn test_remove_msdp_peer_closes_tcp_session() {
+        use crate::protocols::msdp::MsdpPeerConfig;
+        use crate::protocols::msdp_tcp::MsdpTcpCommand;
+
+        let mut state = create_test_state();
+        let (tcp_tx, mut tcp_rx) = mpsc::channel(16);
+        state.msdp_tcp_tx = Some(tcp_tx);
+        let peer = Ipv4Addr::new(10, 0, 0, 2);
+        let peers = state.msdp_state.configured_peers();
+        state.msdp_state.add_peer(MsdpPeerConfig::new(peer));
+
+        state.remove_msdp_peer(peer);
+
+        assert!(state.msdp_state.get_peer(peer).is_none());
+        assert!(!peers.contains(peer));
+        match tcp_rx.try_recv() {
+            Ok(MsdpTcpCommand::Disconnect { peer: p }) => assert_eq!(p, peer),
+            other => panic!("expected Disconnect, got {:?}", other),
         }
     }
 
