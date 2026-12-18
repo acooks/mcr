@@ -334,7 +334,9 @@ type FlowKey = (Ipv4Addr, Ipv4Addr, u8, u16);
 const SOCK_CACHE_LEN: usize = 16;
 
 /// Add to a flow's counters. When the table holds `max` flows (0: no
-/// limit), the flow with the fewest packets is evicted first.
+/// limit), a new flow first evicts the tenth of the flows with the fewest
+/// packets. One scan frees room for many new flows, so the cost for each
+/// new flow is constant.
 fn add_flow(
     flows: &mut SeededMap<FlowKey, FlowCounters>,
     evicted: &mut u64,
@@ -343,20 +345,37 @@ fn add_flow(
     packets: u64,
     bytes: u64,
 ) {
-    // TODO(perf): LRU or min-heap for O(1) eviction at high flow counts
     if max > 0 && flows.len() >= max && !flows.contains_key(&key) {
-        if let Some(k) = flows
-            .iter()
-            .min_by_key(|(_, c)| c.packets_relayed)
-            .map(|(k, _)| *k)
-        {
-            flows.remove(&k);
-            *evicted += 1;
-        }
+        *evicted += evict_fewest_packets(flows, (flows.len() / 10).max(1));
     }
     let counter = flows.entry(key).or_default();
     counter.packets_relayed += packets;
     counter.bytes_relayed += bytes;
+}
+
+/// Remove `n` flows with the fewest packets. Returns the number removed.
+fn evict_fewest_packets(flows: &mut SeededMap<FlowKey, FlowCounters>, n: usize) -> u64 {
+    let n = n.min(flows.len());
+    if n == 0 {
+        return 0;
+    }
+    let mut counts: Vec<u64> = flows.values().map(|c| c.packets_relayed).collect();
+    let (_, &mut threshold, _) = counts.select_nth_unstable(n - 1);
+    // Remove the flows below the threshold first, then flows at it, so that
+    // exactly `n` go when several flows share the threshold count.
+    let below = counts.iter().filter(|&&c| c < threshold).count();
+    let mut at_threshold = n - below;
+    flows.retain(|_, c| {
+        if c.packets_relayed < threshold {
+            false
+        } else if c.packets_relayed == threshold && at_threshold > 0 {
+            at_threshold -= 1;
+            false
+        } else {
+            true
+        }
+    });
+    n as u64
 }
 
 /// Key for the egress socket cache: (interface, dest_addr, ttl, source_ip, protocol)
@@ -4592,6 +4611,58 @@ mod tests {
         let mut buf = [0u8; RECV_BUF_LEN];
         buf[..packet.len()].copy_from_slice(packet);
         dp.handle_frame(&mut buf, packet.len())
+    }
+
+    #[test]
+    fn a_full_flow_table_evicts_a_tenth_with_the_fewest_packets() {
+        let mut flows: SeededMap<FlowKey, FlowCounters> = SeededMap::default();
+        let mut evicted = 0;
+        let key = |i: u16| {
+            (
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(239, 1, 1, 1),
+                17,
+                i,
+            )
+        };
+        // Flow i has i + 1 packets.
+        for i in 0..100u16 {
+            add_flow(&mut flows, &mut evicted, 100, key(i), u64::from(i) + 1, 0);
+        }
+        assert_eq!((flows.len(), evicted), (100, 0));
+
+        // An existing flow does not evict.
+        add_flow(&mut flows, &mut evicted, 100, key(50), 1, 0);
+        assert_eq!((flows.len(), evicted), (100, 0));
+
+        // A new flow evicts the 10 flows with the fewest packets.
+        add_flow(&mut flows, &mut evicted, 100, key(1000), 1, 0);
+        assert_eq!((flows.len(), evicted), (91, 10));
+        assert!((0..10).all(|i| !flows.contains_key(&key(i))));
+        assert!((10..100).all(|i| flows.contains_key(&key(i))));
+
+        // The next 9 new flows fit without a scan.
+        for i in 1001..1010 {
+            add_flow(&mut flows, &mut evicted, 100, key(i), 1, 0);
+        }
+        assert_eq!((flows.len(), evicted), (100, 10));
+    }
+
+    #[test]
+    fn eviction_removes_exactly_n_when_counts_tie() {
+        let mut flows: SeededMap<FlowKey, FlowCounters> = SeededMap::default();
+        let mut evicted = 0;
+        for i in 0..20u16 {
+            let k = (
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(239, 1, 1, 1),
+                17,
+                i,
+            );
+            add_flow(&mut flows, &mut evicted, 0, k, 7, 0);
+        }
+        assert_eq!(evict_fewest_packets(&mut flows, 3), 3);
+        assert_eq!(flows.len(), 17);
     }
 
     #[test]

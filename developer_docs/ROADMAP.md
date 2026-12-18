@@ -8,7 +8,6 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 
 - **Defect: `[FWD_ESP]` counts packets that Forward then drops.** `send_forward` (`src/worker/unified_loop.rs`) counts an ESP packet before `forward_header`. A packet that the TTL policy drops, or that has a bad header, is still in the `[FWD_ESP]` count.
 - **Jumbo frames.** A receive ring slot is 2048 bytes (`FRAME_SIZE`, `src/worker/rx_ring.rs:27`). The worker drops a longer frame and counts it in `oversize_dropped`. Thus MCR cannot relay jumbo frames.
-- **Flow counter eviction scans all flows.** At `max_flow_counters`, each new flow scans the full map to find the entry to evict (`src/worker/unified_loop.rs:346`). With many flows this costs time on the packet path.
 - **Split `unified_loop.rs`.** The file has 6,800 lines. Move egress, Forward mode, encap and decap, and statistics into their own modules.
 - **A crashed worker loses frames for up to 250 ms.** The supervisor keeps each capture socket until it reaps the worker, so that the fanout group stays open. Until the next health tick, the kernel gives a share of the frames to the dead socket.
 

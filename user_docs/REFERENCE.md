@@ -67,7 +67,7 @@ These values are constants. No option changes them.
 | Receive ring slot | 2048 bytes | A frame longer than 1972 bytes (1982 without a virtio-net header) does not fit. It is dropped and counted in `oversize_dropped`. |
 | Egress send buffer | 416 KB on a 64-bit kernel | The copy is dropped and counted in `egress_full_dropped`. |
 | Rules in one worker | 10000 | The rule is refused and counted in `rules_rejected`. |
-| Flows with statistics in one worker | 100000 | The flow with the fewest packets is removed and counted in `flow_counters_evicted`. |
+| Flows with statistics in one worker | 100000 | A new flow removes the tenth of the flows with the fewest packets. They are counted in `flow_counters_evicted`. |
 | Egress sockets in one worker | 10000 | One socket is closed and counted in `egress_sockets_evicted`. |
 
 A worker drops IPv4 fragments and counts them in `fragments_dropped`. The exception is ESP: a worker puts together the fragments of an ESP packet that matches a rule.
