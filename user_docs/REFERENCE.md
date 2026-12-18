@@ -327,7 +327,7 @@ These commands show and change IGMP, PIM-SM and MSDP state. [Protocol Capabiliti
 | `mcrctl pim remove-neighbor --address <ADDRESS> --interface <NAME>` | Remove an external PIM neighbor. |
 | `mcrctl pim external-neighbors` | Show the external PIM neighbors. |
 | `mcrctl pim clear-neighbors [--interface <NAME>]` | Remove all external PIM neighbors, or those of one interface. |
-| `mcrctl pim set-rpf --provider <PROVIDER>` | Set the RPF provider: `disabled`, `static`, or the path of an external socket. |
+| `mcrctl pim set-rpf --provider <PROVIDER>` | Set the RPF provider: `disabled` or `static`. |
 | `mcrctl pim get-rpf` | Show the RPF provider. |
 | `mcrctl pim query-rpf --source <ADDRESS>` | Show the RPF result for a source. |
 | `mcrctl pim add-rpf-route --source <ADDRESS> --interface <NAME> [--neighbor <ADDRESS>] [--metric <N>]` | Add a static RPF route. |
@@ -454,7 +454,7 @@ The protocol sections are optional. [Protocol Capabilities](./PROTOCOL_CAPABILIT
 | `msdp.peers[].default_peer` | `false` | Make this peer a default peer. |
 | `msdp.keepalive_interval` | `60` | The time in seconds between keepalive messages. |
 | `msdp.hold_time` | `75` | The hold time in seconds. It must be more than `keepalive_interval`. |
-| `control_plane.rpf_provider` | `"disabled"` | The RPF provider: `"disabled"`, `"static"`, or the absolute path of an external socket. |
+| `control_plane.rpf_provider` | `"disabled"` | The RPF provider: `"disabled"` or `"static"`. MCR has no external RPF provider. A configuration with any other value, for example a socket path, does not load. |
 | `control_plane.external_neighbors_enabled` | `true` | Accepted, but it has no effect. The supervisor always accepts external neighbors. |
 | `control_plane.event_buffer_size` | `256` | The number of events that the supervisor keeps for subscribers. The range is 1 to 65536. |
 

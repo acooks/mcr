@@ -303,7 +303,7 @@ The (S,G) route gets the downstream interfaces that the (\*,G) route has at that
 - Receivers must be on the RP or on an MCR that is a PIM neighbor of the RP.
 - A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP.
 - A downstream router sees the address of MCR as the source address, because protocol-learned rules use Republish.
-- The RPF provider (`control_plane.rpf_provider`, `mcrctl pim set-rpf`) and the static RPF routes (`mcrctl pim add-rpf-route`) are stored. `mcrctl pim query-rpf` shows them. MCR does not use them to make routes or to examine packets.
+- The RPF provider (`control_plane.rpf_provider`, `mcrctl pim set-rpf`) and the static RPF routes (`mcrctl pim add-rpf-route`) are stored. `mcrctl pim query-rpf` shows them. MCR does not use them to make routes or to examine packets. The provider is `disabled` or `static`. MCR has no external RPF provider, and it rejects a socket path.
 
 ## MSDP
 

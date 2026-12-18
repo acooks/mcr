@@ -460,7 +460,7 @@ pub enum SupervisorCommand {
         interface: Option<String>,
     },
     // --- RPF Commands ---
-    /// Set the RPF provider (disabled, static, or external socket)
+    /// Set the RPF provider (disabled or static)
     SetRpfProvider {
         provider: RpfProvider,
     },
@@ -644,11 +644,6 @@ pub enum RpfProvider {
     Disabled,
     /// Use static RPF entries only
     Static,
-    /// Query external Unix socket for RPF information
-    External {
-        /// Path to the external RPF provider socket
-        socket_path: String,
-    },
 }
 
 impl std::fmt::Display for RpfProvider {
@@ -656,7 +651,6 @@ impl std::fmt::Display for RpfProvider {
         match self {
             RpfProvider::Disabled => write!(f, "disabled"),
             RpfProvider::Static => write!(f, "static"),
-            RpfProvider::External { socket_path } => write!(f, "external:{}", socket_path),
         }
     }
 }

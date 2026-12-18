@@ -217,24 +217,19 @@ Interface names are namespace-local. Ensure your configuration references interf
 
 ### Control Plane Integration
 
-When using external neighbor injection or RPF providers in namespaced deployments:
+When using external neighbor injection in namespaced deployments:
 
 ```json5
 {
   control_plane: {
-    // RPF provider socket must be accessible from the namespace
-    rpf_provider: "/run/routing/babel.sock",
+    rpf_provider: "static",
     external_neighbors_enabled: true,
     event_buffer_size: 512
   }
 }
 ```
 
-Ensure external sockets are either:
-
-- Created within the same namespace
-- Bind-mounted into the namespace
-- Using a path accessible from both namespaces
+`rpf_provider` is `"disabled"` or `"static"`. MCR has no external RPF provider, so a socket path is not accepted.
 
 ### Event Subscriptions
 

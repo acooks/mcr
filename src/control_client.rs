@@ -203,9 +203,9 @@ pub enum PimAction {
         interface: Option<String>,
     },
     // --- RPF Commands ---
-    /// Set the RPF provider (disabled, static, or external socket path)
+    /// Set the RPF provider (disabled or static)
     SetRpf {
-        /// RPF provider: "disabled", "static", or socket path for external
+        /// RPF provider: "disabled" or "static"
         #[arg(long)]
         provider: String,
     },
@@ -524,14 +524,14 @@ pub fn build_command(cli_command: CliCommand) -> Result<multicast_relay::Supervi
                 multicast_relay::SupervisorCommand::ClearExternalNeighbors { interface }
             }
             PimAction::SetRpf { provider } => {
-                let rpf_provider = if provider == "disabled" {
-                    multicast_relay::RpfProvider::Disabled
-                } else if provider == "static" {
-                    multicast_relay::RpfProvider::Static
-                } else {
-                    // Treat as external socket path
-                    multicast_relay::RpfProvider::External {
-                        socket_path: provider,
+                let rpf_provider = match provider.as_str() {
+                    "disabled" => multicast_relay::RpfProvider::Disabled,
+                    "static" => multicast_relay::RpfProvider::Static,
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "Invalid RPF provider '{}'. Use 'disabled' or 'static'.",
+                            other
+                        ));
                     }
                 };
                 multicast_relay::SupervisorCommand::SetRpfProvider {
@@ -994,6 +994,32 @@ mod tests {
         let cmd = CliCommand::Ping;
         let supervisor_cmd = build_command(cmd).unwrap();
         assert!(matches!(supervisor_cmd, SupervisorCommand::Ping));
+    }
+
+    #[test]
+    fn test_build_command_set_rpf() {
+        let cmd = CliCommand::Pim {
+            action: PimAction::SetRpf {
+                provider: "static".to_string(),
+            },
+        };
+        let supervisor_cmd = build_command(cmd).unwrap();
+        assert!(matches!(
+            supervisor_cmd,
+            SupervisorCommand::SetRpfProvider {
+                provider: multicast_relay::RpfProvider::Static
+            }
+        ));
+    }
+
+    #[test]
+    fn test_build_command_set_rpf_rejects_socket_path() {
+        let cmd = CliCommand::Pim {
+            action: PimAction::SetRpf {
+                provider: "/run/rpf.sock".to_string(),
+            },
+        };
+        assert!(build_command(cmd).is_err());
     }
 
     #[test]

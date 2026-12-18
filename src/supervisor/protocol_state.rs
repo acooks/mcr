@@ -2396,15 +2396,11 @@ impl ProtocolState {
     /// Apply control plane integration configuration
     fn apply_control_plane_config(&mut self, config: &crate::config::ControlPlaneConfig) {
         // Set RPF provider
-        let rpf_provider = if config.rpf_provider == "disabled" {
-            crate::RpfProvider::Disabled
-        } else if config.rpf_provider == "static" {
+        // Config validation accepts only "disabled" and "static".
+        let rpf_provider = if config.rpf_provider == "static" {
             crate::RpfProvider::Static
         } else {
-            // Treat as external socket path
-            crate::RpfProvider::External {
-                socket_path: config.rpf_provider.clone(),
-            }
+            crate::RpfProvider::Disabled
         };
         self.pim_state.set_rpf_provider(rpf_provider);
 

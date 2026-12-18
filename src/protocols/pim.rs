@@ -885,11 +885,6 @@ impl PimState {
         match &self.config.rpf_provider {
             RpfProvider::Disabled => None,
             RpfProvider::Static => self.static_rpf.get(&source),
-            RpfProvider::External { .. } => {
-                // For external provider, we only check static entries here
-                // External lookups are handled asynchronously by the supervisor
-                self.static_rpf.get(&source)
-            }
         }
     }
 
@@ -898,17 +893,11 @@ impl PimState {
     pub fn check_rpf(&self, source: Ipv4Addr, interface: &str) -> bool {
         match &self.config.rpf_provider {
             RpfProvider::Disabled => true, // No RPF check
-            RpfProvider::Static | RpfProvider::External { .. } => {
-                match self.static_rpf.get(&source) {
-                    Some(rpf) => rpf.upstream_interface == interface,
-                    None => {
-                        // No RPF entry found - behavior depends on provider
-                        // For static: fail (must have explicit entry)
-                        // For external: could be pending lookup, allow for now
-                        matches!(self.config.rpf_provider, RpfProvider::External { .. })
-                    }
-                }
-            }
+            // Static: a source without an entry fails the check.
+            RpfProvider::Static => self
+                .static_rpf
+                .get(&source)
+                .is_some_and(|rpf| rpf.upstream_interface == interface),
         }
     }
 
@@ -2017,13 +2006,8 @@ mod tests {
         state.set_rpf_provider(RpfProvider::Static);
         assert!(matches!(state.config.rpf_provider, RpfProvider::Static));
 
-        state.set_rpf_provider(RpfProvider::External {
-            socket_path: "/tmp/rpf.sock".to_string(),
-        });
-        assert!(matches!(
-            state.config.rpf_provider,
-            RpfProvider::External { .. }
-        ));
+        state.set_rpf_provider(RpfProvider::Disabled);
+        assert!(matches!(state.config.rpf_provider, RpfProvider::Disabled));
     }
 
     #[test]
@@ -2184,26 +2168,8 @@ mod tests {
     }
 
     #[test]
-    fn test_check_rpf_external_no_entry() {
-        let mut state = PimState::new();
-        state.set_rpf_provider(RpfProvider::External {
-            socket_path: "/tmp/rpf.sock".to_string(),
-        });
-
-        // With external provider and no cached entry, allow (pending lookup)
-        assert!(state.check_rpf("10.1.0.1".parse().unwrap(), "eth0"));
-    }
-
-    #[test]
     fn test_rpf_provider_display() {
         assert_eq!(RpfProvider::Disabled.to_string(), "disabled");
         assert_eq!(RpfProvider::Static.to_string(), "static");
-        assert_eq!(
-            RpfProvider::External {
-                socket_path: "/tmp/rpf.sock".to_string()
-            }
-            .to_string(),
-            "external:/tmp/rpf.sock"
-        );
     }
 }

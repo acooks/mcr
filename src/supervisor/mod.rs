@@ -965,7 +965,6 @@ async fn handle_client(
                     let rpf_provider_str = match coordinator.state.pim_state.get_rpf_provider() {
                         crate::RpfProvider::Disabled => "disabled".to_string(),
                         crate::RpfProvider::Static => "static".to_string(),
-                        crate::RpfProvider::External { socket_path } => socket_path.clone(),
                     };
                     Some(Response::ControlPlaneConfig {
                         rpf_provider: rpf_provider_str,
