@@ -9,7 +9,7 @@ use super::{frame, send_frame};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::os::unix::io::AsRawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::Duration;
@@ -36,11 +36,32 @@ pub(super) type CmdStreamWithInterface = (String, Arc<tokio::sync::Mutex<UnixStr
 /// returned by `spawn_data_plane_worker()`.
 pub(super) struct SpawnedWorker {
     pub child: tokio::process::Child,
-    /// Ifindex the worker's capture socket is bound to
-    pub ifindex: i32,
+    /// The supervisor's copy of the worker's capture socket
+    pub capture: CaptureSocket,
     pub ingress_cmd_stream: UnixStream,
     pub log_pipe: Option<std::os::unix::io::OwnedFd>,
     pub stats_pipe: Option<std::os::unix::io::OwnedFd>,
+}
+
+/// The fanout group of an interface. The kernel selected its ID, so no
+/// other group in the network namespace has it. The kernel keeps the group
+/// while one of its sockets is open. Each [`CaptureSocket`] holds a
+/// reference, so the group is alive while a reference is alive.
+pub(super) struct FanoutGroup {
+    pub(super) id: u16,
+}
+
+/// The supervisor's copy of the capture socket of a worker. The supervisor
+/// sends the socket to the worker and keeps this copy until it reaps the
+/// worker. Thus the socket, and its fanout group, stay open while the
+/// supervisor knows of the worker, and a new worker of the interface can
+/// join the group by its ID.
+pub(super) struct CaptureSocket {
+    fd: std::os::fd::OwnedFd,
+    /// Ifindex the socket is bound to. A same-name re-create of the
+    /// interface changes the name's ifindex and strands the worker.
+    pub(super) ifindex: i32,
+    group: Arc<FanoutGroup>,
 }
 
 /// Differentiates worker types for unified handling
@@ -59,9 +80,9 @@ pub(super) struct Worker {
     pub(super) log_pipe: Option<std::os::unix::io::OwnedFd>,
     #[cfg_attr(feature = "testing", allow(dead_code))]
     pub(super) stats_pipe: Option<std::os::unix::io::OwnedFd>,
-    /// Ifindex the capture socket is bound to. A same-name re-create of the
-    /// interface changes the name's ifindex and strands this worker.
-    pub(super) ifindex: i32,
+    /// The capture socket. The supervisor keeps it, and its fanout group,
+    /// open until it reaps the worker.
+    pub(super) capture: CaptureSocket,
     /// Killed for a re-bind and not yet reaped: gets no commands, and the
     /// health tick restarts it without backoff once it has exited.
     pub(super) stopping: bool,
@@ -71,8 +92,8 @@ pub(super) struct Worker {
 pub(super) struct InterfaceWorkers {
     /// Number of workers for this interface (from pinning config or default 1)
     pub(super) num_workers: usize,
-    /// Fanout group ID for this interface (auto-assigned, unique per interface)
-    pub(super) fanout_group_id: u16,
+    /// Fanout group of this interface, while one of its sockets is open
+    pub(super) fanout_group: Weak<FanoutGroup>,
     /// Specific core IDs to pin workers to (from config pinning section)
     /// If None, workers use sequential core IDs starting from 0
     pub(super) pinned_cores: Option<Vec<u32>>,
@@ -88,7 +109,6 @@ pub(super) struct WorkerManager {
 
     // Per-interface state
     pub(super) interfaces: HashMap<String, InterfaceWorkers>,
-    pub(super) next_fanout_group_id: u16,
 
     // Worker state
     pub(super) workers: HashMap<u32, Worker>,
@@ -98,8 +118,8 @@ pub(super) struct WorkerManager {
     /// Tracks workers currently being restarted (interface, core_id) -> backoff_ms
     pub(super) restarting: HashMap<(String, u32), u64>,
 
-    /// Tracks failed initial spawns pending retry (interface, core_id) -> (backoff_ms, fanout_group_id)
-    pub(super) pending_spawns: HashMap<(String, u32), (u64, u16)>,
+    /// Tracks failed initial spawns pending retry (interface, core_id) -> backoff_ms
+    pub(super) pending_spawns: HashMap<(String, u32), u64>,
 }
 
 /// Information about a worker that has exited, for async restart handling
@@ -108,7 +128,6 @@ pub(super) struct ExitedWorkerInfo {
     pub(super) core_id: u32,
     pub(super) graceful: bool,
     pub(super) backoff_ms: u64,
-    pub(super) fanout_group_id: u16,
 }
 
 /// Spawn a data plane worker process for the given interface and core.
@@ -117,40 +136,27 @@ pub(super) struct ExitedWorkerInfo {
 /// spawns the worker subprocess. The worker receives AF_PACKET socket from
 /// the supervisor via SCM_RIGHTS for privilege separation.
 ///
-/// IMPORTANT: The AF_PACKET socket is created BEFORE spawning the child process.
-/// This ensures that if socket creation fails (e.g., interface doesn't exist),
-/// no orphaned child process is left running.
+/// IMPORTANT: The AF_PACKET socket (`capture`, from
+/// [`WorkerManager::open_capture_socket`]) is created BEFORE spawning the
+/// child process. This ensures that if socket creation fails (e.g.,
+/// interface doesn't exist), no orphaned child process is left running.
 ///
 /// With `pin_cpu`, the worker pins itself to `core_id`; otherwise `core_id`
 /// only identifies it and the scheduler places it.
 pub async fn spawn_data_plane_worker(
     core_id: u32,
     interface: String,
-    fanout_group_id: u16,
+    capture: CaptureSocket,
     pin_cpu: bool,
     logger: &Logger,
 ) -> Result<SpawnedWorker> {
+    let fanout_group_id = capture.group.id;
     logger.debug(
         Facility::Supervisor,
         &format!(
             "Spawning worker for interface '{}' core {} (fanout_group_id={})",
             interface, core_id, fanout_group_id
         ),
-    );
-
-    // Create AF_PACKET socket FIRST - if this fails (e.g., interface doesn't exist),
-    // we return early without spawning a child process. This prevents orphaned workers.
-    let (af_packet_socket, ifindex) =
-        socket_helpers::create_af_packet_socket(&interface, fanout_group_id, logger)?;
-
-    log_debug!(
-        logger,
-        Facility::Supervisor,
-        &format!(
-            "AF_PACKET socket created for interface '{}' (fd={})",
-            interface,
-            af_packet_socket.as_raw_fd()
-        )
     );
 
     // Create pipe for worker stderr (for JSON logging).
@@ -293,16 +299,30 @@ pub async fn spawn_data_plane_worker(
         socket_helpers::create_and_send_socketpair(&supervisor_sock).await?;
 
     // Send the pre-created AF_PACKET socket to the worker
-    socket_helpers::send_fd(&supervisor_sock, af_packet_socket.as_raw_fd()).await?;
-    drop(af_packet_socket);
+    socket_helpers::send_fd(&supervisor_sock, capture.fd.as_raw_fd()).await?;
 
     Ok(SpawnedWorker {
         child,
-        ifindex,
+        capture,
         ingress_cmd_stream: ingress_cmd_supervisor_stream,
         log_pipe,
         stats_pipe,
     })
+}
+
+/// Open the capture socket of a new worker of `interface` with the manager
+/// locked, then spawn the worker without the lock.
+pub(super) async fn spawn_worker(
+    manager: &Mutex<WorkerManager>,
+    core_id: u32,
+    interface: &str,
+    logger: &Logger,
+) -> Result<SpawnedWorker> {
+    let (capture, pin_cpu) = {
+        let mut mgr = manager.lock().unwrap();
+        (mgr.open_capture_socket(interface)?, mgr.pins_cpu(interface))
+    };
+    spawn_data_plane_worker(core_id, interface.to_string(), capture, pin_cpu, logger).await
 }
 
 impl WorkerManager {
@@ -310,7 +330,6 @@ impl WorkerManager {
     pub(super) fn new(
         num_cores_per_interface: usize,
         logger: Logger,
-        initial_fanout_group_id: u16,
         pinning: HashMap<String, Vec<u32>>,
     ) -> Self {
         Self {
@@ -318,7 +337,6 @@ impl WorkerManager {
             logger,
             pinning,
             interfaces: HashMap::new(),
-            next_fanout_group_id: initial_fanout_group_id,
             workers: HashMap::new(),
             backoff_counters: HashMap::new(),
             worker_stats: Arc::new(Mutex::new(HashMap::new())),
@@ -334,14 +352,11 @@ impl WorkerManager {
         self.pinning.contains_key(interface)
     }
 
-    /// Get or create fanout group ID for an interface
-    pub(super) fn get_or_create_interface(&mut self, interface: &str, is_pinned: bool) -> u16 {
-        if let Some(iface_workers) = self.interfaces.get(interface) {
-            return iface_workers.fanout_group_id;
+    /// Register an interface and its number of workers, if it is new
+    pub(super) fn get_or_create_interface(&mut self, interface: &str, is_pinned: bool) {
+        if self.interfaces.contains_key(interface) {
+            return;
         }
-
-        let fanout_group_id = self.next_fanout_group_id;
-        self.next_fanout_group_id = self.next_fanout_group_id.wrapping_add(1);
 
         let pinned_cores = self.pinning.get(interface).cloned();
 
@@ -357,7 +372,7 @@ impl WorkerManager {
             interface.to_string(),
             InterfaceWorkers {
                 num_workers,
-                fanout_group_id,
+                fanout_group: Weak::new(),
                 pinned_cores: pinned_cores.clone(),
             },
         );
@@ -367,8 +382,8 @@ impl WorkerManager {
                 self.logger,
                 Facility::Supervisor,
                 &format!(
-                    "Registered interface '{}' with fanout_group_id={}, pinned to cores {:?}",
-                    interface, fanout_group_id, cores
+                    "Registered interface '{}', pinned to cores {:?}",
+                    interface, cores
                 )
             );
         } else {
@@ -376,13 +391,34 @@ impl WorkerManager {
                 self.logger,
                 Facility::Supervisor,
                 &format!(
-                    "Registered interface '{}' with fanout_group_id={}, workers={}",
-                    interface, fanout_group_id, num_workers
+                    "Registered interface '{}', workers={}",
+                    interface, num_workers
                 )
             );
         }
+    }
 
-        fanout_group_id
+    /// Open a capture socket for a new worker of `interface`. The socket
+    /// joins the fanout group of the interface while a socket of that group
+    /// is open. Otherwise it makes a new group, and the kernel selects an ID
+    /// that no other group in the network namespace has. The caller holds
+    /// the manager for the whole call, so two workers that start at the same
+    /// time cannot both make a group.
+    pub(super) fn open_capture_socket(&mut self, interface: &str) -> Result<CaptureSocket> {
+        let existing = self
+            .interfaces
+            .get(interface)
+            .and_then(|i| i.fanout_group.upgrade());
+        let (fd, ifindex, id) = socket_helpers::create_af_packet_socket(
+            interface,
+            existing.as_ref().map(|g| g.id),
+            &self.logger,
+        )?;
+        let group = existing.unwrap_or_else(|| Arc::new(FanoutGroup { id }));
+        if let Some(i) = self.interfaces.get_mut(interface) {
+            i.fanout_group = Arc::downgrade(&group);
+        }
+        Ok(CaptureSocket { fd, ifindex, group })
     }
 
     /// Check if workers exist (or are being restarted) for a given interface
@@ -397,12 +433,12 @@ impl WorkerManager {
         &mut self,
         interface: &str,
         core_id: u32,
-        fanout_group_id: u16,
     ) -> Result<()> {
+        let capture = self.open_capture_socket(interface)?;
         let spawned = spawn_data_plane_worker(
             core_id,
             interface.to_string(),
-            fanout_group_id,
+            capture,
             self.pins_cpu(interface),
             &self.logger,
         )
@@ -426,7 +462,7 @@ impl WorkerManager {
                 ingress_cmd_stream: Some(ingress_cmd_stream_arc),
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
-                ifindex: spawned.ifindex,
+                capture: spawned.capture,
                 stopping: false,
             },
         );
@@ -458,20 +494,20 @@ impl WorkerManager {
 
     /// Plan which workers need spawning for an interface (non-async).
     ///
-    /// Returns None if workers already exist, or Some((core_ids, fanout_group_id))
-    /// with the list of core IDs to spawn. The caller should drop the lock,
-    /// spawn workers using `spawn_data_plane_worker()`, then call
+    /// Returns None if workers already exist, or Some(core_ids) with the
+    /// list of core IDs to spawn. The caller should drop the lock, spawn
+    /// workers using `spawn_worker()`, then call
     /// `register_spawned_worker()` to register them.
     pub(super) fn plan_workers_for_interface(
         &mut self,
         interface: &str,
         is_pinned: bool,
-    ) -> Option<(Vec<u32>, u16)> {
+    ) -> Option<Vec<u32>> {
         if self.has_workers_for_interface(interface) {
             return None;
         }
 
-        let fanout_group_id = self.get_or_create_interface(interface, is_pinned);
+        self.get_or_create_interface(interface, is_pinned);
 
         let (num_workers, pinned_cores) = self
             .interfaces
@@ -483,12 +519,11 @@ impl WorkerManager {
             self.logger,
             Facility::Supervisor,
             &format!(
-                "Planning {} worker(s) for interface '{}' (fanout_group_id={}{})",
+                "Planning {} worker(s) for interface '{}'{}",
                 num_workers,
                 interface,
-                fanout_group_id,
                 if pinned_cores.is_some() {
-                    ", pinned"
+                    " (pinned)"
                 } else {
                     ""
                 }
@@ -501,7 +536,7 @@ impl WorkerManager {
             (0..num_workers as u32).collect()
         };
 
-        Some((core_ids, fanout_group_id))
+        Some(core_ids)
     }
 
     /// Spawn workers for an interface (if not already spawned).
@@ -516,13 +551,13 @@ impl WorkerManager {
         is_pinned: bool,
     ) -> Result<bool> {
         let plan = self.plan_workers_for_interface(interface, is_pinned);
-        let (core_ids, fanout_group_id) = match plan {
+        let core_ids = match plan {
             Some(p) => p,
             None => return Ok(false),
         };
 
         for core_id in core_ids {
-            self.spawn_data_plane_for_interface(interface, core_id, fanout_group_id)
+            self.spawn_data_plane_for_interface(interface, core_id)
                 .await?;
         }
 
@@ -610,12 +645,6 @@ impl WorkerManager {
                 current_backoff
             };
 
-            let fanout_group_id = self
-                .interfaces
-                .get(&interface)
-                .map(|i| i.fanout_group_id)
-                .unwrap_or(0);
-
             // Mark as restarting so get_worker_info() reports it
             self.restarting.insert(backoff_key, backoff_ms);
 
@@ -624,7 +653,6 @@ impl WorkerManager {
                 core_id,
                 graceful,
                 backoff_ms,
-                fanout_group_id,
             });
         }
 
@@ -633,12 +661,7 @@ impl WorkerManager {
 
     /// Track a failed initial spawn attempt for retry with exponential backoff.
     /// Returns the backoff duration in milliseconds.
-    pub(super) fn track_failed_spawn(
-        &mut self,
-        interface: &str,
-        core_id: u32,
-        fanout_group_id: u16,
-    ) -> u64 {
+    pub(super) fn track_failed_spawn(&mut self, interface: &str, core_id: u32) -> u64 {
         let key = (interface.to_string(), core_id);
 
         // Calculate backoff using existing exponential pattern
@@ -650,8 +673,7 @@ impl WorkerManager {
         *backoff = (*backoff * 2).min(MAX_BACKOFF_MS);
 
         // Track as pending spawn and in restarting (for ListWorkers visibility)
-        self.pending_spawns
-            .insert(key.clone(), (current_backoff, fanout_group_id));
+        self.pending_spawns.insert(key.clone(), current_backoff);
         self.restarting.insert(key, current_backoff);
 
         current_backoff
@@ -661,15 +683,12 @@ impl WorkerManager {
     pub(super) fn drain_pending_spawns(&mut self) -> Vec<ExitedWorkerInfo> {
         self.pending_spawns
             .drain()
-            .map(
-                |((interface, core_id), (backoff_ms, fanout_group_id))| ExitedWorkerInfo {
-                    interface,
-                    core_id,
-                    graceful: false, // always apply backoff
-                    backoff_ms,
-                    fanout_group_id,
-                },
-            )
+            .map(|((interface, core_id), backoff_ms)| ExitedWorkerInfo {
+                interface,
+                core_id,
+                graceful: false, // always apply backoff
+                backoff_ms,
+            })
             .collect()
     }
 
@@ -691,7 +710,7 @@ impl WorkerManager {
         keys_to_remove
             .into_iter()
             .filter_map(|key| {
-                let (backoff_ms, fanout_group_id) = self.pending_spawns.remove(&key)?;
+                let backoff_ms = self.pending_spawns.remove(&key)?;
                 // Also remove from restarting since we're handling it now
                 self.restarting.remove(&key);
                 Some(ExitedWorkerInfo {
@@ -699,7 +718,6 @@ impl WorkerManager {
                     core_id: key.1,
                     graceful: true, // Skip backoff - interface just came up
                     backoff_ms,
-                    fanout_group_id,
                 })
             })
             .collect()
@@ -734,7 +752,7 @@ impl WorkerManager {
                 ingress_cmd_stream: Some(ingress_cmd_stream_arc),
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
-                ifindex: spawned.ifindex,
+                capture: spawned.capture,
                 stopping: false,
             },
         );
@@ -795,8 +813,8 @@ impl WorkerManager {
             } = &w.worker_type;
             if w.stopping
                 || interface.is_some_and(|i| i != iface)
-                || ifindex.is_some_and(|i| i != w.ifindex)
-                || socket_helpers::ifindex_names(iface, w.ifindex)
+                || ifindex.is_some_and(|i| i != w.capture.ifindex)
+                || socket_helpers::ifindex_names(iface, w.capture.ifindex)
             {
                 continue;
             }
@@ -813,7 +831,7 @@ impl WorkerManager {
                 Facility::Supervisor,
                 &format!(
                     "Interface '{}' no longer has ifindex {}; stopping worker PID {} to re-bind",
-                    iface, w.ifindex, w.pid
+                    iface, w.capture.ifindex, w.pid
                 )
             );
             stopped.push(w.pid);
@@ -1096,14 +1114,14 @@ mod tests {
     }
 
     fn create_test_manager() -> WorkerManager {
-        WorkerManager::new(1, create_test_logger(), 1, HashMap::new())
+        WorkerManager::new(1, create_test_logger(), HashMap::new())
     }
 
     #[test]
     fn test_track_failed_spawn_initial_backoff() {
         let mut mgr = create_test_manager();
 
-        let backoff = mgr.track_failed_spawn("eth0", 0, 1);
+        let backoff = mgr.track_failed_spawn("eth0", 0);
 
         assert_eq!(backoff, INITIAL_BACKOFF_MS);
         assert!(mgr.pending_spawns.contains_key(&("eth0".to_string(), 0)));
@@ -1115,20 +1133,20 @@ mod tests {
         let mut mgr = create_test_manager();
 
         // First failure: 250ms
-        let backoff1 = mgr.track_failed_spawn("eth0", 0, 1);
+        let backoff1 = mgr.track_failed_spawn("eth0", 0);
         assert_eq!(backoff1, 250);
 
         // Drain to simulate retry
         mgr.drain_pending_spawns();
 
         // Second failure: 500ms
-        let backoff2 = mgr.track_failed_spawn("eth0", 0, 1);
+        let backoff2 = mgr.track_failed_spawn("eth0", 0);
         assert_eq!(backoff2, 500);
 
         mgr.drain_pending_spawns();
 
         // Third failure: 1000ms
-        let backoff3 = mgr.track_failed_spawn("eth0", 0, 1);
+        let backoff3 = mgr.track_failed_spawn("eth0", 0);
         assert_eq!(backoff3, 1000);
     }
 
@@ -1138,11 +1156,11 @@ mod tests {
 
         // Simulate many failures to reach max backoff
         for _ in 0..10 {
-            mgr.track_failed_spawn("eth0", 0, 1);
+            mgr.track_failed_spawn("eth0", 0);
             mgr.drain_pending_spawns();
         }
 
-        let backoff = mgr.track_failed_spawn("eth0", 0, 1);
+        let backoff = mgr.track_failed_spawn("eth0", 0);
         assert_eq!(backoff, MAX_BACKOFF_MS);
     }
 
@@ -1150,8 +1168,8 @@ mod tests {
     fn test_drain_pending_spawns_empties_map() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
-        mgr.track_failed_spawn("eth1", 0, 2);
+        mgr.track_failed_spawn("eth0", 0);
+        mgr.track_failed_spawn("eth1", 0);
 
         assert_eq!(mgr.pending_spawns.len(), 2);
 
@@ -1165,14 +1183,13 @@ mod tests {
     fn test_drain_pending_spawns_returns_correct_info() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
+        mgr.track_failed_spawn("eth0", 0);
 
         let drained = mgr.drain_pending_spawns();
 
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].interface, "eth0");
         assert_eq!(drained[0].core_id, 0);
-        assert_eq!(drained[0].fanout_group_id, 1);
         assert_eq!(drained[0].backoff_ms, INITIAL_BACKOFF_MS);
         assert!(!drained[0].graceful); // Should apply backoff
     }
@@ -1181,9 +1198,9 @@ mod tests {
     fn test_drain_pending_spawns_for_interface_filters_correctly() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
-        mgr.track_failed_spawn("eth0", 1, 1);
-        mgr.track_failed_spawn("eth1", 0, 2);
+        mgr.track_failed_spawn("eth0", 0);
+        mgr.track_failed_spawn("eth0", 1);
+        mgr.track_failed_spawn("eth1", 0);
 
         let drained = mgr.drain_pending_spawns_for_interface("eth0");
 
@@ -1199,7 +1216,7 @@ mod tests {
     fn test_drain_pending_spawns_for_interface_removes_from_restarting() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
+        mgr.track_failed_spawn("eth0", 0);
 
         assert!(mgr.restarting.contains_key(&("eth0".to_string(), 0)));
 
@@ -1212,7 +1229,7 @@ mod tests {
     fn test_drain_pending_spawns_for_interface_sets_graceful_true() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
+        mgr.track_failed_spawn("eth0", 0);
 
         let drained = mgr.drain_pending_spawns_for_interface("eth0");
 
@@ -1224,7 +1241,7 @@ mod tests {
     fn test_drain_pending_spawns_for_interface_nonexistent() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
+        mgr.track_failed_spawn("eth0", 0);
 
         let drained = mgr.drain_pending_spawns_for_interface("eth1");
 
@@ -1237,7 +1254,7 @@ mod tests {
     fn test_pending_spawns_visible_in_restarting() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
+        mgr.track_failed_spawn("eth0", 0);
 
         // is_restarting_for_interface should return true
         assert!(mgr.is_restarting_for_interface("eth0"));
@@ -1248,9 +1265,9 @@ mod tests {
     fn test_multiple_cores_same_interface() {
         let mut mgr = create_test_manager();
 
-        mgr.track_failed_spawn("eth0", 0, 1);
-        mgr.track_failed_spawn("eth0", 1, 1);
-        mgr.track_failed_spawn("eth0", 2, 1);
+        mgr.track_failed_spawn("eth0", 0);
+        mgr.track_failed_spawn("eth0", 1);
+        mgr.track_failed_spawn("eth0", 2);
 
         assert_eq!(mgr.pending_spawns.len(), 3);
 
@@ -1276,7 +1293,11 @@ mod tests {
             ingress_cmd_stream: None,
             log_pipe: None,
             stats_pipe: None,
-            ifindex,
+            capture: CaptureSocket {
+                fd: std::fs::File::open("/dev/null").unwrap().into(),
+                ifindex,
+                group: Arc::new(FanoutGroup { id: 1 }),
+            },
             stopping: false,
         }
     }
@@ -1328,5 +1349,140 @@ mod tests {
             .child
             .start_kill()
             .unwrap();
+    }
+
+    // ── Fanout groups, in a private network namespace ──
+    //
+    // Needs CAP_NET_ADMIN and CAP_NET_RAW in a network namespace of its own:
+    // `unshare -Urn <test binary> --ignored <name>`, or root.
+
+    /// An IPv4 multicast frame that the first tap filter accepts, numbered
+    /// `n` in its last byte.
+    fn numbered_frame(n: u8) -> Vec<u8> {
+        let mut f = vec![
+            0x01, 0x00, 0x5e, 0x01, 0x02, 0x03, 2, 0, 0, 0, 0, 1, 0x08, 0x00,
+        ];
+        f.extend_from_slice(&[0x45, 0, 0, 29, 0, 0, 0, 0, 64, 17, 0, 0]);
+        f.extend_from_slice(&[10, 0, 0, 1, 239, 1, 2, 3]);
+        f.extend_from_slice(&[0; 8]);
+        f.push(n);
+        f
+    }
+
+    /// The numbers of the frames queued on a non-blocking capture socket.
+    fn received(fd: &std::os::fd::OwnedFd) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            // SAFETY: recv writes at most buf.len() bytes into buf.
+            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 {
+                return got;
+            }
+            if n as usize == numbered_frame(0).len() {
+                got.push(buf[n as usize - 1]);
+            }
+        }
+    }
+
+    /// Pin the calling thread to `cpu`. False if the CPU is not available.
+    fn run_on(cpu: usize) -> bool {
+        // SAFETY: an all-zero cpu_set_t is an empty set; CPU_SET writes in it.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+        // SAFETY: `set` is a valid cpu_set_t and its size is passed.
+        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 }
+    }
+
+    /// Each supervisor gives each interface a fanout group of its own, with
+    /// an ID that the kernel selected. Two managers (as two supervisors in
+    /// one network namespace) each open two capture sockets on one
+    /// interface. The two sockets of a manager share one group, so each
+    /// frame goes to one of them, and frames sent from two CPUs reach both.
+    /// The groups of the two managers differ, so each manager receives every
+    /// frame once. A worker that is restarted after its sibling joins the
+    /// group that the sibling keeps open; when no socket of the group is
+    /// open, the next socket makes a new group.
+    #[test]
+    #[ignore]
+    fn each_supervisor_gives_an_interface_its_own_fanout_group() {
+        std::thread::spawn(|| {
+            // SAFETY: unshare(2) with a flag constant; it moves only this thread.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+            for cmd in [
+                "ip link add fo0 type veth peer name fo1",
+                "ip link set fo0 up",
+                "ip link set fo1 up",
+            ] {
+                let out = std::process::Command::new("sh")
+                    .args(["-c", cmd])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{cmd}: {:?}", out);
+            }
+            let managers = [create_test_manager(), create_test_manager()];
+            let mut groups = Vec::new();
+            for mut mgr in managers {
+                mgr.get_or_create_interface("fo0", false);
+                let a = mgr.open_capture_socket("fo0").unwrap();
+                let b = mgr.open_capture_socket("fo0").unwrap();
+                assert_eq!(a.group.id, b.group.id, "one group for one interface");
+                groups.push((mgr, a, b));
+            }
+            assert_ne!(
+                groups[0].1.group.id, groups[1].1.group.id,
+                "two supervisors, two groups"
+            );
+
+            let (sender, _, _) =
+                socket_helpers::create_af_packet_socket("fo1", None, &create_test_logger())
+                    .unwrap();
+            let two_cpus = run_on(1);
+            for n in 0..64u8 {
+                if n == 32 {
+                    run_on(0);
+                }
+                let f = numbered_frame(n);
+                // SAFETY: send reads f.len() bytes from f.
+                let sent = unsafe { libc::send(sender.as_raw_fd(), f.as_ptr().cast(), f.len(), 0) };
+                assert_eq!(
+                    sent,
+                    f.len() as isize,
+                    "{}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+
+            for (_, a, b) in &groups {
+                let (got_a, got_b) = (received(&a.fd), received(&b.fd));
+                let mut all = [got_a.clone(), got_b.clone()].concat();
+                all.sort();
+                assert_eq!(
+                    all,
+                    (0..64).collect::<Vec<u8>>(),
+                    "each frame once: {got_a:?} {got_b:?}"
+                );
+                if two_cpus {
+                    assert!(
+                        !got_a.is_empty() && !got_b.is_empty(),
+                        "both share: {got_a:?} {got_b:?}"
+                    );
+                }
+            }
+
+            // A restart joins the group a sibling keeps open; with the
+            // group closed, a new socket makes a new group.
+            let (mut mgr, a, b) = groups.remove(0);
+            let id = a.group.id;
+            drop(a);
+            assert_eq!(mgr.open_capture_socket("fo0").unwrap().group.id, id);
+            drop(b);
+            assert!(mgr.interfaces["fo0"].fanout_group.upgrade().is_none());
+            let next = mgr.open_capture_socket("fo0").unwrap();
+            assert_ne!(next.group.id, id, "a closed group is not reused");
+        })
+        .join()
+        .unwrap();
     }
 }

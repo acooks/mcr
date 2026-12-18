@@ -292,7 +292,7 @@ A worker with dead sockets is stale. It goes through the usual restart path, and
 
 The checks use the ifindex, not the name, because a rule can name an interface by an altname. For the same reason, the worker does not use `if_indextoname`, which returns only the primary name.
 
-The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns. An egress failure restarts the complete worker, so a re-created output interface also causes a short gap in capture.
+The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. The supervisor keeps a copy of each capture socket until it reaps the worker, so the old group closes when the supervisor has reaped all the old workers of the interface. The first replacement then makes a new group. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns. An egress failure restarts the complete worker, so a re-created output interface also causes a short gap in capture.
 
 ## 9. Security and Privilege Model
 

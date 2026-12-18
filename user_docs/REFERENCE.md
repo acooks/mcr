@@ -24,7 +24,7 @@ MCR cannot relay without these kernel features:
 | `AF_PACKET` receive ring (`PACKET_RX_RING`, TPACKET_V2) | A worker reads captured packets from a ring mapped into its memory. |
 | `recvmmsg` | A worker reads up to 64 packets in one call from the decap listener, and from a capture socket that cannot have a ring. |
 | `AF_PACKET` sockets with a classic BPF socket filter | The capture socket, and the egress socket of Forward mode. |
-| `PACKET_FANOUT` in CPU mode | The kernel divides the packets of one interface between the workers of that interface. |
+| `PACKET_FANOUT` in CPU mode, with `PACKET_FANOUT_FLAG_UNIQUEID` (Linux 4.13) | The kernel divides the packets of one interface between the workers of that interface. The kernel selects the group ID, so the groups of different interfaces and of different supervisors do not mix. |
 
 MCR uses these features when the kernel has them:
 

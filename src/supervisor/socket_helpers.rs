@@ -18,6 +18,7 @@ use crate::logging::{Facility, Logger};
 // define them from the stable linux/if_packet.h UAPI values (identical on glibc).
 const PACKET_FANOUT_CPU: u32 = 2;
 const PACKET_FANOUT: libc::c_int = 18;
+const PACKET_FANOUT_FLAG_UNIQUEID: u32 = 0x2000;
 const PACKET_FANOUT_FLAG_IGNORE_OUTGOING: u32 = 0x4000;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 const PACKET_AUXDATA: libc::c_int = 8;
@@ -165,23 +166,26 @@ pub fn get_interfaces() -> Vec<NetworkInterface> {
 ///
 /// # Arguments
 /// * `interface_name` - Network interface to bind to (e.g., "eth0")
-/// * `fanout_group_id` - PACKET_FANOUT group ID for load balancing (0 = disabled)
+/// * `fanout_group_id` - The PACKET_FANOUT group to join. `None` makes a new
+///   group with an ID that the kernel selects (`PACKET_FANOUT_FLAG_UNIQUEID`):
+///   no other group in the network namespace has that ID. `Some(id)` joins
+///   group `id`, which a socket that is still open must have made.
 /// * `logger` - Logger instance for status messages
 ///
 /// # Returns
-/// An owned file descriptor for the configured AF_PACKET socket, and the
-/// ifindex it is bound to
+/// An owned file descriptor for the configured AF_PACKET socket, the
+/// ifindex it is bound to, and the ID of its fanout group
 pub(crate) fn create_af_packet_socket(
     interface_name: &str,
-    fanout_group_id: u16,
+    fanout_group_id: Option<u16>,
     logger: &Logger,
-) -> Result<(std::os::fd::OwnedFd, i32)> {
+) -> Result<(std::os::fd::OwnedFd, i32, u16)> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     logger.debug(
         Facility::Supervisor,
         &format!(
-            "Creating AF_PACKET socket for interface {} (fanout_group_id={})",
+            "Creating AF_PACKET socket for interface {} (fanout_group_id={:?})",
             interface_name, fanout_group_id
         ),
     );
@@ -241,38 +245,42 @@ pub(crate) fn create_af_packet_socket(
         );
     }
 
-    // Configure PACKET_FANOUT if fanout_group_id is non-zero
-    if fanout_group_id > 0 {
-        let fanout_arg: u32 = (fanout_group_id as u32)
-            | ((PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING) << 16);
-
-        // SAFETY: libc::setsockopt is safe when:
-        // - The socket fd is valid (guaranteed by socket2::Socket)
-        // - The option value pointer and size are correct for PACKET_FANOUT (u32)
-        unsafe {
-            if libc::setsockopt(
-                recv_socket.as_raw_fd(),
-                libc::SOL_PACKET,
-                PACKET_FANOUT,
-                &fanout_arg as *const _ as *const _,
-                std::mem::size_of::<u32>() as _,
-            ) < 0
-            {
-                return Err(anyhow::anyhow!(
-                    "PACKET_FANOUT failed for {}: {}",
-                    interface_name,
-                    std::io::Error::last_os_error()
-                ));
-            }
+    // Join the fanout group of the interface, or make it. The kernel keeps
+    // a group while one of its sockets is open, and matches the ID against
+    // every group in the network namespace. Thus the first socket lets the
+    // kernel select a free ID, and the others join with that ID.
+    let mode = PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING;
+    let fanout_arg: u32 = match fanout_group_id {
+        None => (mode | PACKET_FANOUT_FLAG_UNIQUEID) << 16,
+        Some(id) => (id as u32) | (mode << 16),
+    };
+    // SAFETY: libc::setsockopt is safe when:
+    // - The socket fd is valid (guaranteed by socket2::Socket)
+    // - The option value pointer and size are correct for PACKET_FANOUT (u32)
+    unsafe {
+        if libc::setsockopt(
+            recv_socket.as_raw_fd(),
+            libc::SOL_PACKET,
+            PACKET_FANOUT,
+            &fanout_arg as *const _ as *const _,
+            std::mem::size_of::<u32>() as _,
+        ) < 0
+        {
+            return Err(anyhow::anyhow!(
+                "PACKET_FANOUT failed for {}: {}",
+                interface_name,
+                std::io::Error::last_os_error()
+            ));
         }
-        logger.debug(
-            Facility::Supervisor,
-            &format!(
-                "PACKET_FANOUT configured for {} (group_id={}, mode=CPU)",
-                interface_name, fanout_group_id
-            ),
-        );
     }
+    let group_id = fanout_group_of(recv_socket.as_raw_fd())?;
+    logger.debug(
+        Facility::Supervisor,
+        &format!(
+            "PACKET_FANOUT configured for {} (group_id={}, mode=CPU)",
+            interface_name, group_id
+        ),
+    );
 
     // The tap's BPF filter for a worker with no rules yet: never this host's
     // own frames (they would loop), only IPv4 multicast. The worker replaces
@@ -290,7 +298,35 @@ pub(crate) fn create_af_packet_socket(
     recv_socket.set_nonblocking(true)?;
 
     // Convert to OwnedFd
-    Ok((std::os::fd::OwnedFd::from(recv_socket), iface_index))
+    Ok((
+        std::os::fd::OwnedFd::from(recv_socket),
+        iface_index,
+        group_id,
+    ))
+}
+
+/// The ID of the fanout group of an AF_PACKET socket (`getsockopt`
+/// PACKET_FANOUT: the ID is in the low 16 bits).
+fn fanout_group_of(fd: RawFd) -> Result<u16> {
+    let mut val: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as libc::socklen_t;
+    // SAFETY: `val` and `len` outlive the call, and `len` is the size of `val`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_PACKET,
+            PACKET_FANOUT,
+            &mut val as *mut u32 as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(anyhow::anyhow!(
+            "getsockopt(PACKET_FANOUT) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok((val & 0xffff) as u16)
 }
 
 /// Get network interface index by name

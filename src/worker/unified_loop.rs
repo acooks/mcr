@@ -6286,8 +6286,8 @@ mod tests {
     }
 
     /// Given Linux 6.2 or later (PACKET_FANOUT_FLAG_IGNORE_OUTGOING), a
-    /// capture socket made by the supervisor, in a fanout group or not, is
-    /// not handed the frames sent on its interface: the kernel skips it
+    /// capture socket made by the supervisor, which makes or joins a fanout
+    /// group, is not handed the frames sent on its interface: the kernel skips it
     /// before cloning them (af_packet.c, dev_queue_xmit_nit checks
     /// `ignore_outgoing`). Its BPF filter is replaced by accept-all, so
     /// only the socket option can keep them out. A witness tap shows each
@@ -6306,9 +6306,12 @@ mod tests {
                     k: u32::MAX,
                 }];
                 let mut leaked = Vec::new();
-                for fanout in [0u16, 4242] {
-                    let (capture, _) =
-                        socket_helpers::create_af_packet_socket("cap0", fanout, &logger).unwrap();
+                let mut group = None;
+                let mut open = Vec::new();
+                for joins in [false, true] {
+                    let (capture, _, id) =
+                        socket_helpers::create_af_packet_socket("cap0", group, &logger).unwrap();
+                    group = Some(id);
                     super::super::tap_filter::attach(capture.as_raw_fd(), &accept_all).unwrap();
                     let witness = witness_tap("cap0");
                     let sender = witness_tap("cap0");
@@ -6330,15 +6333,17 @@ mod tests {
                         std::io::Error::last_os_error()
                     );
                     assert!(tapped(&witness).contains(&frame), "the frame was sent");
-                    leaked.push((fanout, tapped(&capture).len()));
+                    leaked.push((joins, tapped(&capture).len()));
+                    // Keep the group open for the socket that joins it.
+                    open.push(capture);
                 }
                 leaked
             },
         );
         assert_eq!(
             leaked,
-            vec![(0, 0), (4242, 0)],
-            "(fanout group, frames the capture got)"
+            vec![(false, 0), (true, 0)],
+            "(joined an existing group, frames the capture got)"
         );
     }
 
@@ -6361,8 +6366,8 @@ mod tests {
             ],
             || {
                 let logger = crate::logging::Logger::stderr_json();
-                let (capture, _) =
-                    socket_helpers::create_af_packet_socket("cq0", 0, &logger).unwrap();
+                let (capture, _, _) =
+                    socket_helpers::create_af_packet_socket("cq0", None, &logger).unwrap();
                 // ld skb->protocol; jeq 0x88b5 ? accept : drop
                 let only_test_frames = [
                     libc::sock_filter {

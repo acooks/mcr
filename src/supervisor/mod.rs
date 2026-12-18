@@ -451,20 +451,11 @@ async fn ensure_interface_workers(
         mgr.stop_stale_workers(Some(interface), None);
         mgr.plan_workers_for_interface(interface, is_pinned)
     };
-    let Some((core_ids, fanout_group_id)) = plan else {
+    let Some(core_ids) = plan else {
         return;
     };
-    let pin_cpu = worker_manager.lock().unwrap().pins_cpu(interface);
     for core_id in core_ids {
-        match worker_manager::spawn_data_plane_worker(
-            core_id,
-            interface.to_string(),
-            fanout_group_id,
-            pin_cpu,
-            logger,
-        )
-        .await
-        {
+        match worker_manager::spawn_worker(worker_manager, core_id, interface, logger).await {
             Ok(spawned) => {
                 let mut mgr = worker_manager.lock().unwrap();
                 if let Err(e) = mgr.register_spawned_worker(spawned, interface, core_id) {
@@ -479,11 +470,10 @@ async fn ensure_interface_workers(
                 }
             }
             Err(e) => {
-                let backoff = worker_manager.lock().unwrap().track_failed_spawn(
-                    interface,
-                    core_id,
-                    fanout_group_id,
-                );
+                let backoff = worker_manager
+                    .lock()
+                    .unwrap()
+                    .track_failed_spawn(interface, core_id);
                 log_warning!(
                     logger,
                     Facility::Supervisor,
@@ -1924,29 +1914,6 @@ pub async fn run(
         &format!("Control socket listening on {:?}", control_socket_path)
     );
 
-    // Generate a fanout group ID for all data plane workers
-    // Only use PACKET_FANOUT when there are multiple workers (num_cores > 1)
-    // With a single worker, PACKET_FANOUT is not needed and can cause issues
-    let fanout_group_id = if num_cores > 1 {
-        let id = (std::process::id() & 0xFFFF) as u16;
-        log_debug!(
-            supervisor_logger,
-            Facility::Supervisor,
-            &format!(
-                "PACKET_FANOUT group ID: {} (up to {} workers per interface)",
-                id, num_cores
-            )
-        );
-        id
-    } else {
-        log_debug!(
-            supervisor_logger,
-            Facility::Supervisor,
-            "PACKET_FANOUT disabled (single worker mode)"
-        );
-        0
-    };
-
     // Extract pinning configuration from startup config (if provided)
     let pinning = startup_config
         .as_ref()
@@ -1955,12 +1922,7 @@ pub async fn run(
 
     // Initialize WorkerManager and wrap it in Arc<Mutex<>>
     let worker_manager = {
-        let mut manager = WorkerManager::new(
-            num_cores,
-            supervisor_logger.clone(),
-            fanout_group_id,
-            pinning,
-        );
+        let mut manager = WorkerManager::new(num_cores, supervisor_logger.clone(), pinning);
 
         // Spawn workers for all interfaces from config (if provided)
         // Otherwise fall back to default interface from CLI
@@ -2275,12 +2237,10 @@ pub async fn run(
                             tokio::time::sleep(Duration::from_millis(info.backoff_ms)).await;
                         }
 
-                        let pin_cpu = wm.lock().unwrap().pins_cpu(&info.interface);
-                        match worker_manager::spawn_data_plane_worker(
+                        match worker_manager::spawn_worker(
+                            &wm,
                             info.core_id,
-                            info.interface.clone(),
-                            info.fanout_group_id,
-                            pin_cpu,
+                            &info.interface,
                             &logger,
                         ).await {
                             Ok(spawned) => {
@@ -2309,7 +2269,7 @@ pub async fn run(
                                     let mut mgr = wm.lock().unwrap();
                                     mgr.restarting.remove(&(info.interface.clone(), info.core_id));
                                     // Re-queue for another retry attempt with increased backoff
-                                    mgr.track_failed_spawn(&info.interface, info.core_id, info.fanout_group_id)
+                                    mgr.track_failed_spawn(&info.interface, info.core_id)
                                 };
                                 log_warning!(
                                     logger,
@@ -2375,12 +2335,10 @@ pub async fn run(
                             let coordinator = Arc::clone(&protocol_coordinator);
                             tokio::spawn(async move {
                                 // No backoff sleep - info.graceful is true for immediate retry
-                                let pin_cpu = wm.lock().unwrap().pins_cpu(&info.interface);
-                                match worker_manager::spawn_data_plane_worker(
+                                match worker_manager::spawn_worker(
+                                    &wm,
                                     info.core_id,
-                                    info.interface.clone(),
-                                    info.fanout_group_id,
-                                    pin_cpu,
+                                    &info.interface,
                                     &logger,
                                 )
                                 .await
@@ -2418,11 +2376,7 @@ pub async fn run(
                                         // Re-queue for retry with backoff
                                         let backoff = {
                                             let mut mgr = wm.lock().unwrap();
-                                            mgr.track_failed_spawn(
-                                                &info.interface,
-                                                info.core_id,
-                                                info.fanout_group_id,
-                                            )
+                                            mgr.track_failed_spawn(&info.interface, info.core_id)
                                         };
                                         log_warning!(
                                             logger,
@@ -2591,23 +2545,22 @@ pub async fn run(
                                 )
                             );
                             // Plan spawns under lock, then execute async spawn outside lock
-                            let spawn_plans: Vec<(String, Vec<u32>, u16)> = {
+                            let spawn_plans: Vec<(String, Vec<u32>)> = {
                                 let mut mgr = worker_manager.lock().unwrap();
                                 interfaces_to_spawn.into_iter().filter_map(|iface| {
                                     mgr.plan_workers_for_interface(&iface, false)
-                                        .map(|(cores, fgid)| (iface, cores, fgid))
+                                        .map(|cores| (iface, cores))
                                 }).collect()
                             };
-                            for (iface, core_ids, fanout_group_id) in spawn_plans {
+                            for (iface, core_ids) in spawn_plans {
                                 let wm = Arc::clone(&worker_manager);
                                 let logger_clone = supervisor_logger.clone();
                                 let rules = Arc::clone(&master_rules);
                                 let coordinator = Arc::clone(&protocol_coordinator);
                                 tokio::spawn(async move {
-                                    let pin_cpu = wm.lock().unwrap().pins_cpu(&iface);
                                     for core_id in core_ids {
-                                        match worker_manager::spawn_data_plane_worker(
-                                            core_id, iface.clone(), fanout_group_id, pin_cpu, &logger_clone,
+                                        match worker_manager::spawn_worker(
+                                            &wm, core_id, &iface, &logger_clone,
                                         ).await {
                                             Ok(spawned) => {
                                                 let mut mgr = wm.lock().unwrap();
@@ -3587,7 +3540,6 @@ mod tests {
         let manager = Arc::new(Mutex::new(WorkerManager::new(
             1,
             logger.clone(),
-            1,
             std::collections::HashMap::new(),
         )));
         assert!(sync_rules_to_workers(&[], &manager, &logger).await);
