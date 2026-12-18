@@ -301,7 +301,7 @@ The (S,G) route gets the downstream interfaces that the (\*,G) route has at that
 
 | Feature | Status | RFC 3618 section |
 | --- | --- | --- |
-| TCP session on port 639 | Yes. The side that connects is not the side that the RFC specifies. | §11 |
+| TCP session on port 639 | Yes. MCR accepts a connection only from a configured peer. | §11 |
 | KeepAlive and hold timers | Yes | §5.4, §5.5 |
 | ConnectRetry timer | Yes, 30 s, fixed | §5.6 |
 | Send SA for a local source | Partial. MCR sends the SA one time. | §5.1, §12.2.1 |
@@ -347,11 +347,9 @@ mcrctl msdp clear-sa-cache
 
 ### MSDP Sessions
 
-Each MCR listens on TCP port 639. As RFC 3618 §11 specifies, the peer with the lower address connects and the peer with the higher address listens. MCR closes each incoming connection from an address that is higher than its own MSDP address, because that peer must listen.
+Each MCR listens on TCP port 639. As RFC 3618 §11 specifies, the peer with the lower address connects and the peer with the higher address listens. MCR closes each incoming connection from an address that is not a configured peer. It also closes each incoming connection from an address that is higher than its own MSDP address, because that peer must listen.
 
 The side with the lower address tries to connect again each 30 s. Thus, if that side starts first, the session can start up to 30 s after the other side starts. MCR sends a KeepAlive each `keepalive_interval`. It closes the session when it receives nothing for `hold_time`.
-
-MCR accepts a TCP connection on port 639 from a lower address that is not a configured peer, and it accepts SA messages on that connection. Use a packet filter to permit only your peers.
 
 ### SA Messages
 

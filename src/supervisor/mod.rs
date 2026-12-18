@@ -1555,17 +1555,26 @@ async fn handle_client(
             if needs_msdp_tcp {
                 let event_tx = {
                     let coordinator_guard = protocol_coordinator.lock().unwrap();
-                    coordinator_guard
-                        .as_ref()
-                        .and_then(|c| c.state.event_tx.clone())
+                    coordinator_guard.as_ref().and_then(|c| {
+                        c.state
+                            .event_tx
+                            .clone()
+                            .map(|tx| (tx, c.state.msdp_state.configured_peers()))
+                    })
                 };
 
-                if let Some(event_tx) = event_tx {
+                if let Some((event_tx, configured_peers)) = event_tx {
                     // Find local address that can reach the peer
                     let local_addr = get_source_addr_for_dest(address)
                         .unwrap_or_else(|| get_interface_ipv4("lo").unwrap_or(Ipv4Addr::LOCALHOST));
 
-                    match crate::protocols::msdp_tcp::start_msdp_tcp(local_addr, event_tx).await {
+                    match crate::protocols::msdp_tcp::start_msdp_tcp(
+                        local_addr,
+                        configured_peers,
+                        event_tx,
+                    )
+                    .await
+                    {
                         Ok((tcp_cmd_tx, listener_task, runner_task)) => {
                             // Store the command channel
                             {
@@ -2056,6 +2065,7 @@ pub async fn run(
 
                             match crate::protocols::msdp_tcp::start_msdp_tcp(
                                 local_addr,
+                                coordinator.state.msdp_state.configured_peers(),
                                 msdp_event_tx,
                             )
                             .await

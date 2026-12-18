@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-use super::msdp::{MsdpHeader, MsdpKeepaliveBuilder, MsdpSaBuilder, MSDP_PORT};
+use super::msdp::{MsdpHeader, MsdpKeepaliveBuilder, MsdpPeerSet, MsdpSaBuilder, MSDP_PORT};
 use super::{PacketBuilder, ProtocolEvent, TimerRequest};
 
 /// Maximum MSDP message size (64KB should be plenty)
@@ -607,6 +607,8 @@ pub enum MsdpTcpCommand {
 pub struct MsdpTcpRunner {
     /// Local address for MSDP
     local_address: Ipv4Addr,
+    /// Addresses of the configured peers
+    configured_peers: MsdpPeerSet,
     /// Channel to receive commands
     cmd_rx: mpsc::Receiver<MsdpTcpCommand>,
     /// Channel to send protocol events
@@ -621,11 +623,13 @@ impl MsdpTcpRunner {
     /// Create a new MSDP TCP runner
     pub fn new(
         local_address: Ipv4Addr,
+        configured_peers: MsdpPeerSet,
         cmd_rx: mpsc::Receiver<MsdpTcpCommand>,
         event_tx: mpsc::Sender<ProtocolEvent>,
     ) -> Self {
         Self {
             local_address,
+            configured_peers,
             cmd_rx,
             event_tx,
             writers: HashMap::new(),
@@ -771,6 +775,12 @@ impl MsdpTcpRunner {
             SocketAddr::V6(_) => return, // MSDP doesn't support IPv6
         };
 
+        // Accept only configured peers. Drop the stream to close the
+        // connection before any state is made for the address.
+        if !self.configured_peers.contains(peer) {
+            return;
+        }
+
         // RFC 3618 §11: the peer with the higher address listens. If the
         // peer has the higher address, it must not connect to us. Drop the
         // stream to close its connection; we make the active open. RFC 3618
@@ -900,12 +910,16 @@ impl MsdpTcpRunner {
 
 /// Start the MSDP TCP subsystem
 ///
+/// The runner accepts a connection only from an address in
+/// `configured_peers`.
+///
 /// Returns:
 /// - A channel sender for commands to the TCP runner
 /// - A future that runs the TCP listener
 /// - A future that runs the TCP runner
 pub async fn start_msdp_tcp(
     local_address: Ipv4Addr,
+    configured_peers: MsdpPeerSet,
     event_tx: mpsc::Sender<ProtocolEvent>,
 ) -> io::Result<(
     mpsc::Sender<MsdpTcpCommand>,
@@ -941,7 +955,7 @@ pub async fn start_msdp_tcp(
     };
 
     // Runner task
-    let runner = MsdpTcpRunner::new(local_address, cmd_rx, event_tx);
+    let runner = MsdpTcpRunner::new(local_address, configured_peers, cmd_rx, event_tx);
     let runner_task = async move {
         runner.run(incoming_rx).await;
     };
@@ -995,22 +1009,62 @@ mod tests {
         (server, client)
     }
 
+    /// Make a runner at `local` with the configured peers `peers`.
     fn test_runner(
         local: &str,
+        peers: &[&str],
     ) -> (
         MsdpTcpRunner,
         mpsc::Receiver<ProtocolEvent>,
         mpsc::Sender<MsdpTcpCommand>,
     ) {
+        let mut state = crate::protocols::msdp::MsdpState::new();
+        for peer in peers {
+            state.add_peer(crate::protocols::msdp::MsdpPeerConfig::new(
+                peer.parse().unwrap(),
+            ));
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (event_tx, event_rx) = mpsc::channel(16);
-        let runner = MsdpTcpRunner::new(local.parse().unwrap(), cmd_rx, event_tx);
+        let runner = MsdpTcpRunner::new(
+            local.parse().unwrap(),
+            state.configured_peers(),
+            cmd_rx,
+            event_tx,
+        );
         (runner, event_rx, cmd_tx)
+    }
+
+    /// Return true if the peer end of a connection reads end of stream.
+    async fn peer_sees_close(client: &mut TcpStream) -> bool {
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("peer connection was not closed")
+            .unwrap_or(0);
+        n == 0
+    }
+
+    #[tokio::test]
+    async fn runner_closes_incoming_connection_from_unknown_peer() {
+        // 192.0.2.1 has the lower address, so it may connect, but it is
+        // not a configured peer.
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.3"]);
+        let (server, mut client) = loopback_pair().await;
+
+        runner
+            .handle_incoming_connection(server, "192.0.2.1:40000".parse().unwrap())
+            .await;
+
+        assert!(runner.writers.is_empty());
+        assert!(runner.reader_tasks.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no event expected");
+        assert!(peer_sees_close(&mut client).await);
     }
 
     #[tokio::test]
     async fn runner_closes_incoming_connection_from_higher_address_peer() {
-        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2");
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.3"]);
         let (server, mut client) = loopback_pair().await;
 
         // The peer has the higher address. It must listen, not connect.
@@ -1023,17 +1077,12 @@ mod tests {
         assert!(event_rx.try_recv().is_err(), "no event expected");
 
         // The connection is closed: the peer reads end of stream.
-        let mut buf = [0u8; 1];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
-            .await
-            .expect("peer connection was not closed")
-            .unwrap_or(0);
-        assert_eq!(n, 0);
+        assert!(peer_sees_close(&mut client).await);
     }
 
     #[tokio::test]
     async fn runner_accepts_incoming_connection_from_lower_address_peer() {
-        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2");
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.1"]);
         let peer: Ipv4Addr = "192.0.2.1".parse().unwrap();
         // Keep the peer ends open, so that no reader sees end of stream.
         let mut clients = Vec::new();
@@ -1063,7 +1112,7 @@ mod tests {
 
     #[tokio::test]
     async fn runner_does_not_connect_to_lower_address_peer() {
-        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.3");
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.3", &["127.0.0.2"]);
 
         // We have the higher address, so we listen and make no attempt.
         runner.handle_connect("127.0.0.2".parse().unwrap()).await;
@@ -1074,7 +1123,7 @@ mod tests {
 
     #[tokio::test]
     async fn runner_connects_to_higher_address_peer() {
-        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.2");
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.2", &["127.0.0.3"]);
         let peer: Ipv4Addr = "127.0.0.3".parse().unwrap();
 
         // We have the lower address, so we make the active open. Nothing
