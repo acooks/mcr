@@ -64,6 +64,19 @@ pub(super) struct CaptureSocket {
     group: Arc<FanoutGroup>,
 }
 
+#[cfg(test)]
+impl CaptureSocket {
+    /// A stand-in for tests that need a registered worker but no capture:
+    /// /dev/null bound to `ifindex`, in fanout group 1.
+    pub(super) fn for_test(ifindex: i32) -> Self {
+        CaptureSocket {
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+            ifindex,
+            group: Arc::new(FanoutGroup { id: 1 }),
+        }
+    }
+}
+
 /// Differentiates worker types for unified handling
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum WorkerType {

@@ -490,22 +490,24 @@ async fn ensure_interface_workers(
 /// Sync forwarding rules to all data plane workers
 ///
 /// This function sends the compiled rules to all workers, filtering by interface.
-/// Returns whether the caller may clear its dirty flag. An empty ruleset has
-/// nothing to deliver, as a worker with no matching rules is skipped, so it
-/// returns true; otherwise it returns whether at least one worker took its rules.
+/// `rules` is the complete set, thus a worker whose interface has no rule in it
+/// gets an empty set: a protocol route can lose its last output, and the worker
+/// must stop the rule it has.
+/// Returns whether the caller may clear its dirty flag: with no workers, true
+/// only for an empty ruleset (nothing to deliver); otherwise whether at least
+/// one worker took its rules.
 async fn sync_rules_to_workers(
     rules: &[ForwardingRule],
     worker_manager: &Arc<Mutex<WorkerManager>>,
     logger: &Logger,
 ) -> bool {
-    if rules.is_empty() {
-        return true;
-    }
-
     let stream_pairs_with_iface = {
         let manager = worker_manager.lock().unwrap();
         manager.get_all_dp_cmd_streams_with_interface()
     };
+    if stream_pairs_with_iface.is_empty() {
+        return rules.is_empty();
+    }
 
     log_debug!(
         logger,
@@ -537,19 +539,6 @@ async fn sync_rules_to_workers(
                 rules.len()
             )
         );
-
-        if interface_rules.is_empty() {
-            log_debug!(
-                logger,
-                Facility::Supervisor,
-                &format!(
-                    "sync_rules_to_workers: skipping worker {} - no matching rules (rule interfaces: {:?})",
-                    interface,
-                    rules.iter().map(|r| &r.input_interface).collect::<Vec<_>>()
-                )
-            );
-            continue;
-        }
 
         match sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await {
             Ok(rule_count) => {
@@ -3530,10 +3519,9 @@ mod tests {
     /// With no workers, an empty ruleset leaves nothing to deliver, so the
     /// caller may clear its dirty flag; a non-empty one is still undelivered.
     ///
-    /// Authority: the skip rule above: a worker whose interface has no rules
-    /// is skipped as having nothing to receive, so an empty ruleset has
-    /// nothing to receive anywhere. Returning false for it kept the flag set
-    /// and re-ran the sync every 100 ms protocol tick for as long as mcrd ran.
+    /// Authority: with no workers, an empty ruleset has no worker to clear.
+    /// Returning false for it kept the flag set and re-ran the sync every
+    /// 100 ms protocol tick for as long as mcrd ran.
     #[tokio::test]
     async fn an_empty_ruleset_leaves_nothing_to_sync() {
         let logger = create_test_logger();
@@ -3666,5 +3654,68 @@ mod tests {
         assert_eq!(rules.len(), 2, "{rules:?}");
         assert_eq!(outputs_of(&rules, "eth0"), ["eth2", "eth4"]);
         assert_eq!(outputs_of(&rules, "eth5"), ["eth2", "eth4", "eth6"]);
+    }
+
+    /// A worker whose interface has no rule in the set gets an empty
+    /// SyncRules, so that it stops the rules it has. When the last IGMP
+    /// member of a group leaves, the (*,G) rule goes and its input interface
+    /// can have no rule left; a worker skipped there kept relaying.
+    #[tokio::test]
+    async fn a_worker_with_no_rules_left_gets_an_empty_sync() {
+        let logger = create_test_logger();
+        let manager = Arc::new(Mutex::new(WorkerManager::new(
+            1,
+            logger.clone(),
+            std::collections::HashMap::new(),
+        )));
+        let (supervisor_end, mut worker_end) = tokio::net::UnixStream::pair().unwrap();
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        manager
+            .lock()
+            .unwrap()
+            .register_spawned_worker(
+                worker_manager::SpawnedWorker {
+                    child,
+                    capture: worker_manager::CaptureSocket::for_test(1),
+                    ingress_cmd_stream: supervisor_end,
+                    log_pipe: None,
+                    stats_pipe: None,
+                },
+                "lo",
+                0,
+            )
+            .unwrap();
+
+        let fake_worker = tokio::spawn(async move {
+            let mut synced = Vec::new();
+            for _ in 0..2 {
+                let frame = recv_frame(&mut worker_end).await.unwrap().unwrap();
+                let RelayCommand::SyncRules(rules) = serde_json::from_slice(&frame).unwrap() else {
+                    panic!("expected SyncRules");
+                };
+                let ack = WorkerResponse::SyncRulesAck {
+                    rule_count: rules.len(),
+                    ruleset_hash: crate::compute_ruleset_hash(rules.iter()),
+                };
+                send_frame(
+                    &mut worker_end,
+                    &super::frame(&serde_json::to_vec(&ack).unwrap()).unwrap(),
+                )
+                .await
+                .unwrap();
+                synced.push(rules.len());
+            }
+            synced
+        });
+
+        let mut elsewhere = sync_test_rule("elsewhere");
+        elsewhere.input_interface = "eth9".to_string();
+        assert!(sync_rules_to_workers(&[elsewhere], &manager, &logger).await);
+        assert!(sync_rules_to_workers(&[], &manager, &logger).await);
+        assert_eq!(fake_worker.await.unwrap(), vec![0, 0]);
     }
 }
