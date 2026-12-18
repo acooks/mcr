@@ -32,7 +32,6 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 - **A failed spawn in the protocol tick is not retried.** A worker that the protocol tick starts in the background and that fails is not tracked for a retry (`src/supervisor/mod.rs`).
 - **Address changes are not tracked.** The netlink monitor listens to link events only (`RTMGRP_LINK`, `src/supervisor/netlink_monitor.rs:137`). A worker keeps the source address it found first, and PIM keeps the interface address. Listen to address events and update both.
 - **Workers with no rules stay.** When the last rule for an interface goes, its workers continue to run. Stop them after a configurable idle time.
-- **`--num-workers` has an old comment.** The comment at `src/supervisor/mod.rs:1766` says the option is temporary until lazy socket creation exists. Workers already start per interface when a rule arrives. Decide what the option means now, then update the comment and the help text.
 - **Logging needs its own review.** Do this as a separate task, not as part of other work. Known points: the `BufferPool` facility remains but the buffer pool is gone (`src/logging/facility.rs:26`), and `mcrctl` cannot stream or dump logs. A received IGMP or PIM message with a bad checksum writes a warning, with no rate limit.
 - **Interactive monitor.** The runtime log-level commands exist. The open part is a terminal monitor that shows logs, statistics and protocol state, and accepts commands. The design choice is a separate binary (`mcr-monitor`, Ratatui) so that `mcrctl` stays simple for scripts. It uses the control socket and the event subscription. Open questions:
   - Log streaming: a per-client tap in the log consumer, or a new path from the logging review.
@@ -59,8 +58,6 @@ Open work:
 
 - **`require_root!` does not accept capabilities.** Integration tests skip without root. To run them with capabilities, the child `ip` and `mcrd` processes need ambient capabilities.
 - **Three namespace tests need root.** `a_privileged_recv_buffer_is_sized_past_rmem_max`, `an_idle_wait_is_not_counted_as_blocked_on_io` and `test_set_multicast_if_by_addr` fail under `unshare -Urn`. CI runs them as root.
-- **Unused test parts.** `mcr-test-macros` is an empty dev-dependency. Nothing runs `tests/data_plane_performance.sh`. `tests/topologies/README.md` names `STATS:Ingress` and `STATS:Egress` lines; the worker writes only their `FINAL` forms.
-- **`validate_checksum` is ignored.** `parse_igmp` and `parse_pim` in `src/worker/packet_parser.rs` ignore the argument. All callers pass `false`.
 
 ## Documentation
 

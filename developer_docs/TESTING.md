@@ -116,8 +116,6 @@ It fails if the relayed fraction is below a threshold. To change the load, run t
 The relay cost harness measures the CPU cost and the delay of one relayed packet.
 It also compares two commits. See [tests/performance/relay_cost/README.md](../tests/performance/relay_cost/README.md).
 
-No recipe runs `tests/data_plane_performance.sh`.
-
 ## 8. Coverage
 
 | Recipe | Tests | Root |

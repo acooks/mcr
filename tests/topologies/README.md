@@ -146,7 +146,7 @@ The other protocol scripts use parts of this chain:
 
 A script exits 0 when all its checks pass, and 1 when one fails.
 Each percentage is a minimum.
-"Matched" is the `matched` count in the `STATS:Ingress` lines of the `mcrd` log. "Sent" is the `sent` count in `STATS:Egress`.
+"Matched" is the `matched` count in the `STATS:Ingress FINAL` line of the `mcrd` log. "Sent" is the `sent` count in the `STATS:Egress FINAL` line.
 
 ### Data plane
 

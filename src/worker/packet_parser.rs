@@ -535,7 +535,7 @@ pub fn parse_packet_any_l2(
         IP_PROTO_IGMP => {
             // IGMP
             let igmp_offset = ip_offset + ipv4.header_len();
-            let igmp = parse_igmp(&data[igmp_offset..], validate_checksums)?;
+            let igmp = parse_igmp(&data[igmp_offset..])?;
 
             Ok(ParsedPacket::Igmp {
                 ethernet,
@@ -563,7 +563,7 @@ pub fn parse_packet_any_l2(
         IP_PROTO_PIM => {
             // PIM
             let pim_offset = ip_offset + ipv4.header_len();
-            let (pim, payload) = parse_pim(&data[pim_offset..], validate_checksums)?;
+            let (pim, payload) = parse_pim(&data[pim_offset..])?;
 
             Ok(ParsedPacket::Pim {
                 ethernet,
@@ -581,7 +581,7 @@ pub fn parse_packet_any_l2(
 }
 
 /// Parse IGMP header (8 bytes)
-fn parse_igmp(data: &[u8], _validate_checksum: bool) -> Result<IgmpHeader, ParseError> {
+fn parse_igmp(data: &[u8]) -> Result<IgmpHeader, ParseError> {
     if data.len() < 8 {
         return Err(ParseError::PacketTooShort {
             expected: 8,
@@ -594,7 +594,7 @@ fn parse_igmp(data: &[u8], _validate_checksum: bool) -> Result<IgmpHeader, Parse
     let checksum = u16::from_be_bytes([data[2], data[3]]);
     let group_address = Ipv4Addr::new(data[4], data[5], data[6], data[7]);
 
-    // TODO: Add checksum validation if validate_checksum is true
+    // The protocol layer verifies the checksum (src/protocols).
 
     Ok(IgmpHeader {
         msg_type,
@@ -605,7 +605,7 @@ fn parse_igmp(data: &[u8], _validate_checksum: bool) -> Result<IgmpHeader, Parse
 }
 
 /// Parse PIM header (4 bytes minimum)
-fn parse_pim(data: &[u8], _validate_checksum: bool) -> Result<(PimHeader, Vec<u8>), ParseError> {
+fn parse_pim(data: &[u8]) -> Result<(PimHeader, Vec<u8>), ParseError> {
     if data.len() < 4 {
         return Err(ParseError::PacketTooShort {
             expected: 4,
@@ -625,7 +625,7 @@ fn parse_pim(data: &[u8], _validate_checksum: bool) -> Result<(PimHeader, Vec<u8
     let reserved = data[1];
     let checksum = u16::from_be_bytes([data[2], data[3]]);
 
-    // TODO: Add checksum validation if validate_checksum is true
+    // The protocol layer verifies the checksum (src/protocols).
 
     let pim = PimHeader {
         version,

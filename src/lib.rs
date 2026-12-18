@@ -226,7 +226,8 @@ pub enum Command {
         #[clap(long, default_value = "lo")]
         interface: String,
 
-        /// Number of data plane workers to spawn. Defaults to number of CPU cores.
+        /// Workers for each interface that the startup configuration names
+        /// and does not pin. Defaults to the number of CPUs.
         #[arg(long)]
         num_workers: Option<usize>,
     },

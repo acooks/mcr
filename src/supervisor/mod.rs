@@ -1843,11 +1843,11 @@ pub async fn run(
     startup_config_path: Option<PathBuf>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    // Determine number of cores to use
-    // TODO: ARCHITECTURAL FIX NEEDED
-    // Per architecture (D21, D23): One worker per CPU core, rules hashed to cores.
-    // The --num-workers override exists to avoid resource exhaustion on single-interface tests
-    // until lazy socket creation is implemented.
+    // --num-workers sets the number of workers for each interface that the
+    // startup configuration names and does not pin. An interface with a
+    // `pinning` entry gets one worker per listed core. An interface that a
+    // runtime rule names first gets one worker. See
+    // developer_docs/WORKERS_AND_CPUS.md.
     let detected_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
