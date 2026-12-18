@@ -49,7 +49,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `multi_interface` | Workers for each input interface, rule names, removal of a rule by name. |
 | `layerless_capture` | Capture on an interface without a link-layer header (`ARPHRD_NONE`, a TUN interface). |
 | `cli_functional` | `mcrctl` commands with a supervisor that runs. |
-| `supervisor_resilience` | Worker restart after a kill. Recovery after an interface is deleted, made again, renamed or set down. |
+| `supervisor_resilience` | Worker restart after a kill. The supervisor keeps running after SIGHUP. Recovery after an interface is deleted, made again, renamed or set down. |
 | `supervisor_death` | The workers exit when the supervisor dies. |
 | `control_socket_responsiveness` | The control socket answers during worker restarts. |
 | `protocol_igmp` | IGMP reports, leaves and the querier. |

@@ -103,8 +103,6 @@ ExecStart=/usr/bin/mcrd supervisor \
     --config /etc/mcr/%i.json5 \
     --control-socket-path /run/mcr/mcrd-%i.sock
 
-ExecReload=/bin/kill -HUP $MAINPID
-
 Restart=on-failure
 RestartSec=5s
 

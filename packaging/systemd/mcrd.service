@@ -33,7 +33,6 @@ RuntimeDirectory=mcr
 StateDirectory=mcr
 ConfigurationDirectory=mcr
 ExecStart=/usr/bin/mcrd supervisor --config /etc/mcr/rules.json5 --control-socket-path /run/mcr/mcrd.sock
-ExecReload=/bin/kill -HUP $MAINPID
 
 # Restart policy
 Restart=on-failure

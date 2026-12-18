@@ -200,6 +200,9 @@ The example file in step 1 contains no active rules.
 
 To read the log, use `journalctl -u mcrd -f`.
 
+The service has no reload action. After you change `/etc/mcr/rules.json5`, restart the service with `sudo systemctl restart mcrd`.
+To load only changed rules without a restart, use `mcrctl config load`. See [REFERENCE.md](./REFERENCE.md#configuration-commands).
+
 ### File Capabilities
 
 Use this method to run `mcrd` by hand as a user that is not root.

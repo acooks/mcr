@@ -124,6 +124,8 @@ At startup, the supervisor starts workers for each interface that the configurat
 
 On `SIGTERM` or `SIGINT`, the supervisor stops the workers and then stops. It waits a maximum of 10 seconds for the workers.
 
+The supervisor logs `SIGHUP` and ignores it. It does not read the configuration file again. To load changed rules, use `mcrctl config load`. To apply all sections of a changed file, restart the supervisor.
+
 The supervisor needs `CAP_NET_RAW`, `CAP_SETUID` and `CAP_SETGID`, or root. See [Security](./SECURITY.md) for the privilege model and the [User Guide](./GUIDE.md) for deployment.
 
 ## `mcrctl`

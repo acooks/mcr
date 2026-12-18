@@ -124,15 +124,26 @@ fn main() -> Result<()> {
                     .expect("Failed to install SIGTERM handler");
                 let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
                     .expect("Failed to install SIGINT handler");
+                // The default action for SIGHUP ends the process. The
+                // supervisor has no reload, so it only logs the signal.
+                let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                    .expect("Failed to install SIGHUP handler");
 
                 // Spawn a task to handle signals and trigger shutdown
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = sigterm.recv() => {
-                            log_info!(log_json, "Supervisor", "[Supervisor] Received SIGTERM, initiating graceful shutdown");
-                        }
-                        _ = sigint.recv() => {
-                            log_info!(log_json, "Supervisor", "[Supervisor] Received SIGINT, initiating graceful shutdown");
+                    loop {
+                        tokio::select! {
+                            _ = sigterm.recv() => {
+                                log_info!(log_json, "Supervisor", "[Supervisor] Received SIGTERM, initiating graceful shutdown");
+                                break;
+                            }
+                            _ = sigint.recv() => {
+                                log_info!(log_json, "Supervisor", "[Supervisor] Received SIGINT, initiating graceful shutdown");
+                                break;
+                            }
+                            _ = sighup.recv() => {
+                                log_info!(log_json, "Supervisor", "[Supervisor] Received SIGHUP, ignored: mcrd does not reload its configuration. Use 'mcrctl config load'");
+                            }
                         }
                     }
                     // Send shutdown signal to supervisor
