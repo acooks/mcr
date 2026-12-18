@@ -170,7 +170,7 @@ When the querier receives a leave (IGMPv2 Leave, 0x17, or the IGMPv3 leave recor
 1. It decreases the group timer to the Last Member Query Time.
 2. It sends a Group-Specific Query to the group immediately.
 3. It sends more queries, one each Last Member Query Interval, until it has sent Last Member Query Count queries.
-4. It removes the group when the group timer expires. A report in that time keeps the group.
+4. It removes the group when the group timer expires. A report in that time keeps the group. MCR still sends the remaining queries, with the S flag set, because the group timer is then above the Last Member Query Time (RFC 3376 §6.6.3.1).
 
 When MCR is not the querier, it ignores leaves. The group stays until the Group Membership Interval expires.
 

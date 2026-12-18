@@ -215,9 +215,8 @@ impl GroupState {
         if reporter.is_some() {
             self.last_reporter = reporter;
         }
-        // Cancel any pending group-specific queries
-        self.pending_queries = 0;
-        self.query_timer = None;
+        // The pending Group-Specific Queries still go (RFC 3376 6.6.3.1).
+        // The group timer is now above LMQT, so they carry the S flag.
     }
 }
 
@@ -1010,6 +1009,39 @@ mod tests {
         assert_eq!(sent, 3);
         assert!(at < expiry_at);
         assert_eq!(state.groups[&group].expires_at, expiry_at);
+    }
+
+    /// RFC 3376 6.6.3.1: a report during the last-member queries does not
+    /// stop them. All LMQC queries go, and the group timer stays above
+    /// LMQT, so the later queries carry the S flag.
+    #[test]
+    fn a_report_during_the_leave_queries_does_not_stop_them() {
+        let config = IgmpConfig {
+            robustness_variable: 3,
+            ..IgmpConfig::default()
+        };
+        let lmqt = config.last_member_query_time();
+        let mut state =
+            InterfaceIgmpState::new("eth0".to_string(), "192.168.1.1".parse().unwrap(), config);
+        let now = Instant::now();
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let host: Ipv4Addr = "192.168.1.100".parse().unwrap();
+        state.received_report(host, group, now);
+        state.received_leave(group, now);
+
+        let (mut next, send) = state.group_query_expired(group, now);
+        assert!(send);
+        state.received_report(host, group, now);
+
+        let mut sent = 1;
+        while let Some(t) = next.first() {
+            let at = t.fire_at;
+            let send;
+            (next, send) = state.group_query_expired(group, at);
+            sent += send as u32;
+            assert!(state.groups[&group].expires_at > at + lmqt);
+        }
+        assert_eq!(sent, 3);
     }
 
     #[test]
