@@ -162,9 +162,9 @@ The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so
 | `just test-integration` | Integration tests. See section 5. | Yes |
 | `just test-topologies` | Each script in `tests/topologies/`, but not `common.sh`. | Yes |
 | `just test-topology NAME` | `tests/topologies/NAME.sh`. | Yes |
-| `just test-topology-pim` | `pim_neighbor.sh`, `pim_join.sh`. | Yes |
+| `just test-topology-pim` | `pim_neighbor.sh`, `pim_join.sh`, `pim_transit.sh`. | Yes |
 | `just test-topology-msdp` | `msdp_peer.sh`, `msdp_sa.sh`. | Yes |
-| `just test-topology-protocol` | `pim_neighbor.sh`, `msdp_peer.sh`, `pim_join.sh`, `msdp_sa.sh`, `protocol_e2e.sh`. | Yes |
+| `just test-topology-protocol` | `pim_neighbor.sh`, `msdp_peer.sh`, `pim_join.sh`, `pim_transit.sh`, `msdp_sa.sh`, `protocol_e2e.sh`. | Yes |
 | `just test-root` | `test-integration`, then `test-topologies`. | Yes |
 | `just test-performance` | `tests/topologies/baseline_test.sh`. | Yes |
 | `just test` or `just coverage` | All tests with a coverage report. See section 8. | Yes |

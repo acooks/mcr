@@ -24,7 +24,7 @@ The scripts use fixed namespace names and fixed socket and log paths in `/tmp`, 
 
 - Root. Each script stops if it does not run as root.
 - `ip` and `bridge` from `iproute2`, and `taskset`.
-- `python3` for `msdp_sa`, `multi_downstream`, `payload_integrity`, `pim_join` and `protocol_forward`.
+- `python3` for `msdp_sa`, `multi_downstream`, `payload_integrity`, `pim_join`, `pim_transit` and `protocol_forward`.
 - `socat` for `igmp_passive`, `pim_join` and `protocol_e2e`.
 - `perf` for `baseline_test.sh --profiling`.
 
@@ -46,12 +46,12 @@ The scripts use three methods:
 | --- | --- | --- |
 | `init_test` makes one namespace, `mcr_<script name>`. | `baseline_test`, `dynamic_rules`, `edge_cases`, `fault_tolerance`, `multi_worker`, `payload_integrity`, `tree_converge` | An EXIT trap sends SIGTERM to each `mcrd`, then kills what is left and deletes the namespace. |
 | `unshare --net` runs the test in an unnamed namespace. | `chain_3hop`, `high_fanout_50`, `tree_fanout`, `multi_downstream`, `protocol_forward`, `tunnel_multicast` | The namespace goes when the inner shell exits. Receiver namespaces that a script adds are deleted by its trap. |
-| `init_multi_ns_test` makes one namespace for each `mcrd`. | `msdp_peer`, `msdp_sa`, `pim_join`, `pim_neighbor`, `protocol_e2e` | A trap calls `cleanup_multi_ns`. |
+| `init_multi_ns_test` makes one namespace for each `mcrd`. | `msdp_peer`, `msdp_sa`, `pim_join`, `pim_neighbor`, `pim_transit`, `protocol_e2e` | A trap calls `cleanup_multi_ns`. |
 
 `igmp_passive` makes its namespace, `mcr_igmp_passive`, itself.
 A named namespace stays if the script gets SIGKILL.
 `init_test`, `init_multi_ns_test` and `igmp_passive` delete an old namespace of the same name before they start.
-`pim_join` and `msdp_sa` also do this for their receiver namespaces, `mcr_pim_recv` and `mcr_msdp_recv`.
+`pim_join`, `pim_transit` and `msdp_sa` also do this for their receiver namespaces, `mcr_pim_recv`, `mcr_pt_recv` and `mcr_msdp_recv`.
 Use `ip netns list` to find a namespace that stays, and `sudo ip netns del <name>` to delete it.
 
 ## Topologies
@@ -137,6 +137,7 @@ The other protocol scripts use parts of this chain:
 | `pim_neighbor` | `mcrd` to `mcrd`, 10.1.0.0/24 | `mcr_pim_n1`, `mcr_pim_n2` |
 | `msdp_peer` | `mcrd` to `mcrd`, 10.3.0.0/24 | `mcr_msdp_p1`, `mcr_msdp_p2` |
 | `pim_join` | source, RP, LHR, receiver | `mcr_pim_rp` (with the source), `mcr_pim_lhr`, `mcr_pim_recv` |
+| `pim_transit` | source, RP, transit router, LHR, receiver | `mcr_pt_rp` (with the source), `mcr_pt_tr`, `mcr_pt_lhr`, `mcr_pt_recv` |
 | `msdp_sa` | source, RP1, RP2, receiver | `mcr_msdp_rp1` (with the source), `mcr_msdp_rp2`, `mcr_msdp_recv` |
 | `igmp_passive` | source, `mcrd`, receiver | `mcr_igmp_passive` (all) |
 | `protocol_forward` | source, `mcrd`, receiver | unnamed (source, `mcrd`), `ns_recv_<pid>` |
@@ -181,6 +182,7 @@ Each percentage is a minimum.
 | `pim_neighbor` | Each `mcrd` finds the other as a PIM neighbour. The script only logs DR election and neighbour expiry. |
 | `msdp_peer` | Each peer becomes Active or Established, and stays after a keepalive interval. |
 | `pim_join` | The RP and LHR are PIM neighbours. The LHR finds the IGMP group and makes a route. The receiver gets 80% of the packets. |
+| `pim_transit` | All PIM neighbours come up. A Join(S,G) that the script sends to the transit router makes (S,G) state on the transit router and the RP, and a Prune(S,G) removes it on both. The IGMP report makes (\*,G) state on the LHR, the transit router and the RP. The receiver gets 80% of the packets. After the receiver leaves, the (\*,G) state goes on all three routers. |
 | `msdp_sa` | The MSDP peers become Active and the RPs are PIM neighbours. The receiver gets 80% of the packets. The script only logs the SA cache. |
 | `protocol_e2e` | All PIM neighbours and MSDP peers come up. DR2 finds the IGMP group and makes a route. The script sends traffic but does not check that the receiver gets it. |
 | `igmp_passive` | An IGMP report enables IGMP on `veth_r`, which has no IGMP configuration. A (\*,G) route and a forwarding rule appear. The script only logs the forwarded count. |

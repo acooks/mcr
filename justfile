@@ -130,7 +130,7 @@ test-topology-pim: build-release
     set -euo pipefail
     echo "--- Running PIM protocol tests ---"
     export MCR_STATS_INTERVAL_MS=100
-    for test in pim_neighbor pim_join; do
+    for test in pim_neighbor pim_join pim_transit; do
         echo ""
         echo "=== Running $test.sh ==="
         sudo -E tests/topologies/$test.sh || exit 1
@@ -158,7 +158,7 @@ test-topology-protocol: build-release
     set -euo pipefail
     echo "--- Running protocol integration tests ---"
     export MCR_STATS_INTERVAL_MS=100
-    for test in pim_neighbor msdp_peer pim_join msdp_sa protocol_e2e; do
+    for test in pim_neighbor msdp_peer pim_join pim_transit msdp_sa protocol_e2e; do
         echo ""
         echo "=== Running $test.sh ==="
         sudo -E tests/topologies/$test.sh || exit 1
