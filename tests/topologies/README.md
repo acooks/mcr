@@ -51,7 +51,7 @@ The scripts use three methods:
 `igmp_passive` makes its namespace, `mcr_igmp_passive`, itself.
 A named namespace stays if the script gets SIGKILL.
 `init_test`, `init_multi_ns_test` and `igmp_passive` delete an old namespace of the same name before they start.
-`pim_join` and `msdp_sa` do not do this for `mcr_pim_recv` and `mcr_msdp_recv`.
+`pim_join` and `msdp_sa` also do this for their receiver namespaces, `mcr_pim_recv` and `mcr_msdp_recv`.
 Use `ip netns list` to find a namespace that stays, and `sudo ip netns del <name>` to delete it.
 
 ## Topologies

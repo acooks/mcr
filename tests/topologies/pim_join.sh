@@ -117,6 +117,8 @@ create_linked_namespaces "$NS_RP" "$NS_LHR" "$VETH_R1" "$VETH_R2" "$IP_RP_DOWN" 
 # This is required because multicast doesn't deliver across veth pairs
 # within the same namespace - the receiver MUST be in a separate namespace
 log_info "Creating receiver namespace: $NS_RECV"
+# A killed run can leave the namespace behind
+sudo ip netns del "$NS_RECV" 2>/dev/null || true
 sudo ip netns add "$NS_RECV"
 
 # Create veth pair: veth_h1 (LHR ns) <-> veth_h2 (receiver ns)

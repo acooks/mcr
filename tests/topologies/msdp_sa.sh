@@ -96,6 +96,8 @@ init_multi_ns_test "MSDP SA Exchange Test" "$NS_RP1" "$NS_RP2"
 
 # Create separate receiver namespace (required for multicast delivery)
 log_info "Creating receiver namespace: $NS_RECV"
+# A killed run can leave the namespace behind
+sudo ip netns del "$NS_RECV" 2>/dev/null || true
 sudo ip netns add "$NS_RECV"
 sudo ip netns exec "$NS_RECV" ip link set lo up
 
