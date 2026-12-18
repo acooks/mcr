@@ -85,6 +85,7 @@ MCR is an IGMP querier on the interfaces in `querier_interfaces`. It tracks grou
 | Older Host Present timer for IGMPv1 | Yes | RFC 2236 §4, RFC 3376 §8.13 |
 | Per-source state, Group-and-Source-Specific Query | No | RFC 3376 §6.4, §6.6.3.2 |
 | IGMPv1 or IGMPv2 query format when an older querier is present | No | RFC 3376 §7.3.1 |
+| Checksum check on received messages | Yes | RFC 2236 §2.3, RFC 3376 §4.1.2, §4.2.2 |
 
 ### IGMP Configuration
 
@@ -137,6 +138,10 @@ When a querier starts, it sends Startup Query Count queries with Startup Query I
 The router with the lowest address is the querier. MCR stops its queries when it receives a query from a lower address. It starts again when the Other Querier Present Interval expires. Then it sends one query immediately and does not repeat the startup queries.
 
 MCR ignores a query from its own address and a query from 0.0.0.0 in the election. A query from 0.0.0.0 comes from a snooping switch, not from a router.
+
+### Received IGMP Messages
+
+MCR verifies the checksum of each IGMP message that it receives. The checksum covers the IP payload, as the IP Total Length gives it. MCR drops a message with a bad checksum and logs a warning (`IGMP parse: bad checksum`).
 
 ### Reports and Leaves
 
@@ -202,6 +207,7 @@ MCR does not add an interface with IGMP members to the outputs of a static rule.
 | Assert | No. MCR ignores Assert messages. | §4.6 |
 | RPF check on data packets | No | §4.2 |
 | SSM | No | §4.8 |
+| Checksum check on received messages | Yes. For a Register, MCR accepts a checksum over the first 8 bytes or over the whole message. | §4.9, §4.9.3 |
 
 ### PIM Configuration
 
@@ -233,6 +239,10 @@ mcrctl pim set-rp-address --address 10.0.0.1
 ```
 
 An interface that you enable with `mcrctl` uses a Hello period of 30 s.
+
+### Received PIM Messages
+
+MCR verifies the checksum of each PIM message that it receives. It drops a message with a bad checksum and logs a warning (`PIM parse: bad checksum`).
 
 ### Hello and DR Election
 

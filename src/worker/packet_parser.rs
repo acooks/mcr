@@ -847,7 +847,7 @@ pub fn finish_offloaded_checksum(hdr: &[u8; VNET_HDR_LEN], frame: &mut [u8]) -> 
 /// native-endian 32-bit words and converts the folded sum to network order:
 /// the sum does not depend on byte order (RFC 1071 §2(B)), and 2^16 is 1
 /// modulo 0xffff, so a 32-bit word adds its two 16-bit halves.
-fn ones_complement_sum(data: &[u8]) -> u16 {
+pub(crate) fn ones_complement_sum(data: &[u8]) -> u16 {
     let mut sum: u64 = 0;
     let (words, rest) = data.as_chunks::<4>();
     for w in words {

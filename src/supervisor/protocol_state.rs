@@ -3488,9 +3488,27 @@ fn parse_igmp_packet(
     let interface = interface
         .unwrap_or_else(|| find_interface_by_ip(src_ip).unwrap_or_else(|| "unknown".to_string()));
 
-    // Parse IGMP header (after IP header)
-    let igmp = &packet[ihl..];
+    // The IGMP message is the IP payload. An AF_PACKET read can carry link
+    // padding after it, so end the message at the IP total length.
+    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let igmp = &packet[ihl..total_len.min(packet.len()).max(ihl)];
     if igmp.len() < 8 {
+        return Vec::new();
+    }
+
+    // RFC 2236 §2.3, RFC 3376 §4.1.2 and §4.2.2: the checksum covers the
+    // whole IGMP message and MUST be verified before processing it.
+    if !internet_checksum_ok(igmp) {
+        log_warning!(
+            logger,
+            Facility::Supervisor,
+            &format!(
+                "IGMP parse: bad checksum ({} bytes from {} on {})",
+                igmp.len(),
+                src_ip,
+                interface
+            )
+        );
         return Vec::new();
     }
 
@@ -3627,6 +3645,12 @@ fn igmpv3_record_msg_type(record_type: u8, num_sources: usize) -> Option<u8> {
     }
 }
 
+/// Whether `message` carries a correct Internet checksum (RFC 1071): with
+/// the checksum field included, its one's-complement sum is all ones.
+fn internet_checksum_ok(message: &[u8]) -> bool {
+    crate::worker::packet_parser::ones_complement_sum(message) == 0xffff
+}
+
 /// Parse a raw PIM packet into a ProtocolEvent
 ///
 /// The interface parameter should be provided from IP_PKTINFO when available.
@@ -3636,7 +3660,7 @@ fn parse_pim_packet(
     interface: Option<String>,
     logger: &Logger,
 ) -> Option<ProtocolEvent> {
-    use crate::protocols::pim::PimEvent;
+    use crate::protocols::pim::{PimEvent, PIM_REGISTER};
 
     // IP header is at least 20 bytes
     if packet.len() < 24 {
@@ -3708,6 +3732,27 @@ fn parse_pim_packet(
             logger,
             Facility::Supervisor,
             &format!("PIM parse: wrong PIM version ({})", pim_version)
+        );
+        return None;
+    }
+
+    // RFC 7761 §4.9: the checksum covers the entire PIM message. §4.9.3: a
+    // Register checksums only its first 8 bytes, but one checksummed over
+    // the entire message "should also be accepted".
+    let checksum_ok =
+        (msg_type == PIM_REGISTER && pim.len() >= 8 && internet_checksum_ok(&pim[..8]))
+            || internet_checksum_ok(pim);
+    if !checksum_ok {
+        log_warning!(
+            logger,
+            Facility::Supervisor,
+            &format!(
+                "PIM parse: bad checksum (type {}, {} bytes from {} on {})",
+                msg_type,
+                pim.len(),
+                src_ip,
+                interface
+            )
         );
         return None;
     }
@@ -3791,16 +3836,25 @@ mod tests {
         ProtocolState::new(logger)
     }
 
+    /// The Internet checksum (RFC 1071) to store in a message whose
+    /// checksum field is zero.
+    fn internet_checksum(message: &[u8]) -> [u8; 2] {
+        (!crate::worker::packet_parser::ones_complement_sum(message)).to_be_bytes()
+    }
+
     /// An IPv4 + IGMPv2 membership report for `group` from 192.0.2.1: the
     /// shape `parse_igmp_packet` reads (IHL 5, protocol 2, type 0x16).
     fn igmpv2_report(group: Ipv4Addr) -> Vec<u8> {
         let mut p = vec![0u8; 28];
         p[0] = 0x45;
+        p[2..4].copy_from_slice(&28u16.to_be_bytes());
         p[9] = 2;
         p[12..16].copy_from_slice(&[192, 0, 2, 1]);
         p[16..20].copy_from_slice(&group.octets());
         p[20] = 0x16;
         p[24..28].copy_from_slice(&group.octets());
+        let checksum = internet_checksum(&p[20..]);
+        p[22..24].copy_from_slice(&checksum);
         p
     }
 
@@ -4052,8 +4106,7 @@ mod tests {
 
     /// Build an IGMPv3 report (RFC 3376 §4.2) from 10.9.1.2 carrying one
     /// group record per (record type, group, sources) entry, inside an IPv4
-    /// header with the Router Alert option. The IGMP checksum is left zero:
-    /// the parser does not verify it.
+    /// header with the Router Alert option.
     fn build_igmpv3_report(records: &[(u8, Ipv4Addr, &[Ipv4Addr])]) -> Vec<u8> {
         let mut igmp = vec![0x22, 0, 0, 0, 0, 0];
         igmp.extend_from_slice(&(records.len() as u16).to_be_bytes());
@@ -4065,6 +4118,8 @@ mod tests {
                 igmp.extend_from_slice(&source.octets());
             }
         }
+        let checksum = internet_checksum(&igmp);
+        igmp[2..4].copy_from_slice(&checksum);
         let total_len = (24 + igmp.len()) as u16;
         let mut packet = vec![0x46, 0xc0];
         packet.extend_from_slice(&total_len.to_be_bytes());
@@ -4152,5 +4207,84 @@ mod tests {
         assert_eq!(igmp_events(&block), vec![]);
         let is_in_empty = build_igmpv3_report(&[(IGMPV3_MODE_IS_INCLUDE, group, &[])]);
         assert_eq!(igmp_events(&is_in_empty), vec![]);
+    }
+
+    #[test]
+    fn igmp_report_with_a_bad_checksum_is_dropped() {
+        let mut report = LINUX_V3_REPORT_THREE_RECORDS;
+        report[26] ^= 0x01; // IGMP checksum, after the 24-byte IP header
+        assert_eq!(igmp_events(&report), vec![]);
+
+        let mut report = igmpv2_report(Ipv4Addr::new(239, 1, 1, 1));
+        report[27] ^= 0x01; // a group address byte
+        assert_eq!(igmp_events(&report), vec![]);
+    }
+
+    /// An AF_PACKET read can end with link padding after the IP datagram.
+    /// The checksum covers the IP payload only, so the padding is not part
+    /// of the message.
+    #[test]
+    fn igmp_checksum_ignores_link_padding() {
+        let group = Ipv4Addr::new(239, 1, 1, 1);
+        let mut report = igmpv2_report(group);
+        report.extend_from_slice(&[0xa5; 18]);
+        assert_eq!(igmp_events(&report), vec![(0x16, group)]);
+    }
+
+    /// An IPv4 datagram from 10.9.1.2 to ALL-PIM-ROUTERS carrying `pim`.
+    fn pim_datagram(pim: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x45, 0xc0];
+        packet.extend_from_slice(&((20 + pim.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0x40, 0, 1, 103, 0, 0]);
+        packet.extend_from_slice(&[10, 9, 1, 2, 224, 0, 0, 13]);
+        packet.extend_from_slice(pim);
+        packet
+    }
+
+    fn pim_parses(pim: &[u8]) -> bool {
+        parse_pim_packet(
+            &pim_datagram(pim),
+            Some("eth0".to_string()),
+            &create_test_logger(),
+        )
+        .is_some()
+    }
+
+    /// A Hello with a Holdtime option.
+    fn pim_hello() -> Vec<u8> {
+        let mut hello = vec![0x20, 0, 0, 0, 0, 1, 0, 2, 0, 105];
+        let checksum = internet_checksum(&hello);
+        hello[2..4].copy_from_slice(&checksum);
+        hello
+    }
+
+    #[test]
+    fn pim_message_with_a_bad_checksum_is_dropped() {
+        let hello = pim_hello();
+        assert!(pim_parses(&hello));
+
+        let mut bad = hello.clone();
+        bad[9] ^= 0x01;
+        assert!(!pim_parses(&bad));
+    }
+
+    /// RFC 7761 §4.9.3: a Register checksums its first 8 bytes only, and one
+    /// checksummed over the whole message is also accepted.
+    #[test]
+    fn pim_register_checksum_covers_the_header_or_the_whole_message() {
+        let mut register = vec![0x21, 0, 0, 0, 0, 0, 0, 0];
+        register.extend_from_slice(&pim_datagram(&pim_hello())); // the data packet
+        let header_only = internet_checksum(&register[..8]);
+        let whole = internet_checksum(&register);
+        assert_ne!(header_only, whole);
+
+        register[2..4].copy_from_slice(&header_only);
+        assert!(pim_parses(&register), "header-only checksum");
+
+        register[2..4].copy_from_slice(&whole);
+        assert!(pim_parses(&register), "whole-message checksum");
+
+        register[2] ^= 0x01;
+        assert!(!pim_parses(&register), "bad checksum");
     }
 }
