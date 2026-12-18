@@ -6,14 +6,12 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 
 ## Data Plane
 
-- **Defect: `[FWD_ESP]` counts packets that Forward then drops.** `send_forward` (`src/worker/unified_loop.rs`) counts an ESP packet before `forward_header`. A packet that the TTL policy drops, or that has a bad header, is still in the `[FWD_ESP]` count.
 - **Jumbo frames.** A receive ring slot is 2048 bytes (`FRAME_SIZE`, `src/worker/rx_ring.rs:27`). The worker drops a longer frame and counts it in `oversize_dropped`. Thus MCR cannot relay jumbo frames.
 - **Split `unified_loop.rs`.** The file has 6,800 lines. Move egress, Forward mode, encap and decap, and statistics into their own modules.
 - **A crashed worker loses frames for up to 250 ms.** The supervisor keeps each capture socket until it reaps the worker, so that the fanout group stays open. Until the next health tick, the kernel gives a share of the frames to the dead socket.
 
 ## Protocols
 
-- **Defect: MSDP accepts unknown peers.** A TCP connection to port 639 from a lower address that is not a configured peer is accepted (`src/protocols/msdp_tcp.rs`). Accept only configured peers.
 - **Defect: received (S,G,rpt) entries are read as (S,G).** `parse_pim_join_prune` (`src/supervisor/mod.rs`) decides on the WC bit only. An (S,G,rpt) Prune (W=0, R=1) can remove (S,G) state, and an (S,G,rpt) Join can make it. Ignore entries with W=0 and R=1 until MCR supports (S,G,rpt).
 - **Defect: a PIM Join on one interface does not expire.** Only a Prune removes an interface from `pim_joined` (`src/protocols/pim.rs`). A neighbor that stops without a Prune keeps the interface an output until the whole route expires. Also, a Prune that leaves other outputs makes no MRIB update, so the compiled rule keeps the pruned interface until the next Join for the group.
 - **PIM state cleanup.** `PimStarGExpiry` leaves the entry in `pim_state`. `IgmpEvent::GroupQueryExpired` means "send a query", not "expired", and nothing sends it.
@@ -28,7 +26,6 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 
 ## Control Plane and CLI
 
-- **A failed spawn in the protocol tick is not retried.** A worker that the protocol tick starts in the background and that fails is not tracked for a retry (`src/supervisor/mod.rs`).
 - **Address changes are not tracked.** The netlink monitor listens to link events only (`RTMGRP_LINK`, `src/supervisor/netlink_monitor.rs:137`). A worker keeps the source address it found first, and PIM keeps the interface address. Listen to address events and update both.
 - **Workers with no rules stay.** When the last rule for an interface goes, its workers continue to run. Stop them after a configurable idle time.
 - **Logging needs its own review.** Do this as a separate task, not as part of other work. Known points: the `BufferPool` facility remains but the buffer pool is gone (`src/logging/facility.rs:26`), and `mcrctl` cannot stream or dump logs. A received IGMP or PIM message with a bad checksum writes a warning, with no rate limit.
@@ -55,7 +52,7 @@ Open work:
 
 ## Testing and CI
 
-- **`require_root!` does not accept capabilities.** Integration tests skip without root. To run them with capabilities, the child `ip` and `mcrd` processes need ambient capabilities.
+- **Integration tests need real root.** `require_root!` skips without root. The tests call `unshare(CLONE_NEWNET)` themselves, so a user namespace (`unshare --map-auto --map-root-user`) is a possible way to run them without sudo. A trial run (December 2026): 32 tests passed, `test_cli_config_save_to_startup_path` and `test_cli_ping_worker_count_accuracy` failed, and `test_control_socket_responsive_during_repeated_failures` did not stop. Find the causes before this becomes a supported way to run them.
 - **Three namespace tests need root.** `a_privileged_recv_buffer_is_sized_past_rmem_max`, `an_idle_wait_is_not_counted_as_blocked_on_io` and `test_set_multicast_if_by_addr` fail under `unshare -Urn`. CI runs them as root.
 
 ## Documentation
