@@ -505,6 +505,11 @@ impl MulticastRib {
                     }
                 }
 
+                // A received Join can make the upstream interface a
+                // downstream. It is not an output: RFC 7761 §4.2 removes the
+                // incoming interface from the outgoing interface list.
+                route.downstream_interfaces.remove(upstream);
+
                 // For now, use port 0 as placeholder - will be refined when
                 // we integrate with actual PIM state machine
                 let port = 0;
@@ -570,7 +575,9 @@ impl MulticastRib {
                         rules.append(&mut iface_rules);
                     }
                 } else {
-                    // Not the RP - use the upstream interface directly
+                    // Not the RP - use the upstream interface directly. It is
+                    // not an output (RFC 7761 §4.2).
+                    route.downstream_interfaces.remove(upstream);
                     let mut star_g_rules = route.to_forwarding_rules(upstream, port);
                     rules.append(&mut star_g_rules);
                 }
@@ -1133,6 +1140,31 @@ mod tests {
         assert_eq!(&*rule.outputs[0].interface, "eth1");
     }
 
+    /// RFC 7761 §4.2: a Join received on the upstream interface makes it a
+    /// downstream of the route, but not an output of the rule. A route
+    /// whose only downstream is its upstream interface makes no rule.
+    #[test]
+    fn a_pim_downstream_on_the_upstream_interface_is_not_an_output() {
+        let group: Ipv4Addr = "239.2.2.2".parse().unwrap();
+        let source: Ipv4Addr = "10.9.0.7".parse().unwrap();
+        let mut mrib = MulticastRib::new();
+        let mut star_g = StarGRoute::new(group, "10.0.0.1".parse().unwrap());
+        star_g.upstream_interface = Some("eth0".to_string());
+        star_g.add_downstream("eth0");
+        star_g.add_downstream("eth1");
+        mrib.add_star_g_route(star_g);
+        let mut sg = SGRoute::new(source, group);
+        sg.upstream_interface = Some("eth2".to_string());
+        sg.add_downstream("eth2");
+        mrib.add_sg_route(sg);
+
+        let rules = mrib.compile_forwarding_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].input_interface, "eth0");
+        let outputs: Vec<&str> = rules[0].outputs.iter().map(|o| &*o.interface).collect();
+        assert_eq!(outputs, vec!["eth1"]);
+    }
+
     #[test]
     fn test_igmp_multiple_interfaces_merged() {
         let mut mrib = MulticastRib::new();
@@ -1206,18 +1238,13 @@ mod tests {
         let rules_not_rp =
             mrib.compile_forwarding_rules_with_pim_interfaces(&pim_interfaces, Some(other_rp));
 
-        // Should generate a rule using the upstream interface (veth_r)
-        // But since input == output, the rule would have empty outputs after filtering
-        // Actually, let's check what happens...
-        assert_eq!(
-            rules_not_rp.len(),
-            1,
-            "Expected 1 rule for non-RP case, got {}",
-            rules_not_rp.len()
+        // The only downstream is the upstream interface, which is not an
+        // output (RFC 7761 §4.2): no rule.
+        assert!(
+            rules_not_rp.is_empty(),
+            "Expected no rule for non-RP case, got {:?}",
+            rules_not_rp
         );
-        let rule = &rules_not_rp[0];
-        // In non-RP case, we use upstream_interface as input
-        assert_eq!(rule.input_interface, "veth_r");
     }
 
     #[test]
