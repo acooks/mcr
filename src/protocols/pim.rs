@@ -95,6 +95,14 @@ impl Default for PimInterfaceConfig {
     }
 }
 
+/// Clear the bits of `addr` after the first `prefix_len` bits.
+fn mask_prefix(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(prefix_len.min(32)))
+        .unwrap_or(0);
+    Ipv4Addr::from(u32::from(addr) & mask)
+}
+
 /// Global PIM configuration
 #[derive(Debug, Clone, Default)]
 pub struct PimConfig {
@@ -102,8 +110,9 @@ pub struct PimConfig {
     pub router_id: Option<Ipv4Addr>,
     /// Per-interface configuration
     pub interfaces: HashMap<String, PimInterfaceConfig>,
-    /// Static RP mappings (group prefix -> RP address)
-    pub static_rp: HashMap<Ipv4Addr, Ipv4Addr>,
+    /// Static RP mappings ((group network, prefix length) -> RP address).
+    /// Use `set_static_rp` to add an entry: it masks the network.
+    pub static_rp: HashMap<(Ipv4Addr, u8), Ipv4Addr>,
     /// Our RP address (if we are an RP)
     pub rp_address: Option<Ipv4Addr>,
     /// Join/Prune period
@@ -115,19 +124,22 @@ pub struct PimConfig {
 }
 
 impl PimConfig {
-    /// Get the RP for a group (from static configuration)
+    /// Map the group prefix `group`/`prefix_len` to `rp`. MCR clears the
+    /// host bits of `group`. A `prefix_len` above 32 is 32.
+    pub fn set_static_rp(&mut self, group: Ipv4Addr, prefix_len: u8, rp: Ipv4Addr) {
+        let prefix_len = prefix_len.min(32);
+        self.static_rp
+            .insert((mask_prefix(group, prefix_len), prefix_len), rp);
+    }
+
+    /// Get the RP for a group from the static configuration. The entry
+    /// with the longest prefix that contains the group wins.
     pub fn get_rp_for_group(&self, group: Ipv4Addr) -> Option<Ipv4Addr> {
-        // Simple longest-prefix match on group address
-        // In practice, this would use a proper prefix trie
         self.static_rp
             .iter()
-            .filter(|(prefix, _)| {
-                // Check if group matches prefix (simplified - just exact match for now)
-                // A real implementation would check prefix length
-                **prefix == group || group.octets()[0] == prefix.octets()[0] // Same first octet
-            })
+            .filter(|((network, len), _)| mask_prefix(group, *len) == *network)
+            .max_by_key(|((_, len), _)| *len)
             .map(|(_, rp)| *rp)
-            .next()
     }
 
     /// Check if we are the RP for this group
@@ -170,8 +182,12 @@ pub enum PimEvent {
         source: Option<Ipv4Addr>,
         group: Ipv4Addr,
     },
-    /// Configure static RP
-    SetStaticRp { group: Ipv4Addr, rp: Ipv4Addr },
+    /// Configure a static RP for the group prefix `group`/`prefix_len`
+    SetStaticRp {
+        group: Ipv4Addr,
+        prefix_len: u8,
+        rp: Ipv4Addr,
+    },
     /// Set our RP address
     SetRpAddress { rp: Ipv4Addr },
     /// Direct-connect source detected (multicast traffic from source on DR interface)
@@ -1642,13 +1658,69 @@ mod tests {
         assert!(state.has_downstream());
     }
 
+    /// The static RP lookup is a longest-prefix match. Prefixes with the
+    /// same first octet do not match each other's groups.
+    #[test]
+    fn static_rp_lookup_uses_longest_prefix() {
+        let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
+        let mut config = PimConfig::default();
+        config.set_static_rp(ip("239.2.0.0"), 16, ip("10.1.0.2"));
+        config.set_static_rp(ip("239.1.0.0"), 16, ip("10.1.0.1"));
+        config.set_static_rp(ip("239.0.0.0"), 8, ip("10.1.0.8"));
+        config.set_static_rp(ip("239.1.2.0"), 24, ip("10.1.0.24"));
+        config.set_static_rp(ip("239.1.2.3"), 32, ip("10.1.0.32"));
+        // The host bits of a prefix are cleared.
+        config.set_static_rp(ip("238.1.2.3"), 16, ip("10.2.0.1"));
+
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.1.1")),
+            Some(ip("10.1.0.1"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.2.9.9")),
+            Some(ip("10.1.0.2"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.3.1.1")),
+            Some(ip("10.1.0.8"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.2.9")),
+            Some(ip("10.1.0.24"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.2.3")),
+            Some(ip("10.1.0.32"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("238.1.9.9")),
+            Some(ip("10.2.0.1"))
+        );
+        // No entry contains these groups.
+        assert_eq!(config.get_rp_for_group(ip("238.2.0.1")), None);
+        assert_eq!(config.get_rp_for_group(ip("224.1.1.1")), None);
+    }
+
+    /// A /32 entry matches only its own group.
+    #[test]
+    fn static_rp_host_prefix_matches_only_its_group() {
+        let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
+        let mut config = PimConfig::default();
+        config.set_static_rp(ip("239.1.1.1"), 32, ip("10.0.0.1"));
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.1.1")),
+            Some(ip("10.0.0.1"))
+        );
+        assert_eq!(config.get_rp_for_group(ip("239.1.1.2")), None);
+        assert_eq!(config.get_rp_for_group(ip("239.9.9.9")), None);
+    }
+
     #[test]
     fn test_process_join_prune() {
         let mut state = PimState::new();
         state
             .config
-            .static_rp
-            .insert("239.0.0.0".parse().unwrap(), "10.0.0.1".parse().unwrap());
+            .set_static_rp("239.0.0.0".parse().unwrap(), 8, "10.0.0.1".parse().unwrap());
 
         // Process a (*,G) Join
         let joins = vec![(None, "239.1.1.1".parse().unwrap())];

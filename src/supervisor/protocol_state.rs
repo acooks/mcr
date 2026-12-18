@@ -263,8 +263,10 @@ impl ProtocolState {
 
         // Add static RP mappings
         for rp_config in &config.static_rp {
-            if let Ok(group) = parse_group_prefix(&rp_config.group) {
-                self.pim_state.config.static_rp.insert(group, rp_config.rp);
+            if let Ok((group, prefix_len)) = parse_group_prefix(&rp_config.group) {
+                self.pim_state
+                    .config
+                    .set_static_rp(group, prefix_len, rp_config.rp);
             }
         }
 
@@ -1083,8 +1085,12 @@ impl ProtocolState {
                 }
                 self.update_upstream(source, group, Instant::now(), &mut result);
             }
-            PimEvent::SetStaticRp { group, rp } => {
-                self.pim_state.config.static_rp.insert(group, rp);
+            PimEvent::SetStaticRp {
+                group,
+                prefix_len,
+                rp,
+            } => {
+                self.pim_state.config.set_static_rp(group, prefix_len, rp);
             }
             PimEvent::SetRpAddress { rp } => {
                 self.pim_state.config.rp_address = Some(rp);
@@ -4214,8 +4220,7 @@ mod tests {
         state
             .pim_state
             .config
-            .static_rp
-            .insert(LEAVE_GROUP, Ipv4Addr::new(192, 0, 2, 100));
+            .set_static_rp(LEAVE_GROUP, 32, Ipv4Addr::new(192, 0, 2, 100));
         star_g_join_prune(&mut state, "eth1", true);
         assert!(state.pim_state.star_g.contains_key(&LEAVE_GROUP));
 
@@ -4301,8 +4306,7 @@ mod tests {
         state
             .pim_state
             .config
-            .static_rp
-            .insert(LEAVE_GROUP, Ipv4Addr::new(192, 0, 2, 100));
+            .set_static_rp(LEAVE_GROUP, 32, Ipv4Addr::new(192, 0, 2, 100));
         for (iface, ip) in [("eth1", [10, 0, 1, 1]), ("eth2", [10, 0, 2, 1])] {
             let mut igmp = InterfaceIgmpState::new(
                 iface.to_string(),
@@ -4555,7 +4559,7 @@ mod tests {
         state.pim_enabled = true;
         let rp = Ipv4Addr::LOCALHOST;
         let pim_address = Ipv4Addr::new(127, 0, 0, 1);
-        state.pim_state.config.static_rp.insert(LEAVE_GROUP, rp);
+        state.pim_state.config.set_static_rp(LEAVE_GROUP, 32, rp);
         let _ = state
             .pim_state
             .enable_interface("lo", pim_address, PimInterfaceConfig::default());
@@ -4611,8 +4615,8 @@ mod tests {
 
             let mut state = create_test_state();
             state.pim_enabled = true;
-            state.pim_state.config.static_rp.insert(group_a, rp);
-            state.pim_state.config.static_rp.insert(group_b, rp);
+            state.pim_state.config.set_static_rp(group_a, 32, rp);
+            state.pim_state.config.set_static_rp(group_b, 32, rp);
             let _ = state
                 .pim_state
                 .enable_interface("up0", up0, PimInterfaceConfig::default());
@@ -4934,8 +4938,7 @@ mod tests {
         state
             .pim_state
             .config
-            .static_rp
-            .insert(LEAVE_GROUP, TRANSIT_RP);
+            .set_static_rp(LEAVE_GROUP, 32, TRANSIT_RP);
         for (iface, ip) in [
             ("up0", UPSTREAM_ADDRESS),
             ("dn0", Ipv4Addr::new(10, 77, 1, 1)),

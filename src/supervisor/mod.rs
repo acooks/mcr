@@ -807,16 +807,24 @@ fn parse_route_gateway(buf: &[u8]) -> Option<Ipv4Addr> {
     None
 }
 
-/// Parse a group prefix like "239.0.0.0/8" or "239.1.1.1" into a base address
-pub(super) fn parse_group_prefix(prefix: &str) -> Result<Ipv4Addr> {
-    if let Some((addr_str, _)) = prefix.split_once('/') {
-        addr_str
+/// Parse a group prefix like "239.0.0.0/8" or "239.1.1.1" into an address
+/// and a prefix length. An address without "/len" has the length 32.
+pub(super) fn parse_group_prefix(prefix: &str) -> Result<(Ipv4Addr, u8)> {
+    if let Some((addr_str, len_str)) = prefix.split_once('/') {
+        let addr = addr_str
             .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid group prefix"))
+            .map_err(|_| anyhow::anyhow!("Invalid group prefix"))?;
+        let len: u8 = len_str
+            .parse()
+            .ok()
+            .filter(|len| *len <= 32)
+            .ok_or_else(|| anyhow::anyhow!("Invalid prefix length"))?;
+        Ok((addr, len))
     } else {
-        prefix
+        let addr = prefix
             .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid group address"))
+            .map_err(|_| anyhow::anyhow!("Invalid group address"))?;
+        Ok((addr, 32))
     }
 }
 
@@ -1362,14 +1370,13 @@ async fn handle_client(
                         // Parse group prefix to get base address
                         match parse_group_prefix(group_prefix) {
                             Err(e) => Some(Response::Error(format!("Invalid group prefix: {}", e))),
-                            Ok(group) => {
+                            Ok((group, prefix_len)) => {
                                 // Set the static RP mapping
-                                coordinator
-                                    .state
-                                    .pim_state
-                                    .config
-                                    .static_rp
-                                    .insert(group, *rp_address);
+                                coordinator.state.pim_state.config.set_static_rp(
+                                    group,
+                                    prefix_len,
+                                    *rp_address,
+                                );
                                 log_info!(
                                     logger,
                                     Facility::Supervisor,
@@ -3437,6 +3444,22 @@ mod tests {
         assert!(!rules.is_empty());
     }
 
+    /// The group prefix keeps its length. An address without "/len" is /32.
+    #[test]
+    fn parse_group_prefix_keeps_the_length() {
+        let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
+        assert_eq!(
+            parse_group_prefix("239.1.0.0/16").unwrap(),
+            (ip("239.1.0.0"), 16)
+        );
+        assert_eq!(
+            parse_group_prefix("239.1.1.1").unwrap(),
+            (ip("239.1.1.1"), 32)
+        );
+        assert!(parse_group_prefix("239.1.0.0/33").is_err());
+        assert!(parse_group_prefix("239.1.0.0/x").is_err());
+    }
+
     // ===========================================
     // PIM Join/Prune → MRIB action tests
     // ===========================================
@@ -3456,7 +3479,7 @@ mod tests {
         // Configure an RP for the group
         let group = Ipv4Addr::new(239, 1, 1, 1);
         let rp = Ipv4Addr::new(10, 0, 0, 100);
-        state.pim_state.config.static_rp.insert(group, rp);
+        state.pim_state.config.set_static_rp(group, 32, rp);
 
         // Process a (*,G) join
         let joins = vec![(None, group)]; // None source = (*,G)

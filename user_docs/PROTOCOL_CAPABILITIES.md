@@ -260,9 +260,9 @@ The router with the highest DR priority is the DR. If priorities are equal, the 
 
 ### Static RP
 
-MCR compares only the first octet of the group with each `static_rp` entry. It ignores the prefix length. Thus `239.1.0.0/16` matches all groups in 239.0.0.0/8.
+Each `static_rp` entry is a group prefix, for example `239.1.0.0/16`. A group address without a prefix length, for example `239.1.1.1`, is a /32 prefix. MCR clears the host bits of the prefix.
 
-Use one entry for each first octet. If two entries have the same first octet, the entry that MCR uses is not defined.
+To find the RP for a group, MCR uses the longest prefix that contains the group. Thus with `239.0.0.0/8` and `239.1.0.0/16`, group 239.1.1.1 uses the RP of `239.1.0.0/16`, and group 239.2.1.1 uses the RP of `239.0.0.0/8`. If no prefix contains the group, the group has no RP. A new entry for the same prefix replaces the old entry.
 
 MCR is the RP for a group when `rp_address` is the same as the static RP address for the group.
 

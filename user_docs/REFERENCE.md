@@ -321,7 +321,7 @@ These commands show and change IGMP, PIM-SM and MSDP state. [Protocol Capabiliti
 | `mcrctl pim neighbors` | Show PIM neighbors: interface, address, DR priority, DR state, time to expiry, generation ID and source. |
 | `mcrctl pim enable --interface <NAME> [--dr-priority <N>]` | Start PIM on an interface. The default DR priority is 1. |
 | `mcrctl pim disable --interface <NAME>` | Stop PIM on an interface. |
-| `mcrctl pim set-rp --group <PREFIX> --rp <ADDRESS>` | Set a static RP for a group or prefix, for example `239.0.0.0/8`. |
+| `mcrctl pim set-rp --group <PREFIX> --rp <ADDRESS>` | Set a static RP for a group or prefix, for example `239.0.0.0/8`. A group without a prefix length is /32. The longest matching prefix wins. |
 | `mcrctl pim set-rp-address --address <ADDRESS>` | Make this router an RP. This starts MSDP SA origination. |
 | `mcrctl pim add-neighbor --address <ADDRESS> --interface <NAME> [--priority <N>] [--tag <TAG>]` | Add an external PIM neighbor. |
 | `mcrctl pim remove-neighbor --address <ADDRESS> --interface <NAME>` | Remove an external PIM neighbor. |
@@ -439,7 +439,7 @@ The protocol sections are optional. [Protocol Capabilities](./PROTOCOL_CAPABILIT
 | `pim.interfaces[].name` | Required | An interface that runs PIM. |
 | `pim.interfaces[].dr_priority` | `1` | The DR priority. The highest value wins. |
 | `pim.interfaces[].hello_period` | `30` | The time in seconds between Hello messages. |
-| `pim.static_rp[].group` | Required | A group or a group prefix, for example `239.0.0.0/8`. |
+| `pim.static_rp[].group` | Required | A group or a group prefix, for example `239.0.0.0/8`. A group without a prefix length is /32. The longest prefix that contains a group gives its RP. |
 | `pim.static_rp[].rp` | Required | The RP address for that group. |
 | `pim.rp_address` | None | The RP address of this router, if it is an RP. |
 | `igmp.querier_interfaces` | Empty | The interfaces where MCR is an IGMP querier. |
