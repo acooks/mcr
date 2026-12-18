@@ -58,7 +58,7 @@ flowchart LR
 
 ## 4. The Data Plane
 
-The entry point is `run_unified_data_plane()` in `src/worker/data_plane_integrated.rs`. The event loop is in `src/worker/unified_loop.rs`. The receive ring is in `src/worker/rx_ring.rs`.
+The entry point is `run_unified_data_plane()` in `src/worker/data_plane_integrated.rs`. The event loop is in `src/worker/unified_loop.rs`. Its submodules in `src/worker/unified_loop/` hold the egress sends (`egress.rs`), Forward mode (`forward.rs`), encap and decap (`encap.rs`) and the statistics (`stats.rs`). The receive ring is in `src/worker/rx_ring.rs`.
 
 ### Workers and Cores
 

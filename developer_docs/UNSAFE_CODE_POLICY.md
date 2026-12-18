@@ -79,7 +79,11 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
 | File | Blocks | Purpose |
 | ---- | ------ | ------- |
-| `worker/unified_loop.rs` | 62 | io_uring submission, socket system calls (`recvmmsg`, `getsockopt`, `send`, `sendmsg`, `setsockopt`, `ioctl`), file descriptor ownership. The test module holds 24 of the blocks. |
+| `worker/unified_loop.rs` | 31 | io_uring submission, socket system calls (`recvmmsg`, `getsockname`, `getsockopt`, `setsockopt`, `write`), file descriptor ownership. The test module holds 13 of the blocks. |
+| `worker/unified_loop/egress.rs` | 13 | `send`, and `sendmsg` with its IP_TOS control message. The test module holds 8 of the blocks. |
+| `worker/unified_loop/forward.rs` | 9 | The Forward AF_PACKET socket: `socket`, `bind`, `setsockopt`, file descriptor ownership. `ioctl(SIOCGIFHWADDR)`. |
+| `worker/unified_loop/stats.rs` | 5 | io_uring submission, `getsockopt(PACKET_STATISTICS)`. The test module holds 3 of the blocks. |
+| `worker/unified_loop/encap.rs` | 4 | `ioctl(SIOCGIFMTU)`. |
 | `worker/rx_ring.rs` | 14 | The capture receive ring: `setsockopt`, `mmap` and `munmap`, reads and writes of the slot headers the kernel shares, `unsafe impl Send`. The test module holds 5 of the blocks. |
 | `supervisor/socket_helpers.rs` | 22 | Socket creation, `setsockopt` and `getsockopt` (including `PACKET_FANOUT`), file descriptor ownership. One of the lines is a documentation comment. |
 | `supervisor/protocol_state.rs` | 16 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. |

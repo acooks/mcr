@@ -20,7 +20,7 @@ The source modules follow the process model.
 | ---- | ------- |
 | `src/main.rs` | The `mcrd` binary. It reads the arguments and starts the supervisor or a worker. |
 | `src/supervisor/` | The supervisor: worker management, control socket commands, privileged sockets, interface events, protocol state. |
-| `src/worker/` | The worker. `unified_loop.rs` holds the packet path. |
+| `src/worker/` | The worker. `unified_loop.rs` holds the packet path. Its submodules in `unified_loop/` hold egress, Forward mode, encap and decap, and the statistics. |
 | `src/protocols/` | IGMP, PIM-SM and MSDP. |
 | `src/logging/` | The logging system. |
 | `src/lib.rs` | Types that the processes share, for example `ForwardingRule`, `SupervisorCommand`, `RelayCommand` and `Response`. |
