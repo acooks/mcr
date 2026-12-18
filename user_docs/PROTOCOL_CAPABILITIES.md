@@ -189,6 +189,8 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 - A new membership makes a (\*,G) route when PIM is on and a static RP exists for the group. See [PIM-SM](#pim-sm).
 - An interface with members of G is an output of each protocol-learned rule for G.
 - An interface with members of G is an output of each static rule for G, except Encap and Decap rules. See [Static Rules and Protocol-Learned Rules](#static-rules-and-protocol-learned-rules).
+- When the group expires on an interface (after a leave, or at the end of the Group Membership Interval), the interface stops being an output of the (\*,G) and (S,G) routes for G. MCR removes a (\*,G) route that has no output left. It does not send a Prune. An (S,G) route stays. MCR sends the changed rules to the workers.
+- PIM state does not record if an interface is an output because of IGMP or because of a PIM Join. If a PIM neighbor on the same interface also joined G, the interface is an output again at its next Join.
 
 ## PIM-SM
 

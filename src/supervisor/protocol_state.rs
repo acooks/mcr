@@ -805,17 +805,7 @@ impl ProtocolState {
             IgmpEvent::GroupExpired { interface, group } => {
                 if let Some(igmp_state) = self.igmp_state.get_mut(&interface) {
                     igmp_state.group_expired(group, now);
-                    result.add_action(MribAction::RemoveIgmpMembership {
-                        interface: interface.clone(),
-                        group,
-                    });
-                    result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
-                        interface: interface.clone(),
-                        group,
-                        action: crate::MembershipAction::Leave,
-                        reporter: None,
-                        timestamp: unix_timestamp(),
-                    });
+                    self.end_igmp_membership(&interface, group, &mut result);
                 }
             }
             IgmpEvent::GroupQueryExpired { interface, group } => {
@@ -2101,6 +2091,82 @@ impl ProtocolState {
         }
     }
 
+    /// End the membership of `group` on `interface` when its group timer
+    /// expires: after a leave (at LMQT) or when no report came for the Group
+    /// Membership Interval.
+    ///
+    /// The MRIB membership is removed, and the interface stops being a
+    /// downstream of the group's routes. A report adds the interface to the
+    /// (*,G) route, and an (S,G) route made at the RP copies it from there.
+    /// Without this step those routes keep sending to the interface.
+    ///
+    /// A (*,G) route with no downstream left is removed, as a Prune removes
+    /// it in `process_join_prune`. The next report then makes the route again
+    /// and sends a Join at once. An (S,G) route stays, because a source makes
+    /// it, not a receiver.
+    ///
+    /// The PIM state does not record why an interface is a downstream. If a
+    /// PIM neighbor on the same interface also joined the group, its next
+    /// Join adds the interface again.
+    fn end_igmp_membership(
+        &mut self,
+        interface: &str,
+        group: Ipv4Addr,
+        result: &mut ProtocolHandlerResult,
+    ) {
+        result.add_action(MribAction::RemoveIgmpMembership {
+            interface: interface.to_string(),
+            group,
+        });
+        result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
+            interface: interface.to_string(),
+            group,
+            action: crate::MembershipAction::Leave,
+            reporter: None,
+            timestamp: unix_timestamp(),
+        });
+
+        if let Some(star_g) = self.pim_state.star_g.get_mut(&group) {
+            star_g.remove_downstream(interface);
+            if !star_g.has_downstream() {
+                self.pim_state.star_g.remove(&group);
+            }
+        }
+        for sg in self.pim_state.sg.values_mut() {
+            if sg.group == group {
+                sg.remove_downstream(interface);
+            }
+        }
+
+        // The MRIB copies are changed, not made again from the PIM state, so
+        // that a route the MRIB no longer has does not come back.
+        if let Some(route) = self.mrib.get_star_g_route(group) {
+            if route.downstream_interfaces.contains(interface) {
+                let mut route = route.clone();
+                route.remove_downstream(interface);
+                if route.has_downstream() {
+                    result.add_action(MribAction::AddStarGRoute(route));
+                } else {
+                    result.add_action(MribAction::RemoveStarGRoute { group });
+                    result.notify(crate::ProtocolEventNotification::PimRouteChange {
+                        route_type: crate::PimTreeType::StarG,
+                        group,
+                        source: None,
+                        action: crate::RouteAction::Remove,
+                        timestamp: unix_timestamp(),
+                    });
+                }
+            }
+        }
+        for route in self.mrib.sg_routes.values() {
+            if route.group == group && route.downstream_interfaces.contains(interface) {
+                let mut route = route.clone();
+                route.remove_downstream(interface);
+                result.add_action(MribAction::AddSgRoute(route));
+            }
+        }
+    }
+
     fn handle_timer_expired(&mut self, timer_type: TimerType) -> ProtocolHandlerResult {
         let now = Instant::now();
         let mut result = ProtocolHandlerResult::new();
@@ -2116,17 +2182,7 @@ impl ProtocolState {
             TimerType::IgmpGroupExpiry { interface, group } => {
                 if let Some(igmp_state) = self.igmp_state.get_mut(&interface) {
                     if igmp_state.group_expired(group, now) {
-                        result.add_action(MribAction::RemoveIgmpMembership {
-                            interface: interface.clone(),
-                            group,
-                        });
-                        result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
-                            interface: interface.clone(),
-                            group,
-                            action: crate::MembershipAction::Leave,
-                            reporter: None,
-                            timestamp: unix_timestamp(),
-                        });
+                        self.end_igmp_membership(&interface, group, &mut result);
                     }
                 }
             }
@@ -4286,5 +4342,154 @@ mod tests {
 
         register[2] ^= 0x01;
         assert!(!pim_parses(&register), "bad checksum");
+    }
+
+    // ===========================================
+    // IGMP membership end → downstream removal
+    // ===========================================
+
+    const LEAVE_GROUP: Ipv4Addr = Ipv4Addr::new(239, 5, 5, 5);
+
+    fn igmp_packet(state: &mut ProtocolState, interface: &str, msg_type: u8) {
+        use crate::protocols::igmp::IgmpEvent;
+        state.process_event(ProtocolEvent::Igmp(IgmpEvent::PacketReceived {
+            interface: interface.to_string(),
+            src_ip: Ipv4Addr::new(10, 0, 9, 9),
+            msg_type,
+            max_resp_time: 0,
+            group: LEAVE_GROUP,
+        }));
+    }
+
+    /// PIM on, IGMP querier on eth1 and eth2, and a report for LEAVE_GROUP on
+    /// each: the (*,G) route the reports make, from upstream eth0 to eth1 and
+    /// eth2. The upstream is set by hand; the RPF lookup reads the host's
+    /// routes.
+    fn state_with_two_receivers() -> ProtocolState {
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        state
+            .pim_state
+            .config
+            .static_rp
+            .insert(LEAVE_GROUP, Ipv4Addr::new(192, 0, 2, 100));
+        for (iface, ip) in [("eth1", [10, 0, 1, 1]), ("eth2", [10, 0, 2, 1])] {
+            let mut igmp = InterfaceIgmpState::new(
+                iface.to_string(),
+                Ipv4Addr::from(ip),
+                IgmpConfig::default(),
+            );
+            igmp.is_querier = true;
+            state.igmp_state.insert(iface.to_string(), igmp);
+        }
+
+        igmp_packet(&mut state, "eth1", 0x16);
+        let upstream = Some("eth0".to_string());
+        state
+            .pim_state
+            .star_g
+            .get_mut(&LEAVE_GROUP)
+            .unwrap()
+            .upstream_interface = upstream.clone();
+        state
+            .mrib
+            .get_star_g_route_mut(LEAVE_GROUP)
+            .unwrap()
+            .upstream_interface = upstream;
+        igmp_packet(&mut state, "eth2", 0x16);
+        state
+    }
+
+    /// The group timer on `interface` runs out (the time passes at once).
+    fn group_timer_expires(state: &mut ProtocolState, interface: &str) {
+        let igmp = state.igmp_state.get_mut(interface).unwrap();
+        igmp.groups.get_mut(&LEAVE_GROUP).unwrap().expires_at = Instant::now();
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::IgmpGroupExpiry {
+            interface: interface.to_string(),
+            group: LEAVE_GROUP,
+        }));
+    }
+
+    /// The sorted output interfaces of the compiled rule for LEAVE_GROUP on
+    /// `input`, or None if there is no such rule.
+    fn compiled_outputs(state: &ProtocolState, input: &str) -> Option<Vec<String>> {
+        state
+            .compile_forwarding_rules()
+            .into_iter()
+            .find(|r| r.input_interface == input && r.input_group == LEAVE_GROUP)
+            .map(|r| {
+                let mut outputs: Vec<String> =
+                    r.outputs.iter().map(|o| o.interface.to_string()).collect();
+                outputs.sort();
+                outputs
+            })
+    }
+
+    /// When a group's membership on an interface ends, after a leave or when
+    /// the Group Membership Interval runs out, the interface stops being a
+    /// downstream of the (*,G) route the report made. With no downstream
+    /// left, the route goes, and a new report makes it again.
+    #[test]
+    fn igmp_membership_end_removes_the_star_g_downstream() {
+        let mut state = state_with_two_receivers();
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+
+        // eth1: a leave, then Last Member Query Time with no report
+        igmp_packet(&mut state, "eth1", 0x17);
+        group_timer_expires(&mut state, "eth1");
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth2".to_string()])
+        );
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(!star_g.downstream_interfaces.contains("eth1"));
+
+        // eth2: no report for the Group Membership Interval
+        group_timer_expires(&mut state, "eth2");
+        assert_eq!(compiled_outputs(&state, "eth0"), None);
+        assert!(!state.pim_state.star_g.contains_key(&LEAVE_GROUP));
+        assert!(state.mrib.get_star_g_route(LEAVE_GROUP).is_none());
+
+        igmp_packet(&mut state, "eth1", 0x16);
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(star_g.downstream_interfaces.contains("eth1"));
+    }
+
+    /// An (S,G) route made at the RP copies the downstream interfaces of the
+    /// (*,G) route (DirectSourceDetected). When a membership ends, the
+    /// interface leaves the (S,G) route too, but the route stays.
+    #[test]
+    fn igmp_membership_end_removes_the_sg_downstream() {
+        let mut state = state_with_two_receivers();
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        let mut sg = crate::protocols::pim::SGState::new(source, LEAVE_GROUP);
+        sg.upstream_interface = Some("eth3".to_string());
+        sg.downstream_interfaces = state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .clone();
+        state.apply_mrib_actions(vec![MribAction::AddSgRoute(crate::mroute::SGRoute::from(
+            &sg,
+        ))]);
+        state.pim_state.sg.insert((source, LEAVE_GROUP), sg);
+        assert_eq!(
+            compiled_outputs(&state, "eth3"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+
+        group_timer_expires(&mut state, "eth1");
+        assert_eq!(
+            compiled_outputs(&state, "eth3"),
+            Some(vec!["eth2".to_string()])
+        );
+        let sg = &state.pim_state.sg[&(source, LEAVE_GROUP)];
+        assert!(!sg.downstream_interfaces.contains("eth1"));
+
+        group_timer_expires(&mut state, "eth2");
+        assert_eq!(compiled_outputs(&state, "eth3"), None);
+        assert!(state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+        assert!(state.mrib.get_sg_route(source, LEAVE_GROUP).is_some());
     }
 }
