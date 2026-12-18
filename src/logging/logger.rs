@@ -30,7 +30,8 @@ impl RingBuffer for MPSCRingBuffer {
     }
 }
 
-/// Simple stderr JSON logger (no ring buffer, direct output)
+/// Stderr JSON logger (no ring buffer). Lines go to stderr through
+/// [`stderr_line`], so logging never waits for stderr's reader.
 pub struct StderrJsonLogger;
 
 impl RingBuffer for StderrJsonLogger {
@@ -41,9 +42,87 @@ impl RingBuffer for StderrJsonLogger {
             "facility": format!("{:?}", entry.facility),
             "message": entry.get_message(),
         });
-        eprintln!("{}", log_msg);
-        // No flush() - let stderr buffer naturally for better performance
+        stderr_line(log_msg.to_string());
     }
+}
+
+/// Lines [`stderr_line`] holds for its writer thread before it drops them.
+const STDERR_QUEUE_LINES: usize = 1024;
+
+/// The queue between [`stderr_line`] and the thread that writes stderr.
+struct StderrQueue {
+    tx: std::sync::mpsc::SyncSender<String>,
+    /// Lines queued and not yet written.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// Lines dropped since the writer last reported a drop.
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn stderr_queue() -> &'static StderrQueue {
+    static QUEUE: std::sync::OnceLock<StderrQueue> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(STDERR_QUEUE_LINES);
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (writer_pending, writer_dropped) = (Arc::clone(&pending), Arc::clone(&dropped));
+        std::thread::Builder::new()
+            .name("stderr-log".into())
+            .spawn(move || {
+                use std::io::Write;
+                for line in rx {
+                    let mut err = std::io::stderr().lock();
+                    let lost = writer_dropped.swap(0, Ordering::Relaxed);
+                    if lost > 0 {
+                        let note = serde_json::json!({
+                            "timestamp": super::rfc3339_utc(),
+                            "level": "Warning",
+                            "facility": "DataPlane",
+                            "message": format!("{lost} log lines dropped: stderr was not read"),
+                        });
+                        let _ = writeln!(err, "{note}");
+                    }
+                    // A write error is dropped: once stderr's reader is gone
+                    // every write fails with EPIPE.
+                    let _ = writeln!(err, "{line}");
+                    writer_pending.fetch_sub(1, Ordering::Release);
+                }
+            })
+            .expect("spawn stderr writer thread");
+        StderrQueue {
+            tx,
+            pending,
+            dropped,
+        }
+    })
+}
+
+/// Write `line` to stderr from a writer thread, so the caller never waits
+/// for stderr's reader: a worker's stderr is a pipe its supervisor drains,
+/// and a supervisor that stops draining it must cost log lines, not
+/// forwarding. When the writer is `STDERR_QUEUE_LINES` behind, the line is
+/// dropped and counted, and the writer reports the count with its next line.
+pub fn stderr_line(line: String) {
+    let q = stderr_queue();
+    q.pending.fetch_add(1, Ordering::Acquire);
+    if q.tx.try_send(line).is_err() {
+        q.pending.fetch_sub(1, Ordering::Release);
+        q.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Wait up to `timeout` for the lines [`stderr_line`] queued to be written,
+/// so a process's last lines are not lost when it exits. Returns whether
+/// every queued line was written.
+pub fn flush_stderr_lines(timeout: std::time::Duration) -> bool {
+    let q = stderr_queue();
+    let start = std::time::Instant::now();
+    while q.pending.load(Ordering::Acquire) > 0 {
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
 }
 
 impl Logger {

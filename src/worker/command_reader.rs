@@ -173,6 +173,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: crate::EgressMode::Republish,
             ttl_policy: crate::TtlPolicy::Decrement,

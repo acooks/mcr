@@ -6,7 +6,6 @@
 # Exclude files from coverage
 exclude-files = [
     "src/main.rs",
-    "experiments/*",
 ]
 
 # Skip problematic tests that cause FD safety violations under tarpaulin instrumentation

@@ -1,0 +1,23 @@
+ 4.65% [kernel.kallsyms] [k] csum_partial_copy_generic
+ 3.08% libc.so.6 [.] __syscall_cancel_arch_start
+ 2.77% [kernel.kallsyms] [k] _copy_to_iter
+ 2.65% [kernel.kallsyms] [k] __pi_memset
+ 2.64% [kernel.kallsyms] [k] ip_finish_output2
+ 2.39% [kernel.kallsyms] [k] fdget
+ 2.33% [kernel.kallsyms] [k] __ip_append_data
+ 2.20% [kernel.kallsyms] [k] _raw_spin_lock_bh
+ 1.97% [kernel.kallsyms] [k] entry_SYSRETQ_unsafe_stack
+ 1.97% [kernel.kallsyms] [k] __ip_make_skb
+ 1.92% [kernel.kallsyms] [k] raw_sendmsg
+ 1.78% [kernel.kallsyms] [k] __rcu_read_unlock
+ 1.59% [kernel.kallsyms] [k] csum_and_copy_from_user
+ 1.52% [kernel.kallsyms] [k] __rcu_read_lock
+ 1.47% mcrd-old [.] <multicast_relay::worker::unified_loop::UnifiedDataPlane>::send_targets
+ 1.43% [kernel.kallsyms] [k] __kmalloc_node_track_caller_noprof
+ 1.20% [kernel.kallsyms] [k] __raw_spin_lock_irqsave
+ 1.18% [kernel.kallsyms] [k] __sys_sendto
+ 1.11% mcrd-old [.] <multicast_relay::worker::unified_loop::UnifiedDataPlane>::process_received_packet
+ 1.11% [kernel.kallsyms] [k] dst_release
+ 1.08% mcrd-old [.] <hashbrown::raw::RawTable<((u32, core::net::socket_addr::SocketAddr, u8, core::net::ip_addr::Ipv4Addr, u8), (std::os::fd::owned::OwnedFd, i32))>>::find::<hashbrown::map::equivalent_key<(u32, core::net::socket_addr::SocketAddr, u8, core::net::ip_addr::Ipv4Addr, u8), (u32, core::net::socket_addr::SocketAddr, u8, core::net::ip_addr::Ipv4Addr, u8), (std::os::fd::owned::OwnedFd, i32)>::{closure#0}>
+ 1.03% [kernel.kallsyms] [k] __alloc_skb
+ 1.02% mcrd-old [.] <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write

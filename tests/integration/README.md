@@ -1,210 +1,177 @@
 # Integration Tests
 
-This directory contains integration tests for the multicast relay that test the full system in isolated network namespaces.
-
-## Structure
-
-```text
-integration/
-├── common/              # Shared test utilities
-│   ├── mod.rs          # Module exports
-│   ├── mcr.rs          # McrInstance wrapper for managing MCR processes
-│   ├── network.rs      # Network namespace and veth pair management
-│   └── stats.rs        # Stats parsing from log files
-├── test_basic.rs       # Basic forwarding tests (10, 1000 packets)
-├── test_scaling.rs     # Scaling tests (1k, 10k, 1M packets)
-├── test_topologies.rs  # Multi-hop and fanout topologies (2-hop, 3-hop, 1:3 fanout)
-└── README.md           # This file
-```
+The integration tests start the release binaries and examine their behaviour, usually in a new network namespace.
+Cargo builds one test binary, `integration`, from `tests/integration.rs` and the modules in this directory.
 
 ## Requirements
 
-**These tests require root privileges** because they create network namespaces and veth interfaces.
+- Root. Each test calls `require_root!()`, which panics without root, so the test fails.
+- The release binaries in `target/release/`. Build them as your own user.
+- One test thread (`--test-threads=1`).
 
-## Running Tests
+## Run the tests
 
-### Step 1: Build as regular user (important!)
-
-```bash
-cargo build --release --bins
-cargo test --test integration --no-run
-```
-
-This ensures:
-
-- All binaries are owned by your user, not root
-- No permission issues with cargo cache/target directory
-- Tests are compiled but not run yet
-
-### Step 2: Run tests with sudo
+Run all integration tests. The recipe builds as your user and calls `sudo` for the test binary.
 
 ```bash
-# Run all network integration tests
-sudo -E cargo test --test integration test_basic -- --ignored --test-threads=1
-sudo -E cargo test --test integration test_scaling -- --ignored --test-threads=1
-sudo -E cargo test --test integration test_topologies -- --ignored --test-threads=1
-
-# Run a specific test
-sudo -E cargo test --test integration test_minimal_10_packets -- --ignored --test-threads=1
-
-# Run with verbose output
-sudo -E cargo test --test integration test_basic -- --ignored --test-threads=1 --nocapture
+just test-integration
 ```
 
-**Note:** The `-E` flag preserves your environment variables, ensuring cargo uses the correct toolchain.
+Run some of the tests. Give a filter to the test binary.
 
-**If you run without sudo:**
-Tests will gracefully skip with a message explaining they need root privileges.
+```bash
+just build-release
+cargo test --test integration --no-run --release
+sudo -E target/release/deps/integration-<hash> --test-threads=1 --nocapture test_basic
+```
 
-### Why `--test-threads=1`?
+`cargo test --no-run` prints the path of the test binary.
 
-Network namespace tests must run serially because:
+## Test modules
 
-- They modify global network state
-- Parallel namespace creation can cause resource conflicts
-- Test isolation is critical
+The list agrees with the `mod` lines in `tests/integration.rs`.
 
-### Why `--ignored`?
+| Module | Subject |
+| ------ | ------- |
+| `cli` | `mcrd supervisor` and `mcrd worker` start. |
+| `log_level_control` | Log level commands through the control socket. |
+| `worker_cpu` | Only a `pinning` entry in the configuration file pins a worker to a core. |
+| `subscribe` | An open event subscription does not block the control socket. |
+| `partial_checksum` | A copy has a complete checksum when the sender uses checksum offload. |
+| `malformed_ipv4` | A wrong IPv4 total length does not stop the worker. |
+| `decap_paths` | Which wrapped datagrams a decap rule unwraps. |
+| `sync_ack` | The supervisor reads each `SyncRules` reply, so the reply socket of the worker does not fill. |
+| `rule_management` | Rule add and remove from the control socket to the workers, also during traffic. |
+| `rule_lookup` | (S,G) and (*,G) rules on one input: one rule applies to each packet. |
+| `test_basic` | Relay on one veth pair: packet counts, drop counters, worker statistics, capture filter. |
+| `test_scaling` | Relay of 1000, 10000 and 1000000 packets. |
+| `test_topologies` | Chains of two and three instances, 1:3 fan-out, 3:1 convergence, Forward mode source address and TTL. |
+| `multi_interface` | Workers for each input interface, rule names, removal of a rule by name. |
+| `layerless_capture` | Capture on an interface without a link-layer header (`ARPHRD_NONE`, a TUN interface). |
+| `cli_functional` | `mcrctl` commands with a supervisor that runs. |
+| `supervisor_resilience` | Worker restart after a kill. Recovery after an interface is deleted, made again, renamed or set down. |
+| `supervisor_death` | The workers exit when the supervisor dies. |
+| `control_socket_responsiveness` | The control socket answers during worker restarts. |
+| `protocol_igmp` | IGMP reports, leaves and the querier. |
+| `protocol_pim` | PIM-SM neighbors, static RP and configuration through the control socket. |
+| `protocol_msdp` | MSDP peers, SA cache and configuration through the control socket. |
+| `protocol_cli` | Protocols that `mcrctl` enables without a configuration file. |
+| `topology` | Two or more instances: PIM Hello exchange, IGMP querier election, MSDP TCP session. |
 
-Network tests are marked `#[ignore]` because:
+## Helper code
 
-- They require root privileges
-- They're slower than unit tests
-- They shouldn't run in normal `cargo test`
+The directory `common/` holds the code that the tests share.
 
-## Test Utilities
+| File | Content |
+| ---- | ------- |
+| `mod.rs` | `require_root!()`, `binary_path()`, `is_process_running()`. |
+| `mcr.rs` | `McrInstance`: starts and stops one `mcrd` supervisor. |
+| `network.rs` | `NetworkNamespace` and `VethPair`. |
+| `stats.rs` | `Stats`: reads the final counters from a log file. |
+| `traffic.rs` | `send_packets()`: sends packets with `mcrgen`. |
+| `packet.rs` | Builds and injects raw frames. `Capture` collects the datagrams that arrive on an interface. |
+| `control_client.rs` | `ControlClient`: sends commands to the control socket. |
 
 ### McrInstance
 
-Manages an MCR process:
-
 ```rust
-let mut mcr = McrInstance::start("veth0p", Some(0))?; // Start on core 0
+let mut mcr = McrInstance::builder().interface("veth0p").core(0).start()?;
 mcr.add_rule("239.1.1.1:5001", vec!["239.2.2.2:5002:lo"])?;
 let stats = mcr.shutdown_and_get_stats()?;
 ```
 
-Features:
+The builder has these options:
 
-- Automatic process cleanup on drop
-- Captures stdout/stderr to log file
-- Waits for control socket to be ready
-- Graceful shutdown with SIGTERM
+| Method | Function |
+| ------ | -------- |
+| `interface(name)` | Gives `--interface` to `mcrd`. `add_rule()` uses it as the input interface. |
+| `config_content(text)` | Writes the text to a temporary file and gives it as `--config`. |
+| `num_workers(n)` | Gives `--num-workers`. The default is 1. |
+| `core(id)` | Starts `mcrd` with `taskset -c id`. |
+| `env(key, value)` | Sets an environment variable for `mcrd`. |
 
-### NetworkNamespace
+`start()` waits a maximum of 5 seconds for the control socket.
+The instance writes the standard output and standard error of `mcrd` to `/tmp/test_mcr_<pid>_<n>.log`.
+`log_path()` returns that path.
+When the instance goes out of scope, it kills `mcrd` and removes the control socket.
 
-Creates an isolated network namespace:
+`shutdown_and_get_stats()` does these steps:
+
+1. It sends `SIGTERM`.
+2. It waits a maximum of 5 seconds for the exit, then kills the process.
+3. It waits 500 ms.
+4. It reads the counters from the log file.
+
+### NetworkNamespace and VethPair
 
 ```rust
 let _ns = NetworkNamespace::enter()?;
 _ns.enable_loopback().await?;
-// All network operations now isolated
-// Namespace destroyed when _ns is dropped
-```
 
-### VethPair
-
-Creates virtual ethernet pairs:
-
-```rust
 let _veth = VethPair::create("veth0", "veth0p")
     .await?
-    .set_addr("veth0", "10.0.0.1/24").await?
-    .set_addr("veth0p", "10.0.0.2/24").await?
-    .up().await?;
+    .set_addr("veth0", "10.0.0.1/24")
+    .await?
+    .set_addr("veth0p", "10.0.0.2/24")
+    .await?
+    .up()
+    .await?;
 ```
 
-Features:
-
-- Fluent builder API
-- Automatic cleanup on drop
-- IP address configuration
-- Link state management
+`NetworkNamespace::enter()` calls `unshare(CLONE_NEWNET)`.
+The kernel removes the namespace and its interfaces when no thread and no process uses it.
 
 ### Stats
 
-Parses statistics from MCR log files:
-
 ```rust
-let stats = Stats::from_log_file("/tmp/mcr.log")?;
-println!("Matched: {}", stats.ingress.matched);
-println!("Sent: {}", stats.egress.sent);
+let stats = Stats::from_log_file(mcr.log_path())?;
+println!("matched: {}", stats.ingress.matched);
+println!("sent: {}", stats.egress.sent);
 ```
 
-Features:
+`Stats` reads the last `[STATS:Ingress FINAL]` line and the last `[STATS:Egress FINAL]` line in the log file.
+A worker writes these lines when it stops.
+If a line is absent, the related counters are 0.
 
-- Prefers `STATS:Ingress FINAL` for accuracy
-- Falls back to last periodic stat if needed
-- Structured data (no string parsing in tests)
+## Write a new test
 
-## Writing New Tests
+1. Add the test function to a module, or add a module and its `mod` line in `tests/integration.rs`.
+2. Call `require_root!()` first in the test function.
+3. Use `#[tokio::test]` if the test calls `async` helper functions.
+4. Do not add `#[ignore]`.
 
-1. **Add test function to appropriate module** (or create new module)
-2. **Mark test as `#[ignore]`** if it requires root
-3. **Use `#[tokio::test]`** for async operations (network setup)
-4. **Follow the pattern:**
+```rust
+#[tokio::test]
+async fn test_my_feature() -> Result<()> {
+    require_root!();
 
-   ```rust
-   #[tokio::test]
-   #[ignore]
-   async fn test_my_feature() -> Result<()> {
-       // Setup namespace
-       let _ns = NetworkNamespace::enter()?;
-       _ns.enable_loopback().await?;
+    let _ns = NetworkNamespace::enter()?;
+    _ns.enable_loopback().await?;
+    let _veth = VethPair::create("veth0", "veth0p")
+        .await?
+        .set_addr("veth0", "10.0.0.1/24")
+        .await?
+        .set_addr("veth0p", "10.0.0.2/24")
+        .await?
+        .up()
+        .await?;
 
-       // Setup network
-       let _veth = VethPair::create(...).await?.set_addr(...).await?.up().await?;
+    let mut mcr = McrInstance::builder().interface("veth0p").start()?;
+    mcr.add_rule("239.1.1.1:5001", vec!["239.2.2.2:5002:lo"])?;
 
-       // Start MCR
-       let mut mcr = McrInstance::start(...)?;
-       mcr.add_rule(...)?;
+    crate::common::traffic::send_packets("10.0.0.1", "239.1.1.1", 5001, 1000)?;
+    std::thread::sleep(std::time::Duration::from_secs(3));
 
-       // Generate traffic
-       send_packets(...)?;
+    let stats = mcr.shutdown_and_get_stats()?;
+    assert!(stats.ingress.matched >= 900);
+    Ok(())
+}
+```
 
-       // Shutdown and validate
-       let stats = mcr.shutdown_and_get_stats()?;
-       assert_eq!(stats.ingress.matched, expected);
+## Debug a failed test
 
-       Ok(())
-   }
-   ```
-
-5. **Add module to `tests/integration.rs`**
-
-## Known Issues
-
-### AF_PACKET on veth interfaces
-
-AF_PACKET sockets see both RX and TX packets on veth interfaces. This means:
-
-- Traffic generator sends 1000 packets
-- MCR ingress receives ~500 (kernel filters out TX)
-- This is expected behavior, not a bug
-
-Tests should validate proportional forwarding, not absolute packet counts.
-
-### Graceful Shutdown Timing
-
-The `McrInstance::shutdown_and_get_stats()` method:
-
-1. Sends SIGTERM
-2. Waits 5 seconds for clean exit
-3. Force kills if still running
-4. Waits 500ms for logs to flush
-
-If tests show missing FINAL stats, increase the flush delay.
-
-## Debugging Failed Tests
-
-1. **Check log files:** Tests write to `/tmp/test_mcr_<pid>.log`
-2. **Verify binaries:** Ensure `cargo build --release --bins` succeeded
-3. **Check permissions:** Tests require root
-4. **Single-threaded:** Always use `--test-threads=1`
-5. **Inspect test output:** Remove `-q` flag for verbose output
-
-## Future Work
-
-- Multi-hop topology tests
-- Performance tests (high packet rates)
-- Failure injection tests
+1. Read the log file `/tmp/test_mcr_<pid>_<n>.log`.
+2. Make sure that `target/release/` holds current binaries. Run `just build-release`.
+3. Make sure that the test runs as root with `--test-threads=1`.
+4. Add `--nocapture` to see the output of the test.
+5. If the final counters are 0, look for the `FINAL` lines in the log file. A worker that did not stop cleanly does not write them.

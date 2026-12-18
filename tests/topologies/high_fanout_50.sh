@@ -6,9 +6,7 @@
 #
 # This test validates:
 # - High fanout ratio (1 input → 50 outputs)
-# - VecDeque-based send queue performance under amplification
-# - Buffer pool performance with 50x traffic multiplication
-# - Egress queue management with many destinations
+# - Sending 50 copies of every packet
 #
 # Network isolation: Runs in isolated network namespace (unshare --net)
 #
@@ -49,11 +47,6 @@ set -euo pipefail
 
 # Source common functions
 source $SCRIPT_DIR/common.sh
-
-# Buffer pool sizing for 50x amplification scenario
-export MCR_BUFFER_POOL_SMALL=8000
-export MCR_BUFFER_POOL_STANDARD=4000
-export MCR_BUFFER_POOL_JUMBO=1600
 
 # Set up cleanup trap
 trap 'graceful_cleanup_unshare mcr_PID' EXIT
@@ -134,8 +127,8 @@ validate_stat /tmp/mcr_fanout.log 'STATS:Ingress' 'matched' $((PACKET_COUNT * 60
 # Using 60% of expected total to match ingress threshold
 validate_stat /tmp/mcr_fanout.log 'STATS:Egress' 'sent' $((PACKET_COUNT * FANOUT * 60 / 100)) 'MCR egress TX (${FANOUT}x amplification)' || VALIDATION_PASSED=1
 
-# Validate no buffer exhaustion
-validate_stat_max /tmp/mcr_fanout.log 'STATS:Ingress' 'buf_exhaust' 100 'Buffer exhaustion count' || VALIDATION_PASSED=1
+# Validate no oversize drops
+validate_stat_max /tmp/mcr_fanout.log 'STATS:Ingress' 'oversize' 0 'Oversize drop count' || VALIDATION_PASSED=1
 
 log_section 'Test Complete'
 

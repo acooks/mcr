@@ -14,6 +14,14 @@ use tokio::net::UnixStream;
 
 use crate::logging::{Facility, Logger};
 
+// AF_PACKET fanout / auxdata socket constants. bionic's libc omits these, so
+// define them from the stable linux/if_packet.h UAPI values (identical on glibc).
+const PACKET_FANOUT_CPU: u32 = 2;
+const PACKET_FANOUT: libc::c_int = 18;
+const PACKET_FANOUT_FLAG_IGNORE_OUTGOING: u32 = 0x4000;
+const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
+const PACKET_AUXDATA: libc::c_int = 8;
+
 // ============================================================================
 // Interface enumeration using nix::ifaddrs (replaces pnet::datalink)
 // ============================================================================
@@ -150,107 +158,6 @@ pub fn get_interfaces() -> Vec<NetworkInterface> {
 // Socket creation helpers
 // ============================================================================
 
-/// Attach a BPF filter to an AF_PACKET socket that drops outgoing packets.
-///
-/// AF_PACKET sockets bound with `ETH_P_ALL` capture all frames including those sent
-/// by the local host (e.g., forwarded packets sent via `sendto`). When bidirectional
-/// forwarding rules exist, this creates an infinite forwarding loop. This filter
-/// drops `PACKET_OUTGOING` frames in the kernel before they reach userspace.
-///
-/// BPF program (4 instructions):
-/// ```text
-/// LD   pkt_type            ; load skb->pkt_type
-/// JEQ  #PACKET_OUTGOING, drop
-/// RET  #0xFFFF             ; accept
-/// drop: RET #0             ; drop
-/// ```
-fn attach_outgoing_filter(fd: RawFd) -> Result<()> {
-    // Classic BPF instructions
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SockFilter {
-        code: u16,
-        jt: u8,
-        jf: u8,
-        k: u32,
-    }
-
-    #[repr(C)]
-    struct SockFprog {
-        len: u16,
-        filter: *const SockFilter,
-    }
-
-    // BPF instruction constants
-    const BPF_LD: u16 = 0x00;
-    const BPF_W: u16 = 0x00;
-    const BPF_ABS: u16 = 0x20;
-    const BPF_JMP: u16 = 0x05;
-    const BPF_JEQ: u16 = 0x10;
-    const BPF_K: u16 = 0x00;
-    const BPF_RET: u16 = 0x06;
-
-    // SKF_AD_OFF + SKF_AD_PKTTYPE to load skb->pkt_type
-    const SKF_AD_OFF: u32 = 0xFFFFF000;
-    const SKF_AD_PKTTYPE: u32 = 4;
-
-    const PACKET_OUTGOING: u32 = 4;
-
-    let filter: [SockFilter; 4] = [
-        // LD pkt_type
-        SockFilter {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k: SKF_AD_OFF + SKF_AD_PKTTYPE,
-        },
-        // JEQ #PACKET_OUTGOING, 1, 0  (if outgoing, skip 1 to drop; else fall through)
-        SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 1,
-            jf: 0,
-            k: PACKET_OUTGOING,
-        },
-        // RET #0xFFFF (accept)
-        SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: 0xFFFF,
-        },
-        // RET #0 (drop)
-        SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        },
-    ];
-
-    let prog = SockFprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr(),
-    };
-
-    // SAFETY: setsockopt with SO_ATTACH_FILTER is safe when:
-    // - fd is a valid socket (caller's responsibility)
-    // - prog points to a valid sock_fprog with correct len and filter pointer
-    // - The BPF program is well-formed (verified by kernel before attachment)
-    let result = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ATTACH_FILTER,
-            &prog as *const _ as *const libc::c_void,
-            std::mem::size_of::<SockFprog>() as libc::socklen_t,
-        )
-    };
-    check_libc_result(
-        result,
-        "attach BPF outgoing-packet filter (SO_ATTACH_FILTER)",
-    )
-}
-
 /// Create and configure an AF_PACKET socket bound to a specific interface.
 ///
 /// This function creates the socket with CAP_NET_RAW privileges in the supervisor,
@@ -262,12 +169,13 @@ fn attach_outgoing_filter(fd: RawFd) -> Result<()> {
 /// * `logger` - Logger instance for status messages
 ///
 /// # Returns
-/// An owned file descriptor for the configured AF_PACKET socket
+/// An owned file descriptor for the configured AF_PACKET socket, and the
+/// ifindex it is bound to
 pub(crate) fn create_af_packet_socket(
     interface_name: &str,
     fanout_group_id: u16,
     logger: &Logger,
-) -> Result<std::os::fd::OwnedFd> {
+) -> Result<(std::os::fd::OwnedFd, i32)> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     logger.debug(
@@ -282,12 +190,6 @@ pub(crate) fn create_af_packet_socket(
     let recv_socket = Socket::new(Domain::PACKET, Type::RAW, Some(Protocol::from(0x0003)))
         .context("Failed to create AF_PACKET socket")?;
 
-    // Set large receive buffer to prevent drops during traffic bursts.
-    // Default system buffer (~212KB) can only hold ~150 packets at 1400 bytes each.
-    // At 100k pps, that's only 1.5ms of buffering - not enough for io_uring latency.
-    // We request 16MB which gives ~11k packets / ~110ms of burst tolerance.
-    // Note: Actual size may be limited by net.core.rmem_max sysctl.
-    const RECV_BUFFER_SIZE: i32 = 16 * 1024 * 1024; // 16MB
     set_recv_buffer_size(recv_socket.as_raw_fd(), RECV_BUFFER_SIZE, Some(logger));
 
     // Get interface index
@@ -322,9 +224,27 @@ pub(crate) fn create_af_packet_socket(
         }
     }
 
+    // Frames this host sends on the interface, the worker's own copies
+    // among them, are not cloned to the tap at all: its BPF filter would
+    // drop them anyway. A socket in a fanout group gets this from the
+    // group's flag instead (Linux 6.2; older kernels ignore the flag and
+    // clone them as before). Best effort: on failure only the clones stay.
+    let on: libc::c_int = 1;
+    // SAFETY: `on` outlives the call and its size is passed.
+    unsafe {
+        libc::setsockopt(
+            recv_socket.as_raw_fd(),
+            libc::SOL_PACKET,
+            PACKET_IGNORE_OUTGOING,
+            &on as *const _ as *const _,
+            std::mem::size_of::<libc::c_int>() as _,
+        );
+    }
+
     // Configure PACKET_FANOUT if fanout_group_id is non-zero
     if fanout_group_id > 0 {
-        let fanout_arg: u32 = (fanout_group_id as u32) | (libc::PACKET_FANOUT_CPU << 16);
+        let fanout_arg: u32 = (fanout_group_id as u32)
+            | ((PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING) << 16);
 
         // SAFETY: libc::setsockopt is safe when:
         // - The socket fd is valid (guaranteed by socket2::Socket)
@@ -333,7 +253,7 @@ pub(crate) fn create_af_packet_socket(
             if libc::setsockopt(
                 recv_socket.as_raw_fd(),
                 libc::SOL_PACKET,
-                libc::PACKET_FANOUT,
+                PACKET_FANOUT,
                 &fanout_arg as *const _ as *const _,
                 std::mem::size_of::<u32>() as _,
             ) < 0
@@ -354,18 +274,23 @@ pub(crate) fn create_af_packet_socket(
         );
     }
 
-    // Attach BPF filter to drop outgoing packets (prevents forwarding loops)
-    attach_outgoing_filter(recv_socket.as_raw_fd())?;
+    // The tap's BPF filter for a worker with no rules yet: never this host's
+    // own frames (they would loop), only IPv4 multicast. The worker replaces
+    // it on every rule change (see worker::tap_filter).
+    crate::worker::tap_filter::attach(
+        recv_socket.as_raw_fd(),
+        &crate::worker::tap_filter::program(std::iter::empty()),
+    )?;
     logger.debug(
         Facility::Supervisor,
-        &format!("BPF outgoing-packet filter attached for {}", interface_name),
+        &format!("BPF tap filter attached for {}", interface_name),
     );
 
     // Set non-blocking
     recv_socket.set_nonblocking(true)?;
 
     // Convert to OwnedFd
-    Ok(std::os::fd::OwnedFd::from(recv_socket))
+    Ok((std::os::fd::OwnedFd::from(recv_socket), iface_index))
 }
 
 /// Get network interface index by name
@@ -380,6 +305,25 @@ pub(crate) fn get_interface_index(interface_name: &str) -> Result<i32> {
         Ok(index) => Ok(index as i32),
         Err(_) => Err(anyhow::anyhow!("Interface not found: {}", interface_name)),
     }
+}
+
+/// Whether `ifindex` is still the device called `name` in this network
+/// namespace: `name` (its primary name or an altname) resolves to it.
+///
+/// Admin-down keeps the ifindex. When this returns false (the name is gone
+/// or resolves to another index), a socket bound to `ifindex` needs
+/// re-creating. True does not prove the socket is live: a device deleted and
+/// re-created under the same name can get the same ifindex (a device created
+/// in a fresh namespace and moved in keeps its index when it is free), and
+/// every socket bound to the old one is dead for good. A worker settles that
+/// from its own socket, whose `getsockname` ifindex the kernel resets to -1
+/// at NETDEV_UNREGISTER.
+///
+/// The reverse lookup, `if_indextoname(ifindex) == name`, is not used: it
+/// returns only the primary name, so it would call every device the caller
+/// knows by an altname (systemd's enx<MAC> on USB NICs) stale.
+pub(crate) fn ifindex_names(name: &str, ifindex: i32) -> bool {
+    ifindex > 0 && get_interface_index(name).ok() == Some(ifindex)
 }
 
 /// Linux interface flags (from if.h)
@@ -559,6 +503,13 @@ impl InterfaceCache {
         *last_refresh = Instant::now();
     }
 
+    /// Mark the cache stale, so the next lookup refreshes it. Cheaper than
+    /// [`Self::refresh`] for a caller that sees many interface changes at
+    /// once: one refresh serves every change since.
+    pub fn invalidate(&self) {
+        *self.last_refresh.write().unwrap() = Instant::now() - self.ttl * 2;
+    }
+
     /// Get interface index by name (O(1) lookup)
     ///
     /// Automatically refreshes the cache if stale.
@@ -713,11 +664,25 @@ pub(crate) async fn send_fd(sock: &UnixStream, fd: RawFd) -> Result<()> {
     Ok(())
 }
 
+/// An unbound UDP socket whose receive queue is [`RECV_BUFFER_SIZE`],
+/// forced past `net.core.rmem_max`: the worker's decap listener, made while
+/// the worker still holds CAP_NET_ADMIN (before it drops privileges).
+pub(crate) fn decap_listener_socket() -> Result<std::os::fd::OwnedFd> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    set_recv_buffer_size(sock.as_raw_fd(), RECV_BUFFER_SIZE, None);
+    Ok(sock.into())
+}
+
 /// Create a socketpair and send one end to the worker, returning the supervisor's end
 ///
 /// This helper reduces duplication when setting up IPC channels with workers.
 /// Creates a Unix domain socket pair with CLOEXEC and NONBLOCK flags, then
-/// sends the worker's end via file descriptor passing.
+/// sends the worker's end via file descriptor passing. The local copy of the
+/// worker's end is closed on return, sent or not, so the worker holds the
+/// only reference to it.
 pub(crate) async fn create_and_send_socketpair(supervisor_sock: &UnixStream) -> Result<UnixStream> {
     let (supervisor_fd, worker_fd) = socketpair(
         AddressFamily::Unix,
@@ -726,7 +691,8 @@ pub(crate) async fn create_and_send_socketpair(supervisor_sock: &UnixStream) -> 
         SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
     )?;
 
-    send_fd(supervisor_sock, worker_fd.into_raw_fd()).await?;
+    send_fd(supervisor_sock, worker_fd.as_raw_fd()).await?;
+    drop(worker_fd);
 
     Ok(UnixStream::from_std(unsafe {
         std::os::unix::net::UnixStream::from_raw_fd(supervisor_fd.into_raw_fd())
@@ -942,7 +908,7 @@ pub fn set_packet_auxdata(fd: RawFd) -> Result<()> {
         libc::setsockopt(
             fd,
             libc::SOL_PACKET,
-            libc::PACKET_AUXDATA,
+            PACKET_AUXDATA,
             &enabled as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -978,7 +944,25 @@ pub fn join_multicast_group(
     check_libc_result(result, &format!("join multicast group {}", group))
 }
 
+/// Receive queue for each socket a worker reads: the capture socket and
+/// the decap listener. The queue covers the time the worker is off its CPU,
+/// and no more: under overload a fuller queue only adds standing delay
+/// (queue / drain rate). 1 MB, doubled by the kernel to 2 MB, holds about
+/// 900 packets of 1300 bytes (each charged ~2304 bytes): 9 ms at 1 Gbit/s
+/// line rate (~100k pps), and ~1 ms of standing delay on a worker that
+/// drains 0.9M pps from the capture socket. The decap listener's drain rate
+/// is not measured; full, its queue delays a datagram by queue / drain
+/// (about 100 ms at the ~9k pps seen end to end on a 2-vCPU guest). The
+/// ~212 KB default lost up to 9% at 100k pps on a loaded host. SO_RCVBUF alone is clamped to net.core.rmem_max, which is
+/// ~212 KB before Linux 6.18, so set_recv_buffer_size forces it past the
+/// sysctl where the caller may.
+pub const RECV_BUFFER_SIZE: i32 = 1024 * 1024;
+
 /// Set receive buffer size on a socket
+///
+/// Tries SO_RCVBUFFORCE first: it ignores net.core.rmem_max but needs
+/// CAP_NET_ADMIN, and without that it falls back to SO_RCVBUF, which the
+/// kernel clamps to rmem_max.
 ///
 /// Returns the actual buffer size set by the kernel (may be different from requested).
 /// Logs a warning if the requested size couldn't be set.
@@ -987,15 +971,19 @@ pub fn set_recv_buffer_size(
     requested_size: i32,
     logger: Option<&crate::logging::Logger>,
 ) -> i32 {
-    let result = unsafe {
+    let set = |option| unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
+            option,
             &requested_size as *const _ as *const libc::c_void,
             std::mem::size_of::<i32>() as libc::socklen_t,
         )
     };
+    let mut result = set(libc::SO_RCVBUFFORCE);
+    if result < 0 {
+        result = set(libc::SO_RCVBUF);
+    }
 
     if result < 0 {
         if let Some(log) = logger {
@@ -1118,6 +1106,17 @@ pub fn bind_to_device(fd: RawFd, interface_name: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    /// Loopback is registered first in every network namespace, so it is
+    /// ifindex 1 (the kernel's LOOPBACK_IFINDEX) wherever the test runs.
+    #[test]
+    fn ifindex_names_matches_only_the_live_name_index_pair() {
+        assert!(ifindex_names("lo", 1));
+        assert!(!ifindex_names("lo", 0));
+        assert!(!ifindex_names("lo", -1));
+        assert!(!ifindex_names("lo", i32::MAX));
+        assert!(!ifindex_names("mcr-no-such0", 1));
+    }
 
     // ========================================================================
     // SocketFlags tests
@@ -1255,6 +1254,22 @@ mod tests {
         let actual = set_recv_buffer_size(fd.as_raw_fd(), 1024 * 1024, None);
         // Should return a non-zero value (kernel may adjust the size)
         assert!(actual > 0, "Expected positive buffer size, got {}", actual);
+    }
+
+    /// socket(7): SO_RCVBUFFORCE lets a CAP_NET_ADMIN caller go past
+    /// net.core.rmem_max, and the kernel doubles the value it stores.
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN (run with: cargo test -- --ignored)"]
+    fn a_privileged_recv_buffer_is_sized_past_rmem_max() {
+        let rmem_max: i32 = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let requested = rmem_max + 1024 * 1024;
+        let fd = create_ioctl_socket().unwrap();
+        let actual = set_recv_buffer_size(fd.as_raw_fd(), requested, None);
+        assert_eq!(actual, 2 * requested);
     }
 
     #[test]
@@ -1641,22 +1656,5 @@ mod tests {
         let cache = InterfaceCache::default();
         assert!(!cache.is_empty());
         assert_eq!(cache.ttl(), DEFAULT_INTERFACE_CACHE_TTL);
-    }
-
-    #[test]
-    #[ignore = "requires CAP_NET_RAW (run with: cargo test -- --ignored)"]
-    fn test_attach_outgoing_filter() {
-        let fd = create_packet_socket(
-            libc::SOCK_RAW,
-            libc::ETH_P_ALL as u16,
-            SocketFlags::default(),
-        )
-        .unwrap();
-        let result = attach_outgoing_filter(fd.as_raw_fd());
-        assert!(
-            result.is_ok(),
-            "attach_outgoing_filter failed: {:?}",
-            result.err()
-        );
     }
 }

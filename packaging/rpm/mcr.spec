@@ -1,7 +1,7 @@
 Name:           mcr
 Version:        0.1.0
 Release:        1%{?dist}
-Summary:        High-performance multicast relay daemon
+Summary:        Userspace multicast relay daemon
 
 License:        Apache-2.0 OR MIT
 URL:            https://github.com/acooks/mcr
@@ -15,8 +15,9 @@ Requires:       systemd
 Requires(pre):  shadow-utils
 
 %description
-MCR is a high-performance multicast packet relay that uses io_uring and
-AF_PACKET for zero-copy packet forwarding between network interfaces.
+MCR relays multicast packets between network interfaces. It captures them
+on AF_PACKET sockets, before the kernel's reverse path check, and republishes
+or forwards them on other interfaces.
 
 %prep
 %autosetup

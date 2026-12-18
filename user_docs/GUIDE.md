@@ -1,83 +1,139 @@
 # MCR User Guide
 
-## Prerequisites
+This guide shows how to build MCR, relay a first group, and deploy the supervisor.
+The [Reference Manual](./REFERENCE.md) lists every option, command and configuration field.
 
-Before starting, ensure your system meets the following requirements:
+## Requirements
 
-- **Linux Kernel:** Version 5.6 or newer (5.10+ LTS recommended) is required for `io_uring` support.
-- **Dependencies:** Rust toolchain (if building from source).
-- **Root/Capabilities:** You need `sudo` access or `CAP_NET_RAW` capabilities to run the daemon.
+- Linux kernel 5.6 or later. The workers use `io_uring`.
+- The Rust toolchain, to build from source. `rustup` reads the version from `rust-toolchain.toml`.
+- Root, or the capabilities in [Deployment](#deployment).
 
-## Quick Start
+## First Run
 
-### 1. Build
+These steps run MCR as root.
+The supervisor is the parent `mcrd` process, and it starts the workers.
 
-```bash
-cargo build --release
-```
+1. Build the binaries.
 
-### 2. Start the Daemon
+   ```bash
+   cargo build --release
+   ```
 
-```bash
-sudo ./target/release/mcrd supervisor
-```
+2. Start the supervisor.
 
-### 3. Add a Forwarding Rule
+   ```bash
+   sudo ./target/release/mcrd supervisor
+   ```
 
-```bash
-./target/release/mcrctl add \
-    --input-interface eth0 \
-    --input-group 239.1.1.1 \
-    --input-port 5000 \
-    --outputs 239.2.2.2:6000:eth1
-```
+3. In a second terminal, add a rule.
 
-### 4. Verify
+   ```bash
+   sudo ./target/release/mcrctl add \
+       --input-interface eth0 \
+       --input-group 239.1.1.1 \
+       --input-port 5000 \
+       --outputs 239.2.2.2:6000:eth1
+   ```
 
-```bash
-./target/release/mcrctl list       # See active rules
-./target/release/mcrctl stats      # See forwarding statistics
-```
+   This rule relays group `239.1.1.1`, UDP port 5000, from `eth0` to group `239.2.2.2`, port 6000, on `eth1`.
+   Each output has the form `group:port:interface`.
+
+4. Make sure that the rule is active.
+
+   ```bash
+   sudo ./target/release/mcrctl list
+   sudo ./target/release/mcrctl stats
+   ```
+
+   `list` shows the rules.
+   `stats` shows the packet and byte counts of each flow that has relayed a packet.
+
+### Control Socket
+
+`mcrctl` connects to the control socket of the supervisor.
+The default path is `/tmp/mcrd_control.sock` in `mcrd` and in `mcrctl`.
+To use a different path, give `--control-socket-path` to `mcrd supervisor` and `--socket-path` to `mcrctl`.
+
+The supervisor creates the control socket as its own user and does not change the socket's permissions.
+With the usual umask of 022, only that user and root can connect.
+Thus, if the supervisor runs as root, run `mcrctl` as root.
 
 ## Common Operations
 
-### Add a Fan-Out Rule (1-to-many)
+The examples below assume that `mcrctl` and `mcrgen` are in your `PATH`.
+
+### Relay to Many Outputs
+
+Separate the outputs with commas.
+The worker sends one copy of each packet to each output.
 
 ```bash
 mcrctl add --input-interface eth0 --input-group 239.1.1.1 \
     --input-port 5000 --outputs 239.2.2.2:6000:eth1,239.3.3.3:7000:eth2
 ```
 
-### Remove a Rule
+### Name a Rule
+
+Give `--name` to `mcrctl add`.
 
 ```bash
-mcrctl list                        # Find the rule ID
+mcrctl add --name video-feed --input-interface eth0 --input-group 239.1.1.1 \
+    --input-port 5000 --outputs 239.2.2.2:6000:eth1
+```
+
+### Remove a Rule
+
+Remove a rule by its ID or by its name.
+`mcrctl list` shows the ID of each rule.
+
+```bash
 mcrctl remove --rule-id <id>
+mcrctl remove --name video-feed
 ```
 
 ### Check Health
 
 ```bash
-mcrctl ping
-mcrctl list-workers
+mcrctl ping            # Is the supervisor ready?
+mcrctl list-workers    # The worker processes
+mcrctl worker-stats    # Each worker's packet counters
 ```
 
-### Manage Logging
+The [Operational Guide](./OPERATIONAL_GUIDE.md) explains the statistics lines in the log.
+
+### Change the Log Level
 
 ```bash
 mcrctl log-level get
 mcrctl log-level set --global debug
 ```
 
-## Tunneling and VPNs
+### Keep the Rules in a File
 
-Because MCR uses standard kernel sockets for egress, it is fully compatible with Layer 3 VPNs like **WireGuard**, **OpenVPN**, and **Tailscale**.
+The supervisor loads rules from a JSON5 file when you start it with `--config`.
+`mcrctl config save --file <path>` writes the running rules to a file.
+The [Reference Manual](./REFERENCE.md) gives the file format.
 
-**How it works:**
-MCR "republishes" the multicast payload as a unicast UDP packet destined for the VPN endpoint. The Linux kernel handles the encryption and routing through the tunnel interface.
+### Send Test Packets
 
-**Example: Multicast over WireGuard**
-Relay a multicast stream from a physical LAN (`eth0`) to a remote peer (`10.100.0.2`) over a WireGuard interface (`wg0`).
+`mcrgen` sends UDP packets to a group.
+`--interface` takes the IP address of the local interface, not its name.
+
+```bash
+mcrgen --interface 10.0.0.1 --group 239.1.1.1 --port 5000 --rate 10000 --size 1400
+```
+
+For a throughput check, see the [Quick Performance Test](./QUICK_TEST.md).
+
+## Tunnels and VPNs
+
+In Republish mode, a worker sends each copy on a UDP socket, and the kernel routes it.
+Thus an output can be a Layer 3 VPN interface, for example WireGuard or OpenVPN.
+
+To send a group into a tunnel, use the unicast address of the remote peer as the output address.
+The kernel encrypts the packet and sends it through the tunnel interface.
+This example relays a group from `eth0` to the peer `10.100.0.2` through the WireGuard interface `wg0`:
 
 ```bash
 mcrctl add \
@@ -87,91 +143,135 @@ mcrctl add \
     --outputs 10.100.0.2:6000:wg0
 ```
 
-## Deployment Options
+## Deployment
 
-Choose the deployment method that best fits your environment.
+There are three methods to run the supervisor.
+The [Security Model](./SECURITY.md) explains the privileges.
 
-### 1. Production (Recommended): Systemd Service
+### systemd Service
 
-For production deployments, use the provided systemd service. This method handles permissions automatically, starts MCR at boot, and restarts it on failure.
+Use this method for production.
+The service in `packaging/systemd/` runs the supervisor as the user `mcr` with ambient capabilities.
+systemd starts the service at boot and restarts it after a failure.
 
-```bash
-# Install the service files
-sudo cp packaging/systemd/mcrd.service /etc/systemd/system/
-sudo cp packaging/systemd/mcrd.sysusers /usr/lib/sysusers.d/mcrd.conf
-sudo cp packaging/systemd/mcrd.tmpfiles /usr/lib/tmpfiles.d/mcrd.conf
+The service runs this command:
 
-# Create the 'mcr' user and runtime directories
-sudo systemd-sysusers
-sudo systemd-tmpfiles --create
-
-# Enable and start
-sudo systemctl enable --now mcrd
+```text
+/usr/bin/mcrd supervisor --config /etc/mcr/rules.json5 --control-socket-path /run/mcr/mcrd.sock
 ```
 
-The service runs as the unprivileged `mcr` user with ambient capabilities (`CAP_NET_RAW`), ensuring secure operation without requiring root or file-level capabilities.
+The configuration file must exist, or the supervisor does not start.
+The example file in step 1 contains no active rules.
 
-### 2. Manual / Development: Running without Root
+1. Install the binaries and a configuration file.
 
-If you are developing or running manually but want to maintain security, you can run MCR as a standard user by granting the binary specific capabilities.
+   ```bash
+   sudo install -m 755 target/release/mcrd target/release/mcrctl target/release/mcrgen /usr/bin/
+   sudo install -D -m 644 examples/config.json5 /etc/mcr/rules.json5
+   ```
 
-**Required capabilities:**
+2. Install the service files.
 
-- `CAP_NET_RAW`: Create `AF_PACKET` sockets for packet capture.
-- `CAP_SETUID` / `CAP_SETGID`: Drop worker privileges (only needed if starting as root).
+   ```bash
+   sudo cp packaging/systemd/mcrd.service /etc/systemd/system/
+   sudo cp packaging/systemd/mcrd.sysusers /usr/lib/sysusers.d/mcrd.conf
+   sudo cp packaging/systemd/mcrd.tmpfiles /usr/lib/tmpfiles.d/mcrd.conf
+   ```
 
-**One-time setup (requires root):**
+3. Create the user `mcr` and the directories `/run/mcr` and `/var/lib/mcr`.
 
-```bash
-# Grant capabilities to the binary
-sudo setcap 'cap_net_raw,cap_setuid,cap_setgid=eip' /usr/local/bin/mcrd
+   ```bash
+   sudo systemd-sysusers
+   sudo systemd-tmpfiles --create
+   ```
 
-# Verify
-getcap /usr/local/bin/mcrd
-```
+4. Enable and start the service.
 
-**Running:**
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now mcrd
+   ```
 
-```bash
-# Start the supervisor (no sudo needed)
-mcrd supervisor --config /etc/mcr/rules.json5
-```
+5. Connect `mcrctl` to the control socket of the service.
 
-### 3. Quick Test: Running as Root
+   ```bash
+   sudo mcrctl --socket-path /run/mcr/mcrd.sock list
+   ```
 
-For initial testing or in trusted, ephemeral environments (like containers), you can run MCR directly as root.
+To read the log, use `journalctl -u mcrd -f`.
+
+### File Capabilities
+
+Use this method to run `mcrd` by hand as a user that is not root.
+The supervisor needs three capabilities:
+
+- `CAP_NET_RAW` lets the supervisor open `AF_PACKET` sockets and raw sockets.
+- `CAP_SETUID` and `CAP_SETGID` let each worker change to the user `nobody`.
+
+1. Set the capabilities on the binary. This step needs root.
+
+   ```bash
+   sudo setcap 'cap_net_raw,cap_setuid,cap_setgid=eip' /usr/local/bin/mcrd
+   getcap /usr/local/bin/mcrd
+   ```
+
+2. Start the supervisor without `sudo`.
+
+   ```bash
+   mcrd supervisor --config /etc/mcr/rules.json5
+   ```
+
+Set the capabilities again after each update of the binary.
+In the source tree, `just set-caps` sets them on `target/release/mcrd`.
+
+Without `CAP_NET_ADMIN`, the kernel limits the capture socket's receive queue to `net.core.rmem_max`. MCR requests 1 MB.
+This limit applies to the systemd service too.
+
+### Root
+
+Use this method only for tests, or in a container that you discard after use.
 
 ```bash
 sudo mcrd supervisor --config /etc/mcr/rules.json5
 ```
 
-**⚠️ Warning:** This is not recommended for production as it provides no privilege separation. If the process is compromised, the attacker gains full root access.
+The supervisor keeps all root privileges.
+The workers change to the user `nobody`.
 
-## Testing with mcrgen
+## Known Limits
 
-Generate test traffic:
+MCR relays IPv4 only. IPv6 is not supported.
 
-```bash
-./target/release/mcrgen \
-    --interface 10.0.0.1 \
-    --group 239.1.1.1 \
-    --port 5000 \
-    --rate 10000 \
-    --size 1400
-```
+MCR does not detect a change of an interface's IP address.
+After such a change, restart the supervisor or the affected worker.
 
-**Note:** `--interface` takes an IP address, not an interface name.
+### Interface Changes
 
-## Known Limitations
+MCR recovers from these interface changes without a change to the rules:
 
-- **Rule names via CLI:** When adding rules via `mcrctl add`, the `--name` flag is not supported. Use configuration files to assign human-readable names to rules.
-- **IPv6:** MCR currently only supports IPv4 multicast. IPv6 multicast is not implemented.
-- **Hot interface changes:** If a network interface goes down or changes IP address, MCR does not automatically detect this. Restart the affected worker or the supervisor.
+- Admin-down. No action is necessary. Capture and relay start again when the interface is up.
+- Delete and create again with the same name. The interface gets a new ifindex, and MCR restarts the affected worker on the new interface with its rules.
+
+Examples of the second change are a USB modem that you connect again and a WireGuard interface that you create again.
+The recovery applies to input interfaces and to the outputs of Forward, Republish and Encap rules.
+A rule can name an interface by its primary name or by an altname.
+
+Some packets are lost during the recovery:
+
+- A worker finds a dead egress socket at the first send on that socket.
+- From that send until the new worker starts, every copy to that output is lost.
+- The capture socket restarts with the worker. This causes a short gap in the input.
+
+While the interface is absent, the supervisor tries the restart again after a backoff.
+The backoff starts at 0.25 s and doubles to a maximum of 16 s.
+Thus packets flow again up to one backoff interval after the interface returns.
+That delay is about as long as the absence of the interface, and at most about 16 s.
 
 ## More Information
 
-- **[Reference Manual](./REFERENCE.md)** - Complete command reference and configuration options
-- **[Operational Guide](./OPERATIONAL_GUIDE.md)** - Monitoring statistics
-- **[Troubleshooting Guide](./TROUBLESHOOTING.md)** - Diagnose and fix common issues
-- **[Security Model](./SECURITY.md)** - Privilege separation and capabilities
-- **[Why MCR?](./WHY_USE_MCR.md)** - Problem MCR solves vs alternatives
+- [Reference Manual](./REFERENCE.md): every option, command and configuration field.
+- [Operational Guide](./OPERATIONAL_GUIDE.md): how to read the statistics lines.
+- [Troubleshooting Guide](./TROUBLESHOOTING.md): symptoms, causes and fixes.
+- [Security Model](./SECURITY.md): privileges and capabilities.
+- [Protocol Capabilities](./PROTOCOL_CAPABILITIES.md): IGMP, PIM-SM and MSDP.
+- [Why Use MCR](./WHY_USE_MCR.md): the problem that MCR solves.

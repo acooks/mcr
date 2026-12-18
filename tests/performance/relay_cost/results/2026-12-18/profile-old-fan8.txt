@@ -1,0 +1,21 @@
+ 3.47% mcrd-old [.] <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
+ 3.35% [kernel.kallsyms] [k] __raw_spin_lock_irqsave
+ 3.18% mcrd-old [.] <multicast_relay::worker::unified_loop::UnifiedDataPlane>::process_completions
+ 3.08% [kernel.kallsyms] [k] io_arm_apoll
+ 2.81% [kernel.kallsyms] [k] _raw_spin_lock_bh
+ 2.44% [kernel.kallsyms] [k] csum_partial_copy_generic
+ 1.76% [kernel.kallsyms] [k] __list_del_entry_valid_or_report
+ 1.55% mcrd-old [.] <multicast_relay::worker::unified_loop::UnifiedDataPlane>::submit_send_batch
+ 1.48% [kernel.kallsyms] [k] __pi_memset
+ 1.28% [kernel.kallsyms] [k] __refill_objects_node
+ 1.27% [kernel.kallsyms] [k] tctx_task_work_run
+ 1.25% [kernel.kallsyms] [k] fget
+ 1.22% [kernel.kallsyms] [k] ip_finish_output2
+ 1.19% [kernel.kallsyms] [k] _raw_spin_unlock_irqrestore
+ 1.19% [kernel.kallsyms] [k] _copy_to_iter
+ 1.18% [kernel.kallsyms] [k] __rcu_read_unlock
+ 1.16% [kernel.kallsyms] [k] _raw_spin_lock
+ 1.15% [kernel.kallsyms] [k] __ip_append_data
+ 1.10% [kernel.kallsyms] [k] raw_sendmsg
+ 1.06% [kernel.kallsyms] [k] native_queued_spin_lock_slowpath
+ 1.02% [kernel.kallsyms] [k] datagram_poll_queue

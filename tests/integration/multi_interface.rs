@@ -228,28 +228,6 @@ async fn test_remove_rule_by_name() -> Result<()> {
     Ok(())
 }
 
-/// Test: RemoveRuleByName fails gracefully for non-existent name
-#[tokio::test]
-async fn test_remove_rule_by_name_not_found() -> Result<()> {
-    require_root!();
-
-    let mcr = McrInstance::builder()
-        .num_workers(1)
-        .start_async()
-        .await
-        .context("Failed to start supervisor")?;
-
-    let client = ControlClient::new(mcr.control_socket());
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Try to remove a rule by name that doesn't exist
-    let result = client.remove_rule_by_name("non-existent-rule").await;
-    assert!(result.is_err(), "Should fail for non-existent name");
-
-    Ok(())
-}
-
 /// Test: Config show returns rules with names preserved
 #[tokio::test]
 async fn test_config_preserves_rule_names() -> Result<()> {
@@ -431,6 +409,7 @@ async fn test_dynamic_spawn_for_new_interface() -> Result<()> {
                 interface: "veth1b".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
         )
         .await?;

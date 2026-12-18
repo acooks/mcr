@@ -1,592 +1,314 @@
 # Multicast Relay - Architecture
 
-**Status:** ✅ CURRENT
-**Last Updated:** 2025-12-04
+This document describes how the `mcrd` code works. For operation, see the [user guide](../user_docs/GUIDE.md) and the [reference manual](../user_docs/REFERENCE.md). For measurements, see [PERFORMANCE.md](PERFORMANCE.md).
 
----
+## 1. Overview
 
-This document describes the architecture of the `mcrd` application. It is the definitive, up-to-date guide to the system's design, components, and core technical decisions. As the project evolves, this document is updated to reflect the current state of the implementation.
+MCR relays multicast packets between interfaces in userspace. A worker captures packets at layer 2, before the kernel IP stack sees them. Thus the kernel Reverse Path Forwarding (RPF) check cannot drop a packet from a source that the host has no route to. The worker sends each captured packet again on one or more outputs.
 
-## 1. System Overview
+The design has three aims:
 
-The `mcrd` is a high-performance userspace application designed to address the "unroutable source" problem for multicast traffic. It receives multicast UDP packets, which may originate from unroutable sources, and re-transmits them from a routable local interface.
+1. **Low cost for each packet.** The relay path has few system calls, no copy in userspace and no state that cores share.
+2. **Change at runtime.** An operator adds, removes and monitors rules while MCR runs.
+3. **Testability.** Tests can exercise each module separately.
 
-The architecture is designed around three core principles:
+The code does not assign rules to cores or trace packets for a rule. It does not detect a worker with old rules (see section 5) or a changed interface address.
 
-1. **Peak Performance:** To handle millions of packets per second by minimizing system calls, memory copies, and cross-core cache misses.
-2. **Dynamic Reconfiguration:** To allow for adding, removing, and monitoring forwarding flows at runtime without service interruption.
-3. **Testability:** To structure the code in a way that is modular and verifiable.
+## 2. Design Principles
 
-### Implementation Status
+- **One relay thread, one io_uring.** A worker relays on one thread. It uses its io_uring only to wait for a readable socket, a command or a timer. It reads packets from a receive ring in its memory and sends with direct non-blocking calls.
+- **Kernel mechanisms.** The supervisor and the workers communicate only through pipes and Unix sockets. `PACKET_FANOUT` divides the packets of an interface among its workers.
+- **No copy in userspace.** The kernel writes each received frame one time, into memory that the worker reads. The worker sends every copy from that memory.
+- **Fail fast.** A worker that finds an error it cannot recover from exits with a non-zero status. The supervisor restarts it.
+- **Slow work in the supervisor.** The supervisor runs its tasks, which are less time-critical, on `tokio`.
 
-This document describes both **current implementation** and **target architecture**. Features marked with "(NOT IMPLEMENTED)" or "(PARTIALLY IMPLEMENTED)" represent the designed architecture that is not yet fully operational.
+### Why PACKET_FANOUT_CPU
 
-**✅ Fully Implemented:**
+The workers of one interface share a `PACKET_FANOUT_CPU` group. The number of the CPU that received a frame selects the worker that gets it. This choice gives:
 
-- Multi-process architecture with supervisor and data plane worker processes
-- Unified io_uring-based data plane for packet forwarding
-- JSON-based control protocol (AddRule, RemoveRule, ListRules, ListWorkers)
-- JSON5 configuration file support (`mcrd supervisor --config`)
-- Configuration management via mcrctl (show, load, save, check)
-- Hash-based rule IDs (stable across config reloads)
-- Fire-and-forget command delivery to workers
-- Hash-based ruleset drift detection (manual, via logs)
-- Real-time statistics aggregation (pipe-based IPC from workers to supervisor)
-- Worker process monitoring and restart with rule resynchronization
-- Periodic health checks (250ms with auto-restart + SyncRules)
-- Protocol versioning (PROTOCOL_VERSION, GetVersion command)
-- Data plane worker privilege dropping (AF_PACKET FD passing via SCM_RIGHTS)
-- IGMPv2 querier with group membership tracking (RFC 2236)
-- PIM-SM state machine with neighbor discovery and DR election (RFC 7761 subset)
-- MSDP for inter-domain multicast source discovery (RFC 3618)
-- Multicast RIB merging static rules with protocol-learned routes
-- Per-interface rule filtering for data plane workers
+- **Cache locality:** A worker that runs on the receiving CPU finds the frame in the cache of that CPU.
+- **No locks:** Each worker has its own copy of the rules.
+- **Fault isolation:** A worker that exits stops no other worker. The other workers of its interface receive its frames until its replacement joins. An interface with one worker relays nothing until the supervisor restarts it.
 
-**⚠️ Partially Implemented:**
+The cost is that each worker holds all the rules of its interface. Also, the kernel must spread received packets across CPUs with RSS or RPS (see [WORKERS_AND_CPUS.md](./WORKERS_AND_CPUS.md)). If not, one worker receives all packets.
 
-- Observability via GetStats (functional, aggregates stats from all workers)
+The project did not use these alternatives. One worker for all interfaces uses only one core. A thread pool with a shared queue loses cache locality and adds lock contention. XDP or eBPF is less flexible and harder to debug. DPDK needs dedicated CPUs and bypasses the kernel.
 
-**❌ Not Yet Implemented:**
+## 3. Processes
 
-- Rule hashing to specific CPU cores (all workers receive all rules)
-- Automated drift detection and recovery (Phase 2 - detection complete, recovery pending)
-- Network state reconciliation via Netlink
-- On-demand packet tracing
-
-## 2. Architectural Principles
-
-The current architecture is the result of a significant refactor guided by the following principles:
-
-### 1. Simplicity Through Unification
-
-Use a single, consistent mechanism for asynchronous I/O to reduce complexity and eliminate entire classes of synchronization bugs. The project has standardized on `io_uring` for all performance-critical I/O, and `tokio` for the less-critical supervisor tasks.
-
-### 2. Kernel-Managed State
-
-Let the kernel manage as much state and synchronization as possible. The kernel's event notification mechanisms (e.g., pipes, sockets) are well-tested and highly optimized. This is preferred over custom, error-prone userspace synchronization primitives.
-
-### 3. Zero-Copy Where Possible
-
-Minimize data copying in the fast path. The architecture prefers passing metadata and buffer references between threads and processes over copying entire packets, especially at high packet rates.
-
-### 4. Fail-Fast Error Handling
-
-Worker threads are designed as isolated, restartable processes. They prefer to panic on unrecoverable errors rather than continuing in a potentially corrupt state. The Supervisor process is responsible for monitoring workers and restarting them if they fail.
-
-### 5. Why PACKET_FANOUT_CPU
-
-The per-CPU worker model with `PACKET_FANOUT_CPU` was chosen over alternatives for these reasons:
-
-- **Cache locality:** Packets processed on the same CPU where they arrived stay hot in L1/L2 cache (1-10ns access vs 60ns+ for RAM or cross-CPU coherency).
-- **No synchronization:** Each worker is independent with its own ruleset copy. No locks, no contention, no cache-line ping-pong.
-- **True parallelism:** N CPUs = N× throughput (typically 40-45× speedup on 48 cores).
-- **Fault isolation:** Worker crash affects only that CPU's traffic; supervisor restarts it.
-
-**Trade-offs accepted:**
-
-- Memory overhead: Each worker has full ruleset copy (mitigated by planned rule sharding).
-- RSS/RPS dependency: Requires NIC or kernel packet steering configuration.
-
-**Alternatives considered but rejected:**
-
-- Single worker with io_uring: Simpler but bottlenecked at ~1 Gbps.
-- Thread pool with shared queue: Loses cache locality, adds lock contention.
-- XDP/eBPF: Higher performance but limits flexibility and debuggability.
-- DPDK: Maximum performance but requires dedicated CPUs and kernel bypass.
-
-For the 10-40 Gbps target, PACKET_FANOUT_CPU provides the best balance of performance, simplicity, and maintainability.
-
-## 3. High-Level Design
-
-The system is architected as a multi-process application to ensure robust privilege separation and scalability. It is composed of a single supervisor process that manages multiple data plane worker processes.
-
-```mermaid
-graph TD
-    subgraph User Space
-        A["User/Operator"] --> B{"mcrctl"};
-    end
-
-    subgraph MCR Application
-        B -- JSON over Unix Socket --> C["Supervisor Process"];
-
-        subgraph "Data Plane (Privileged)"
-            C -- Command Dispatch --> D1["Worker 1<br/>Core 0"];
-            C -- Command Dispatch --> D2["Worker 2<br/>Core 1"];
-            C -- Command Dispatch --> DN["Worker N<br/>Core N-1"];
-        end
-    end
-
-    subgraph "Kernel Space / Network"
-        NetIn["Inbound Multicast Traffic"] --> D1;
-        NetIn --> D2;
-        NetIn --> DN;
-
-        D1 --> NetOut["Outbound Multicast Traffic"];
-        D2 --> NetOut;
-        DN --> NetOut;
-    end
-
-    style C fill:#f9f,stroke:#333,stroke-width:2px
-    style D1 fill:#bbf,stroke:#333,stroke-width:2px
-    style D2 fill:#bbf,stroke:#333,stroke-width:2px
-    style DN fill:#bbf,stroke:#333,stroke-width:2px
-```
-
-- **User/Operator:** Interacts with the system via the `mcrctl`.
-- **`mcrctl`:** A command-line tool that sends JSON commands to the supervisor over a Unix socket.
-- **Supervisor Process:** The main process that manages workers, handles configuration commands, and centralizes logging and statistics. It runs with privileges but does not handle high-speed packet forwarding.
-- **Worker Processes:** High-performance data plane processes, each pinned to a specific CPU core. They receive, process, and re-transmit all multicast traffic.
-
-## 4. The Data Plane: A Unified, Hybrid Architecture
-
-The MCR data plane uses a **single-threaded, unified event loop model** with a **hybrid networking architecture**. This hybrid approach combines the power of raw sockets for ingress with the flexibility of standard sockets for egress.
-
-**Implementation:** `run_unified_data_plane()` in `src/worker/data_plane_integrated.rs`
-
-- **Hybrid I/O Strategy (Asymmetrical Pipeline):**
-  - **Ingress (Layer 2 - `AF_PACKET`):** Workers indiscriminately capture multicast traffic using raw `AF_PACKET` sockets. This occurs at Layer 2, effectively "sniffing" the wire before the kernel's IP stack can process the packet. This allows MCR to bypass the kernel's Reverse Path Forwarding (RPF) checks, which would otherwise drop traffic from unroutable sources.
-  - **Egress:** MCR supports two egress modes, configured per-rule via the `egress` field:
-
-    1. **Republish (default):** `SOCK_DGRAM` (UDP) sockets. MCR extracts the payload and sends a _new_ UDP datagram from the relay node's own IP address. The Linux kernel handles Layer 3 routing, Layer 2 encapsulation (ARP/Neighbor Discovery), and IP fragmentation. This mode is compatible with any interface the kernel supports, including **VPNs (WireGuard, OpenVPN)**, **Tun/Tap interfaces**, and **cellular/satellite links**.
-
-    2. **Forward:** `SOCK_RAW` with `IP_HDRINCL`. MCR sends the original IP packet (header and payload) verbatim, preserving the original source IP address. This mode is used for **transit relay**, where an intermediate MCR node must pass traffic through without rewriting the source identity. It is also required for non-UDP IP protocols such as **ESP (IPsec, protocol 50)**, which have no UDP layer and cannot use `SOCK_DGRAM`.
-
-  **When to use Forward mode:** In a chain or ring of MCR nodes where downstream hops use per-source rules (`input_source` filtering), Republish mode breaks because each hop rewrites the source IP to its own address. Forward mode preserves the original sender's identity through the chain, allowing downstream per-source rules to match correctly.
-
-  **Forward mode TTL handling:** Because the original IP header is preserved, TTL must be managed explicitly. The `ttl_policy` field controls this: `decrement` (default) decrements TTL and drops packets at zero (standard router behavior, provides loop protection); `preserve` passes TTL through unchanged; `reset` overrides TTL to a configured value.
-
-  **Trade-offs:** Forward mode bypasses kernel UDP services — there is no kernel-level fragmentation on the egress path, and the relay node's routing table is not consulted for source address selection. Operators must ensure consistent MTU across the forwarding path. Forward mode requires `CAP_NET_RAW` (already required by MCR for `AF_PACKET` ingress).
-
-- **Core Affinity:** The supervisor spawns one data plane worker process per designated CPU core, and this worker process is pinned to that core.
-
-- **Unified `io_uring` Instance:** Each worker process uses a **single `io_uring` instance** to manage all asynchronous I/O operations for both ingress and egress. This provides a unified, highly efficient event queue.
-
-**Event Loop Architecture:**
-
-1. **Ingress (`AF_PACKET`):** The worker submits multiple `Recv` operations to the `io_uring` for its `AF_PACKET` socket.
-2. **Egress (`AF_INET`):** When a received packet is processed and ready to be forwarded, the worker submits one or more `Send` operations to the _same_ `io_uring` instance for the appropriate `AF_INET` egress sockets.
-3. **Unified Completion:** The worker makes a single blocking call (`submit_and_wait()`) that waits for _any_ type of event to complete—a packet being received, a packet having been sent, or a command arriving from the supervisor.
-4. **Processing:** When the loop wakes, it processes all available completion events, frees buffers from sent packets, forwards newly received packets, and then submits new I/O operations to the ring.
-
-### Data Plane Packet Flow
+MCR is one supervisor process and a set of worker processes. Separate processes give privilege separation and let MCR use more than one core.
 
 ```mermaid
 flowchart LR
-    subgraph "Worker Thread (Unified `io_uring`)"
-        NIC[NIC Hardware Filter] --> AF[AF_PACKET Socket];
-        AF --> RECV[Recv Batch];
-        RECV --> PARSE[Parse Headers];
-        PARSE --> LOOKUP{Rule Lookup};
-        LOOKUP -- Match --> MODE{Egress Mode};
-        LOOKUP -- No Match --> DROP([Drop]);
-        MODE -- Republish --> EXTRACT[Extract Payload];
-        MODE -- Forward --> HDRINCL[Preserve IP Header];
-        EXTRACT --> UDP[SOCK_DGRAM];
-        HDRINCL --> RAW[SOCK_RAW / IP_HDRINCL];
-        UDP --> OUT[Output Interface];
-        RAW --> OUT;
-    end
-
-    subgraph "Buffer Pool"
-        BP[Core-Local Buffer Pool]
-    end
-
-    BP -- Allocate --> RECV;
-    UDP -- Free --> BP;
-    RAW -- Free --> BP;
+    CLI["mcrctl"] -- "JSON, control socket" --> SUP["Supervisor (mcrd)"]
+    SUP -- "commands, Unix socket" --> W1["Worker 1"]
+    SUP -- "commands, Unix socket" --> WN["Worker N"]
+    W1 -. "log and stats pipes" .-> SUP
+    WN -. "log and stats pipes" .-> SUP
+    SUP <-.->|"IGMP, PIM, MSDP"| PEERS(["Network peers"])
+    IN(["Input interface"]) -- "PACKET_FANOUT_CPU" --> W1
+    IN -- "PACKET_FANOUT_CPU" --> WN
+    W1 --> OUT(["Output interfaces"])
+    WN --> OUT
 ```
 
-- **Benefits of this Model:**
-  - **No Inter-Thread Communication:** This architecture completely eliminates the need for complex, performance-sapping cross-thread communication mechanisms.
-  - **Simplified Buffer Management:** The buffer pool is owned and accessed by a single thread, removing the need for `Arc<Mutex>` or other synchronization primitives.
-  - **Natural Batching:** The single event loop naturally batches both receive and send operations, maximizing `io_uring`'s efficiency.
+- **`mcrctl`:** A command-line tool. It sends JSON commands to the supervisor through the control socket.
+- **Supervisor:** The parent `mcrd` process. It has privileges and relays no packets. It starts and monitors the workers, opens their capture sockets, handles commands and runs the protocol state machines. It also collects logs and statistics.
+- **Workers:** A worker captures on one interface and relays the packets that match its rules. It runs as `nobody` (see section 9).
 
-- **Filtering and Demultiplexing:**
-  - **Hardware Filtering:** The primary filtering is done by the NIC hardware. For each multicast group we need to receive, a standard `AF_INET` "helper" socket is created solely to trigger the kernel to send an IGMP Join and program the NIC's MAC address filter.
-  - **Userspace Demultiplexing:** The `AF_PACKET` socket receives all relevant multicast frames. The unified event loop inspects the headers of each packet to identify its destination group/port and looks up the corresponding `ForwardingRule` in a hash map.
+## 4. The Data Plane
 
-- **Egress Path and Zero-Copy Fan-Out:** MCR now supports high-performance, multi-output "fan-out." When a packet needs to be forwarded to multiple destinations, the payload of the single received packet is wrapped in a reference-counted pointer (`Arc<[u8]>`). This allows the same memory to be queued for sending on multiple egress sockets without any memory copying, which is critical for scalable performance. This also applies to single-output forwarding, eliminating the previous `memcpy` overhead.
+The entry point is `run_unified_data_plane()` in `src/worker/data_plane_integrated.rs`. The event loop is in `src/worker/unified_loop.rs`. The receive ring is in `src/worker/rx_ring.rs`.
 
-  The application utilizes four distinct egress paths:
-  1. **Control Interface:** Uses `AF_UNIX` sockets for local IPC. MTU is not applicable.
-  2. **IGMP Signaling:** Uses `AF_INET` sockets managed by the Supervisor. MTU is not a practical concern.
-  3. **Republish Data Path:** Uses `AF_INET`/`SOCK_DGRAM` sockets managed by the data plane workers. MCR creates a new UDP datagram from the extracted payload. The kernel handles routing, ARP, and fragmentation.
-  4. **Forward Data Path:** Uses `AF_INET`/`SOCK_RAW` (`IPPROTO_RAW`/`IP_HDRINCL`) sockets managed by the data plane workers. MCR sends the original IP packet verbatim. Used for transit relay (source IP preservation) and non-UDP protocols (ESP). No kernel fragmentation — MTU must be consistent across the path.
+### Workers and Cores
 
-- **Egress Error Handling:** The application will use a "Drop and Count" strategy for transient egress errors. Packets that fail to send due to transient errors will be dropped immediately, with no retry mechanism, to preserve low latency and prevent head-of-line blocking. A new metric, `egress_errors_total`, will be tracked on a per-output-destination basis and exposed via the control interface to provide immediate visibility into egress failures.
+A worker captures on one interface. The supervisor starts the workers of an interface at startup if the configuration file names the interface. If not, it starts them when an added rule first uses the interface as input.
 
-- **No IP Reassembly:** The application will not support IP fragmentation. The data plane will inspect the IP header of every incoming packet to identify fragments. Any packet identified as a fragment (either the first, middle, or last) will be immediately dropped. A new metric, `ip_fragments_dropped_total`, will be tracked on a per-core basis and exposed via the control interface to make the presence of fragmented traffic visible to the operator.
+| Interface | Number of workers | Pinned |
+| --- | --- | --- |
+| Has an entry in the `pinning` section of the configuration file | One for each core in the entry | Yes, to that core |
+| Named in the startup configuration file, without a `pinning` entry | `--num-workers` (default: the number of CPU cores) | No |
+| First named as input by a rule that is added at runtime | One | No |
 
-- **Egress Fragmentation by Kernel:** The application will not implement userspace IP fragmentation. It will always present the complete, reconstructed datagram (UDP payload) to the egress `AF_INET` socket, regardless of size. The application will rely entirely on the Linux kernel's IP stack to perform any necessary fragmentation on the egress path if a packet's size exceeds the egress interface's MTU. The operational documentation will strongly recommend that operators maintain consistent MTU sizes across the data path to avoid performance degradation from fragmentation, and will instruct them to use tools like `netstat` to monitor for kernel-level fragmentation.
+A worker that is not pinned uses its core number only as an identity. The scheduler places it. If MCR pinned such workers to cores counted from 0, the first worker of every interface would use the same core.
 
-### Interface Management
+### Event Loop
 
-- **Explicit Interface Configuration:** The `ForwardingRule` structure includes a mandatory `input_interface` field. The application supports configuring rules across multiple distinct input and output interfaces. Each core-pinned data plane thread is designed to manage `AF_PACKET` sockets for multiple ingress interfaces simultaneously, if required.
+The io_uring of a worker holds only these requests: a single-shot poll on the capture socket and on the decap listener, a `Read` on the command socket, and two `Timeout` requests. One timeout starts the statistics report. The other starts the capture check (see section 8).
 
-- **Nuanced NIC Offloading:** For the application to function correctly, NIC offloading features that coalesce packets must be disabled on all ingress interfaces. Generic Receive Offload (GRO) and Large Receive Offload (LRO) **must be disabled** on all `input_interface`s. These features are fundamentally incompatible with the application's `AF_PACKET` processing model and can cause artificial jumbo frames, leading to unnecessary egress fragmentation. For egress offloads (GSO/TSO), the recommendation depends on the operator's goal: for handling MTU mismatches, it is **recommended to enable** GSO/TSO on the egress interface; for maximum predictability or performance testing, it is **recommended to disable** GSO/TSO. These explicit, nuanced recommendations will be a critical part of the operational documentation.
+Each pass of the loop does these steps:
+
+1. The worker handles all completions. A poll completion marks its socket as readable.
+2. The worker relays one batch of up to 64 frames from each readable socket. It sends all copies of a frame before it reads the next frame.
+3. A socket that still has frames stays marked as readable. The worker arms a new poll only on a socket whose batch came back short.
+4. If a socket is still readable, the worker submits the queued requests without waiting and starts the next pass. If not, it waits.
+
+The wait is the only blocking call. It is one `io_uring_enter` that submits the queued requests and waits for one completion. Where the kernel accepts `IORING_ENTER_NO_IOWAIT`, the worker sets it. Thus the kernel does not count an idle worker as waiting on I/O.
+
+The poll is single-shot by design. A multishot poll stays armed while the worker reads, so under a flood each arrival would wake the worker again. Because each pass handles the completions first, a socket that never empties cannot delay commands or timers.
+
+### Packet Path
+
+```mermaid
+flowchart LR
+    IN(["Input interface"]) --> BPF["BPF filter"]
+    BPF --> RX["Receive ring"]
+    RX --> FRAG{"IPv4 fragment?"}
+    FRAG -- "ESP, a rule matches" --> REASM["ESP reassembly"]
+    FRAG -- "other fragment" --> DROP(["Drop and count"])
+    FRAG -- "no" --> LOOK{"Rule lookup"}
+    REASM -- "datagram complete" --> LOOK
+    LOOK -- "no rule, or no outputs" --> DROP
+    LOOK -- "Republish" --> DGRAM["UDP or raw ESP socket"]
+    LOOK -- "Encap: shim and IP packet" --> DGRAM
+    LOOK -- "Forward" --> PKT["AF_PACKET socket"]
+    DEC(["Decap listener"]) --> UNSHIM["Remove shim"]
+    UNSHIM -- "inner packet" --> LOOK
+    UNSHIM -. "no rule matches" .-> PKT
+    DGRAM --> OUT(["Output interfaces"])
+    PKT --> OUT
+```
+
+### Capture
+
+- **Capture socket:** The supervisor opens one `AF_PACKET` socket for each worker and binds it to the interface with `ETH_P_ALL`. It passes the socket to the worker (see section 9).
+- **Receive ring:** The worker gives the capture socket a `TPACKET_V2` receive ring of 1024 slots of 2048 bytes (2 MB), and maps it. The kernel writes each frame into a slot and gives the slot to the worker at once. The worker relays the frame in place and gives the slot back after its copies are sent.
+- **Ring full:** When no slot is free, the kernel drops the frame. The worker reads the drops with `PACKET_STATISTICS` and counts them in `capture_dropped`.
+- **Oversize frames:** A slot holds a frame of up to 1972 bytes. The kernel truncates a longer frame, and the worker drops it and counts it in `oversize_dropped`. The worker never relays a truncated frame. Generic Receive Offload (GRO) and Large Receive Offload (LRO) make such long frames.
+- **Why not TPACKET_V3:** A `TPACKET_V3` ring gives frames to the worker in blocks. It holds a frame until its block is full or a timer of at least 1 ms expires.
+- **Without a ring:** The worker reads with one non-blocking `recvmmsg` of up to 64 packets into fixed 2048-byte buffers. It does this for the decap listener and for a capture socket that cannot have a ring. It also reads the frames that were queued before the ring was set up. For these reads, the supervisor requests a 1 MB receive queue.
+- **Kernel filter:** A classic BPF filter selects the frames that the kernel gives to the worker (`src/worker/tap_filter.rs`). It accepts only IPv4. It never accepts a frame that the host sent (`PACKET_OUTGOING`), because such a frame would loop. It accepts every multicast destination, so that the worker counts packets for groups without a rule. It accepts a unicast destination only when a rule with outputs names it. For a rule with input group `0.0.0.0`, it accepts the protocol and UDP port of the rule. The worker builds the filter again each time its rules change.
+- **Group membership:** The supervisor does not join the group of a rule on the input interface. The interface must already receive the frames of the group. When an IGMP querier runs on an interface, the supervisor sets `IFF_ALLMULTI` on that interface.
+- **Unfinished checksums:** A local sender with TX checksum offload leaves the L4 checksum for the interface to finish. A veth or tap interface passes such a frame on unfinished. The worker sets `PACKET_VNET_HDR`, so each frame comes after a `virtio_net_hdr`. When that header says so, the worker finishes the checksum before it relays the frame.
+- **Layerless interfaces:** An interface of type `ARPHRD_NONE` gives frames without an Ethernet header. The worker reads the interface type from the bound capture socket and parses the IP header at offset 0.
+
+### Rule Lookup
+
+The worker parses the headers of each frame and looks for a rule in a hash map. The key is source, group, protocol and port. The lookup tries these keys in sequence:
+
+1. The exact group and port.
+2. The exact group and port 0.
+3. Group `0.0.0.0` and the exact port.
+4. Group `0.0.0.0` and port 0.
+
+At each step, a rule for the packet source comes before a rule without a source. An ESP packet has port 0.
+
+The worker counts a packet that is not UDP or ESP in `packets_filtered`. It counts a packet without a rule in `rules_not_matched`. A rule without outputs drops its packets and counts them in `rules_default_dropped`.
+
+### Egress Modes
+
+Each rule has an egress mode in its `egress` field.
+
+| | Republish (default) | Forward |
+| --- | --- | --- |
+| Egress socket | `SOCK_DGRAM` for UDP, a raw protocol 50 socket for ESP | `AF_PACKET`, bound to the output interface |
+| What the worker sends | The UDP payload, or the ESP packet from its ESP header | The original IP packet in a new Ethernet frame |
+| IP header | New, from the kernel. The source is the `source_ip` of the output or an address of the output interface. | The original header. The source address does not change. |
+| TTL | For a multicast destination, the `ttl` of the output or `multicast_ttl` (default 1) | Set by `ttl_policy` |
+| Kernel routing and fragmentation | Yes | No |
+
+**Republish:** The worker connects each egress socket to its destination. It binds the socket to the output interface with `SO_BINDTODEVICE`. The kernel does routing, neighbour resolution and IP fragmentation. Thus Republish works on each interface type that the kernel can send IP on. The copy keeps the TOS byte of the packet. An output with port 0 keeps the destination port of the packet.
+
+**Forward:** The worker builds the Ethernet header and sends the frame on the output interface. The send does not go through kernel routing, fragmentation or XFRM. The destination MAC address comes from the group address (RFC 1112). For a unicast destination, the output must give a `dst_mac`. Without one, the worker does not send the copy and logs a warning.
+
+Forward keeps the address of the original sender. Thus, in a chain of MCR nodes, a rule for one source (`input_source`) matches at every node. Republish changes the source address at each node.
+
+The `ttl_policy` of a Forward rule sets the TTL. `decrement` (default) subtracts 1, which prevents loops. It drops a packet whose TTL is 1 or 0 and counts it in `ttl_expired_dropped`. `preserve` keeps the TTL, and `reset` sets a configured value.
+
+The kernel does not fragment a Forward copy. A frame longer than the output MTU fails to send and counts in `send_errors`.
+
+### Send Path
+
+- **One buffer for all copies:** The worker sends every copy of a packet from the receive slot or buffer. An output that needs its own header builds it on the stack. The worker sends that header in front of the packet with `sendmsg`. This applies to the Ethernet and IP header of Forward and to the shim of Encap.
+- **Drop and count:** Each copy is one non-blocking `send` or `sendmsg`. The worker does not retry a copy that fails to send. This keeps latency low and prevents head-of-line blocking. A full send buffer counts in `egress_full_dropped`. For Forward, a qdisc drop (`ENOBUFS`) also counts there. Other failures count in `send_errors`.
+- **Send buffer:** Each egress socket requests a 212992-byte send buffer. A 64-bit kernel doubles this to 416 KB, about 185 copies of a 1300-byte packet. This is the burst that a slow output absorbs before the worker drops copies.
+- **Socket lookup:** The worker keeps one egress socket for each output interface, destination, TTL, source and protocol. A packet can select part of this key, so the map uses SipHash with a random key. The worker searches a list of up to 16 entries before the map. This list prevents most SipHash calls.
+- **Flow counters:** The flow counter map also uses SipHash. The worker holds the counts of consecutive packets of one flow aside. It adds them to the map when the flow changes or before a report.
+- **Allocation:** The worker allocates its buffers at start. It allocates nothing to relay a packet, with two exceptions. It reassembles a fragmented ESP datagram into a heap buffer. On an Ethernet interface, it copies a decapsulated packet behind a new Ethernet header. For the table limits of a worker, see the [reference manual](../user_docs/REFERENCE.md).
+- **Interface gone:** A send that finds its output interface deleted makes the worker exit (see section 8).
+
+### Fragments
+
+The worker reassembles only ESP fragments, and only when an ESP or Encap rule matches their source and destination (`src/worker/esp_reassembly.rs`). It relays the complete datagram. The table holds a maximum of 64 datagrams, each for a maximum of 2 s. A fragment that overlaps or is not consistent discards its datagram.
+
+ESP is the exception for two reasons. Republish sends ESP from its ESP header, and the kernel writes a new IP header, so the worker cannot relay a fragment as a fragment. Also, a sender with a small path MTU fragments ESP after encryption (RFC 4303 §3.3.5).
+
+The worker drops all other fragments and counts them in `fragments_dropped`. A UDP fragment after the first has no port for a rule to match.
+
+MCR does not fragment packets. In Republish mode, the kernel fragments a datagram that is larger than the MTU of the output interface.
+
+### Encapsulation and Decapsulation
+
+A client adds Encap and Decap rules with the `AddEncapRule` and `AddDecapRule` commands.
+
+**Encap:** An Encap rule matches ESP packets. The worker looks it up separately from the relay rules, so both can apply to one packet. For each output, the worker sends the captured IP packet as the payload of a unicast UDP datagram. An 8-byte shim goes in front of the packet: magic, version, a reserved byte and a 32-bit `vni`. The worker drops a copy that is larger than the MTU of the output interface and counts it in `encap_mtu_dropped`.
+
+**Decap:** A Decap rule names a UDP port. The worker binds a UDP listener to that port on its interface. The listener receives only datagrams addressed to this host. These include datagrams that the kernel delivers after IPsec decryption, which the capture socket does not see. The worker removes the shim and matches the inner packet against its own rules. If no rule matches, it sends the inner packet as a Forward copy on each output of the Decap rule. A datagram with an incorrect shim or inner header counts in `decap_bad_shim`. A listener that fails to bind is logged and does not stop the worker.
 
 ## 5. The Control Interface
 
-The control interface provides runtime configuration and monitoring. The supervisor handles all control operations directly via a Unix domain socket.
+The supervisor listens on the control socket, a Unix socket (default `/tmp/mcrd_control.sock`). It handles each connection in its `tokio` runtime.
 
-- **Centralized in Supervisor:** Control socket handling runs within the supervisor's tokio async runtime.
-- **Communication:** Listens on a Unix Domain Socket for local, secure communication.
-- **Protocol:** Uses a **JSON**-based protocol for commands and responses. This was chosen for ease of debugging, testing, and future interoperability over the negligible performance gains of a binary format for this interface.
-- **Protocol Versioning:** A `PROTOCOL_VERSION` constant is compiled into the application. The `GetVersion` command returns this version for client compatibility checks.
-- **Server-Side Idempotency:** Rule IDs are computed as a hash of the input tuple (interface, group, port), making them stable across config reloads and restarts. The `ListRules` command is the primary mechanism for a client to reconcile its state after a disconnect or timeout.
+- **Protocol:** A client sends one JSON command and receives one JSON response. The `Subscribe` command keeps the connection open and streams protocol events.
+- **Versioning:** `PROTOCOL_VERSION` is a constant in `src/lib.rs`. The `GetVersion` command returns it.
+- **Rule IDs:** When a client gives no rule ID, the supervisor computes one. The ID is a hash of interface, group, port, protocol and, if the rule has one, source. Thus the ID does not change when the configuration loads again or MCR restarts.
 
-### Rule Assignment
+For the commands and their options, see the [reference manual](../user_docs/REFERENCE.md).
 
-- **Rule-to-Core Assignment Strategy (NOT IMPLEMENTED):** _Future work:_ The application is designed to use a hybrid strategy for assigning forwarding rules to data plane cores using a consistent hash of the rule's stable identifiers (e.g., `input_group`, `input_port`). **Current implementation:** All rules are broadcast to all data plane workers. Each worker maintains a complete copy of the ruleset and processes packets for any matching rule. This simplifies implementation but reduces cache locality and limits scalability.
+### Commands to Workers
 
-- **Statistics Aggregation:** Data plane workers push statistics to the supervisor via pipes. The supervisor aggregates stats from all workers and returns them via the `GetStats` command.
+The `master_rules` map in the supervisor is the authoritative set of static rules. The supervisor sends each worker only the rules whose `input_interface` is the interface of that worker. It rejects a rule whose output interface is its input interface, because the copies would loop.
 
-- **Command Dispatch via Unix Sockets (Fire-and-Forget):** Communication from the Supervisor to the data plane worker processes uses a dedicated `UnixStream` socket pair for each worker.
-  - The Supervisor serializes commands (e.g., `AddRule`, `RemoveRule`, `SyncRules`) into a length-prefixed JSON payload and writes them to its end of the socket using its `tokio` runtime.
-  - The worker's `io_uring` runtime polls its end of the socket. When data arrives, a command reader parses the length-prefixed JSON back into a command struct for processing.
-  - This mechanism bridges the supervisor's `tokio`-based async runtime and the worker's `io_uring`-based data plane.
+The supervisor has one Unix stream socket for each worker. It writes each command as a 4-byte length and a JSON payload. The commands are `AddRule`, `RemoveRule`, `SyncRules`, `Shutdown`, `Ping` and `SetLogLevel`. The worker reads the socket through its io_uring.
 
-  **Reliability Characteristics:**
-  - **Fire-and-Forget Delivery:** The supervisor broadcasts commands to all workers asynchronously. Send errors are **explicitly ignored** to prioritize supervisor responsiveness over guaranteed delivery.
-  - **No Acknowledgments:** Workers do not send acknowledgments when they receive or process commands.
-  - **No Retries:** Failed sends are not retried. If a worker's socket buffer is full or the worker is unresponsive, the command is silently lost.
-  - **Eventual Consistency:** The system is designed for eventual consistency. The supervisor's `master_rules` HashMap is the authoritative source of truth. Workers may temporarily have stale state due to lost broadcasts.
-  - **Rule Resynchronization:** When workers restart, the supervisor sends a `SyncRules` command with the complete ruleset. Periodic health checks (every 250ms) detect dead workers and trigger automatic restart with rule resync.
-  - **Drift Detection:** Hash-based drift detection enables manual detection of workers with stale rulesets by comparing hash values in log output. Each component (supervisor, workers) logs a hash of its ruleset when rules change.
+The supervisor does not wait for a worker to apply `AddRule` or `RemoveRule`. The worker does not answer these commands. The supervisor ignores a send error, so that it stays responsive. Thus a worker can have old rules for a time.
 
-## 6. Protocol Subsystem (IGMP, PIM-SM, and MSDP)
+`SyncRules` replaces all the rules of a worker. The worker answers with its rule count and a hash of the rules. The supervisor waits a maximum of 5 s for the answer. It sends `SyncRules` when a worker starts, when a configuration loads, and after a protocol event (see section 6). It also sends `SyncRules` to every worker each 300 s (`MCR_PERIODIC_SYNC_SECS`).
 
-MCR includes optional support for multicast routing protocols, transforming it from a pure static relay into a multicast router capable of learning routes dynamically.
+**Drift detection:** The supervisor and each worker log a hash of their rules when the rules change (`Ruleset updated: hash=...`). The worker logs it at debug level. An operator compares the hashes to find a worker with old rules. The supervisor hashes all rules in `master_rules`. A worker hashes only its own rules, without Encap rules. Thus the hashes match only when all rules have one input interface and there are no Encap or protocol-learned rules.
 
-### Design Principles
+## 6. Protocol Subsystem
 
-- **State Machines in Supervisor:** IGMP and PIM state machines run in the supervisor process, not workers. This centralizes protocol state (neighbor tables, group membership, routing entries) while keeping workers as stateless relay engines.
-- **Raw Sockets for Protocol Packets:** The supervisor uses raw IP sockets (protocol 2 for IGMP, protocol 103 for PIM) to send and receive control plane packets.
-- **Unified Multicast RIB:** A `MulticastRib` abstraction merges static rules (from config/CLI) with protocol-learned routes (from IGMP/PIM). This ensures both coexist with union semantics.
+MCR can learn routes from IGMP, PIM-SM and MSDP, in addition to its static rules. For the protocol functions, timers, configuration and commands, see [Protocol Capabilities](../user_docs/PROTOCOL_CAPABILITIES.md).
 
-### Architecture
+- **State machines in the supervisor:** The protocol state is in one process. The workers hold only rules.
+- **Sockets:** The supervisor sends IGMP on a raw IP socket (protocol 2) and receives it on an `AF_PACKET` socket. PIM uses a raw IP socket (protocol 103). MSDP uses TCP port 639.
+- **Multicast RIB:** `MulticastRib` (`src/mroute.rs`) holds the PIM routes and the IGMP membership. It compiles them into rules.
+- **Timing:** The supervisor processes protocol events each 100 ms. After a change, it compiles the rules again and sends `SyncRules` to the workers.
 
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                      Supervisor                              │
-│  ┌─────────────┐  ┌─────────────┐  ┌──────────────────────┐ │
-│  │ IGMP FSM    │  │ PIM-SM FSM  │  │ Multicast RIB        │ │
-│  │ (per-iface) │  │ (global)    │  │ (*,G) and (S,G)      │ │
-│  └──────┬──────┘  └──────┬──────┘  └──────────┬───────────┘ │
-│         │                │                    │              │
-│         └────────────────┴────────────────────┘              │
-│                          │                                   │
-│              ┌───────────▼───────────┐                       │
-│              │  Forwarding Rules     │                       │
-│              │  (per-interface sync) │                       │
-│              └───────────────────────┘                       │
-└──────────────────────────┬──────────────────────────────────┘
-                           │ IPC (RelayCommand::SyncRules)
-         ┌─────────────────┼─────────────────┐
-         ▼                 ▼                 ▼
-    ┌─────────┐       ┌─────────┐       ┌─────────┐
-    │ Worker 0│       │ Worker 1│       │ Worker N│
-    │ (relay) │       │ (relay) │       │ (relay) │
-    └─────────┘       └─────────┘       └─────────┘
+```mermaid
+flowchart LR
+    STATIC["mcrctl, configuration file"] --> MR["master_rules"]
+    IGMP["IGMP querier"] -- "group members" --> RIB["MulticastRib"]
+    PIM["PIM-SM"] -- "(*,G) and (S,G) routes" --> RIB
+    MSDP["MSDP"] -- "SA for a group with members" --> RIB
+    RIB -- "rules" --> MERGE["Static and protocol rules"]
+    MR --> MERGE
+    MERGE -- "SyncRules after a protocol event" --> W["Workers"]
+    MR -- "AddRule, RemoveRule, other SyncRules" --> W
 ```
 
-### IGMP Querier (RFC 2236)
+A PIM route makes a rule only when it has an upstream interface and one or more outputs. The upstream interface is the input of the rule. The outputs are the downstream interfaces of the route and the interfaces with IGMP members of the group. IGMP membership without a PIM route makes no rule. An (S,G) route from an MSDP SA has no upstream interface, so it makes no rule.
 
-When configured, MCR acts as an IGMPv2 querier on specified interfaces:
+Static rules and protocol-learned rules stay separate. After a protocol event, the supervisor sends each worker the static rules and the protocol-learned rules. It omits a protocol-learned rule that has the ID of a static rule. All other `SyncRules` commands contain only `master_rules`. Such a command removes the protocol-learned rules from a worker until the next protocol event.
 
-- **Querier Election:** Lower IP address wins. MCR tracks other queriers and yields if a lower-IP querier is detected.
-- **Group Membership Tracking:** Maintains per-interface group membership with RFC-compliant timers.
-- **Timer Defaults:** Query interval 125s, query response interval 10s, robustness 2.
+## 7. Statistics, Logging and Monitoring
 
-### PIM-SM (RFC 7761 Subset)
+MCR does not move load away from a saturated core. It makes the load visible, and the operator decides. Standard tools (`top`, `htop`) show the CPU use of each worker. A worker that cannot keep up shows a rising `capture_dropped`.
 
-MCR implements a subset of PIM Sparse Mode for dynamic multicast routing:
+### Statistics
 
-- **Neighbor Discovery:** Sends periodic Hello messages (30s interval) and maintains neighbor table.
-- **DR Election:** Highest priority wins, then highest IP as tiebreaker.
-- **(*,G) Shared Trees:** Tracks shared tree state with upstream/downstream interfaces.
-- **(S,G) Shortest-Path Trees:** Tracks source-specific tree state for SPT switchover.
-- **Static RP Only:** RP address is statically configured; BSR/Auto-RP not implemented.
+Statistics must not slow the relay path. The worker takes no locks, does not block when it reports, and does not allocate for each packet. It pushes reports to the supervisor and does not answer queries.
 
-### Rule Merging (Union Semantics)
+- **Flow counters:** A worker counts packets and bytes for each flow. The key is source, group, protocol and port. The table holds a maximum of 100000 flows. When it is full, the worker removes the flow with the fewest packets.
+- **Report:** Each interval (default 10 s, `MCR_STATS_INTERVAL_MS`), the worker writes one JSON `WorkerReport` line to its stats pipe. The report has the flow statistics, with rates, and the worker counters.
+- **Timer:** A `Timeout` on the io_uring starts the report. The worker arms it only while its counters changed since the last report. Thus a worker that becomes idle still sends its last counters.
+- **Pipe:** The stats pipe is non-blocking. When the pipe does not accept a report, the worker keeps it and replaces it with the next one. It counts such reports in `stats_pipe_errors`. The counters are cumulative, so a replaced report loses no counts.
+- **Log lines:** With each report, the worker also logs `[STATS]` lines (see the [Operational Guide](../user_docs/OPERATIONAL_GUIDE.md)).
+- **Supervisor:** The supervisor keeps the latest report of each worker. `GetStats` sums the flow counters and rates across workers. `GetWorkerStats` returns the counters of each worker.
 
-Static rules and protocol-learned routes are merged using union semantics:
+### Logging
 
-| Scenario | Resolution |
-|----------|------------|
-| Static rule + IGMP membership | Union: Static outputs + IGMP-joined interfaces |
-| Static rule + PIM (*,G) | Union: Static outputs + PIM downstream interfaces |
-| PIM (*,G) + (S,G) | (S,G) is more specific for that source |
+A worker writes its log lines to standard error, which is a pipe to the supervisor. A second thread in the worker writes the lines from a bounded queue. When the queue is full, the worker drops the line and counts it, so logging never blocks the relay. The supervisor reads the pipes asynchronously and prints the lines to its standard error.
 
-### Configuration
+For the logging design, see the [Logging Design Document](../design/LOGGING_DESIGN.md).
 
-Protocol support is configured in JSON5:
+## 8. Reliability
 
-```json5
-{
-  rules: [...],  // Static forwarding rules
-
-  pim: {
-    enabled: true,
-    router_id: "10.0.0.1",
-    interfaces: [
-      { name: "eth0", dr_priority: 100 }
-    ],
-    static_rp: [
-      { group: "239.0.0.0/8", rp: "10.0.0.1" }
-    ],
-    rp_address: "10.0.0.1"  // We are the RP
-  },
-
-  igmp: {
-    querier_interfaces: ["eth0", "eth1"],
-    query_interval: 125,
-    robustness: 2
-  }
-}
-```
-
-### CLI Commands
-
-```bash
-mcrctl pim neighbors           # Show PIM neighbor table
-mcrctl igmp groups             # Show IGMP group membership
-mcrctl mroute                  # Show multicast routing table
-```
-
-### MSDP (RFC 3618)
-
-MCR implements Multicast Source Discovery Protocol for inter-domain multicast source discovery between PIM-SM domains.
-
-#### Purpose
-
-MSDP enables receivers in one PIM domain to learn about active sources in other domains:
-
-- **Source-Active (SA) Messages:** Announce (source, group) pairs to MSDP peers
-- **Anycast-RP Support:** Multiple RPs sharing the same IP can synchronize via mesh groups
-- **Inter-domain Multicast:** Sources in one domain can reach receivers in another
-
-#### Architecture
-
-```text
-┌─────────────────────────────────────────────────────────────────┐
-│                         Supervisor                               │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐              │
-│  │ IGMP FSM    │  │ PIM-SM FSM  │  │ MSDP FSM    │              │
-│  │ (per-iface) │  │ (global)    │  │ (global)    │              │
-│  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘              │
-│         │                │                │                      │
-│         └────────────────┴────────────────┘                      │
-│                          │                                       │
-│  ┌───────────────────────┼───────────────────────┐              │
-│  │ Raw Sockets           │  TCP Connections      │              │
-│  │ (IGMP/PIM)            │  (MSDP port 639)      │              │
-│  └───────────────────────┴───────────────────────┘              │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-#### Key Features
-
-- **Peer Connections:** TCP connections on port 639 with keepalive/hold timers
-- **Collision Resolution:** Higher IP address initiates connection (RFC 3618)
-- **SA Cache:** Stores learned and local source-active entries with expiry
-- **Mesh Groups:** Peers in the same mesh group don't flood SAs to each other
-- **PIM Integration:** New sources trigger SA origination; learned SAs create (S,G) routes
-
-#### Integration Flow
-
-1. **PIM → MSDP:** When PIM receives a Register message for a new source, MSDP is notified
-2. **MSDP Flooding:** SA is flooded to all active peers (respecting mesh group rules)
-3. **MSDP → PIM:** When SA is learned for a group with IGMP receivers, an (S,G) route is created
-
-#### Configuration
-
-```json5
-{
-  msdp: {
-    enabled: true,
-    local_address: "10.0.0.1",
-    keepalive_interval: 60,
-    hold_time: 75,
-    peers: [
-      {
-        address: "10.0.0.2",
-        description: "Remote RP",
-        mesh_group: "anycast-rp"
-      },
-      {
-        address: "10.0.0.3",
-        description: "Backup RP",
-        mesh_group: "anycast-rp"
-      }
-    ]
-  }
-}
-```
-
-#### CLI Commands
-
-```bash
-mcrctl msdp peers              # Show MSDP peer table
-mcrctl msdp sa-cache           # Show SA cache entries
-mcrctl msdp add-peer           # Add a peer dynamically
-mcrctl msdp remove-peer        # Remove a peer
-mcrctl msdp clear-sa-cache     # Clear SA cache
-```
-
-#### Timer Reference (RFC 3618)
-
-| Timer | Default | Purpose |
-|-------|---------|---------|
-| ConnectRetry | 30s | Retry interval after connection failure |
-| Keepalive | 60s | Send keepalive if no other message sent |
-| Hold | 75s | Peer considered dead if no message received |
-| SA Cache | 60s | SA entry expiry (refreshed on receipt) |
-
-## 7. Monitoring and Hotspot Strategy
-
-- **Hotspot Management (Observe, Don't Act):** The initial design will not implement an automatic hotspot mitigation strategy. Instead, it will rely on a robust, **core-aware monitoring system** to make any potential single-core saturation observable to the operator.
-
-  **Current Status:**
-  - **Statistics Collection:** Data plane workers push per-flow statistics (packets/bytes relayed, packets/bits per second) to the supervisor via pipes.
-  - **Aggregation:** The supervisor aggregates statistics from all workers, summing counters and rates for flows handled by multiple workers (via PACKET_FANOUT_CPU).
-  - **Manual monitoring:** Operators can use standard tools (`top`, `htop`) to observe per-core CPU usage.
-
-- **Custom Observability via Control Interface:** The application provides observability through its control interface, compensating for the lack of visibility from standard networking tools like `netstat`.
-
-  **Available Commands:**
-  - **ListRules:** Returns the complete forwarding table from the supervisor's authoritative `master_rules`.
-  - **ListWorkers:** Returns information about all spawned worker processes (PID, type, core assignment).
-  - **GetStats:** Returns aggregated statistics from all data plane workers (packets/bytes relayed, rates per flow).
-  - **GetVersion:** Returns the protocol version for client compatibility checks.
-
-- **On-Demand Packet Tracing (NOT IMPLEMENTED):** _Future work:_ The application will implement a low-impact, on-demand packet tracing capability. Tracing will be configurable on a per-rule basis via control interface commands (`EnableTrace`, `DisableTrace`, `GetTrace`) and disabled by default. Each data plane worker will maintain a pre-allocated, in-memory ring buffer to store key diagnostic events for packets matching an enabled rule. The `GetTrace` command will retrieve these events, providing a detailed, chronological log of a packet's lifecycle or the reason for its drop.
-
-## 8. Logging Architecture
-
-Worker processes do not log directly to files. Instead, a simple and robust pipe-based mechanism decouples the high-performance workers from slower I/O by centralizing logging in the supervisor. Workers emit logs as a fast "fire-and-forget" operation into a pipe, and the supervisor asynchronously reads from these pipes, aggregates the messages, and prints them to its standard output.
-
-For a comprehensive guide to the logging system, including the high-performance cross-process design for the data plane, API usage, and monitoring techniques, see the detailed **[Logging Design Document](../design/LOGGING_DESIGN.md)**.
-
-## 9. Statistics Reporting Architecture
-
-### Design Principles for Data Plane Stats
-
-The statistics reporting system must respect critical fast path constraints to maintain high-performance packet forwarding:
-
-**Fast Path Constraints:**
-
-1. **Minimize System Calls:** The packet processing loop must avoid syscalls where possible. Even amortized periodic syscalls add measurable latency at high packet rates.
-2. **No Locks/Mutexes:** Data plane is single-threaded by design to eliminate synchronization overhead.
-3. **Never Block:** Data plane must continue processing packets without waiting for I/O operations.
-4. **No Dynamic Allocation:** Memory allocation in the fast path causes unpredictable latency.
-5. **Fire-and-Forget Only:** Data plane should push stats asynchronously, never respond to queries.
-
-**Architectural Decision:** Data plane workers **push** statistics periodically to the supervisor via pipes. They do NOT handle request-response IPC (no stats queries). This keeps the data plane event loop simple and focused solely on packet forwarding.
-
-### Current Implementation
-
-**✅ Fully Implemented:**
-
-- Per-flow counters tracked in data plane workers (`flow_counters: HashMap<(Ipv4Addr, u16), FlowCounters>`)
-- Rate calculation (packets_per_second, bits_per_second) using snapshot-based deltas
-- Pipe-based IPC: Workers write stats to dedicated pipes, supervisor reads asynchronously
-- Supervisor aggregates stats from all workers (summing counters and rates for PACKET_FANOUT flows)
-- `GetStats` returns real aggregated data
-
-**Implementation Details:**
-
-1. **Worker → Supervisor:** Stats written to dedicated pipe per worker (JSON-serialized `Vec<FlowStats>`)
-2. **Timing:** Stats pushed at configurable reporting interval (default 10 seconds)
-3. **Non-blocking:** Workers use non-blocking writes; on buffer full, update is dropped
-4. **Aggregation:** Supervisor sums stats across workers for flows distributed via PACKET_FANOUT_CPU
-
-**Performance Characteristics:**
-
-- Stats written during periodic interval (off critical per-packet path)
-- Fire-and-forget: write failures don't block packet processing
-- Overhead: ~1 `write()` syscall per reporting interval per worker
-
-### Fast Path Guarantee
-
-**Critical Constraint:** Stats writes must NEVER block packet processing. Implementation guarantees:
-
-- Non-blocking writes (O_NONBLOCK)
-- Failure handling: drop stats update, continue processing
-- No synchronous I/O in packet processing loop
-- Periodic stats writes only (not per-packet)
-
-## 10. Memory Management
-
-- **Core-Local Buffer Pools:** To avoid the performance penalty of dynamic memory allocation, the application uses a core-local buffer pool strategy. Each core-pinned data plane thread pre-allocates and manages its own independent set of fixed-size memory buffers. These buffers are organized into multiple pools based on common packet sizes (e.g., Small, Standard, Jumbo). Runtime "allocations" are fast, lock-free operations that acquire a buffer from the appropriate pool.
-
-- **Buffer Pool Observability:** The system is designed to handle buffer pool exhaustion by dropping packets rather than falling back to slow, dynamic allocation. To make this manageable, the monitoring system exposes detailed, per-core, per-pool metrics, including the total size of each pool, the current number of buffers in use, and a counter for exhaustion events.
-
-## 11. Reliability and Resilience
-
-- **Supervisor Pattern for Resilience:** The application implements a supervisor pattern. The main supervisor process is responsible for the lifecycle of the data plane worker processes.
-
-  **Current Implementation:**
-  - **Worker Process Monitoring:** The supervisor monitors child worker processes for crashes via 250ms health checks.
-  - **Worker Restart:** The supervisor automatically restarts failed worker processes with exponential backoff.
-  - **Rule Resynchronization:** When a worker restarts, the supervisor automatically sends a `SyncRules` command with the complete ruleset.
-
-- **Worker Drift Detection (IMPLEMENTED):** Hash-based drift detection enables manual identification of workers with stale rulesets:
-  - Each component (supervisor, data plane workers) logs a hash of its ruleset when rules change.
-  - Operators can compare hashes in logs to detect when worker state diverges from supervisor's authoritative `master_rules`.
-  - **Manual process:** No automated comparison or recovery yet.
-
-- **Network State Reconciliation (NOT IMPLEMENTED):** _Future work:_ A high-priority item on the roadmap is to implement idempotent network state reconciliation. The target design is for the supervisor to use a Netlink socket to listen for network state changes (e.g., interfaces going up or down). This would allow it to automatically pause, resume, or re-resolve forwarding rules as network conditions change.
-
-### Supervisor Lifecycle Management
-
-**Current Behavior:**
+### Worker Restart
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Initializing
-    Initializing --> Running: All workers spawned + SyncRules sent
-
+    [*] --> Starting
+    Starting --> Running: workers started, SyncRules sent
     state Running {
-        [*] --> MonitoringWorkers
-        MonitoringWorkers --> WorkerCrashed: Worker panic/exit (250ms health check)
-        WorkerCrashed --> BackoffDelay: failure_count++
-        BackoffDelay --> RespawningWorker: After delay
-        RespawningWorker --> ResyncingRules: Worker restarted
-        ResyncingRules --> MonitoringWorkers: SyncRules sent
+        [*] --> Monitoring
+        Monitoring --> Exited: worker exit found (250 ms check)
+        Monitoring --> Stopping: stale worker found
+        Stopping --> Exited: worker killed
+        Exited --> Backoff: non-zero status
+        Exited --> Respawn: status 0, or stopped
+        Backoff --> Respawn: delay expires
+        Respawn --> Backoff: start fails
+        Respawn --> Monitoring: started, SyncRules sent
     }
-
-    Running --> ShuttingDown: SIGTERM/SIGINT
-    ShuttingDown --> [*]: All workers stopped
+    Running --> ShuttingDown: SIGTERM or SIGINT
+    ShuttingDown --> [*]: workers exited
 ```
 
-- Workers receive full ruleset via `SyncRules` on initial startup
-- Health checks run every 250ms to detect crashed workers
-- Crashed workers are restarted with exponential backoff
-- Restarted workers receive `SyncRules` with complete ruleset
+- **Backoff:** The backoff starts at 250 ms and doubles to a maximum of 16 s. The supervisor restarts a worker that exited with status 0, or that it stopped, without backoff.
+- **Rules after a restart:** The supervisor sends `SyncRules` with the rules from `master_rules` to the new worker.
+- **Supervisor loss:** A worker exits with status 0 when its command socket closes or resets. Thus it learns that the supervisor is gone, also after a SIGKILL. Other errors on the command socket make the worker exit with a non-zero status. Each worker runs in its own process group, so a signal to the supervisor does not reach the workers.
+- **Shutdown:** The supervisor sends `Shutdown` to each worker. It kills workers that still run after 10 s.
 
-## 12. Security and Privilege Model
+### Interface Re-create
 
-### Privilege Separation Architecture
+The sockets of a worker are bound to an interface index (ifindex). The capture socket and Forward sockets are bound directly. Republish and Encap sockets are bound through `SO_BINDTODEVICE`. When an interface is deleted and created again with the same name, it gets a new ifindex, and those sockets are dead. Admin-down keeps the ifindex, and the capture socket receives again when the interface comes up.
 
-**Multi-Process Architecture:**
+A worker with dead sockets is stale. It goes through the usual restart path, and its replacement binds to the new interface. These checks find a stale worker:
 
-The application uses a **multi-process architecture** where components run as separate OS processes:
+- **Capture socket:** When the interface goes down, the kernel reports `ENETDOWN` one time on the capture socket. With a ring, the worker reads it from `SO_ERROR` when a poll finds the ring empty. The worker then checks two things. The interface name must still resolve to the bound ifindex. The `sll_ifindex` that `getsockname` returns must also still be the bound ifindex. If a check fails, the worker exits with a non-zero status. If both pass, the worker does the checks again each second until it receives a frame.
+- **Egress socket:** A send that fails with `ENXIO` (Forward) or `ENODEV` (Republish, Encap) makes the worker exit. An admin-down Forward output returns `ENETDOWN`. On `ENETDOWN`, the worker exits only when the ifindex no longer belongs to the output name.
+- **Supervisor:** The supervisor records the capture ifindex of each worker. A worker is stale when its interface name no longer resolves to that ifindex. The supervisor checks the workers of an interface when a rule for that interface is added. It checks the workers bound to an ifindex on a netlink `RTM_DELLINK` for that ifindex. When the netlink receive queue overruns, it checks every worker. It marks a stale worker as stopping, sends it no more commands, and kills it.
 
-- **Supervisor Process**: Main tokio-based async process that spawns and monitors workers, handles control socket. Runs as root.
-- **Data Plane Workers**: Separate processes, one per CPU core. Run as `nobody` (uid=65534, gid=65534).
+The checks use the ifindex, not the name, because a rule can name an interface by an altname. For the same reason, the worker does not use `if_indextoname`, which returns only the primary name.
 
-Each worker is spawned as a separate OS process with its own PID using `tokio::process::Command`.
+The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns. An egress failure restarts the complete worker, so a re-created output interface also causes a short gap in capture.
 
-**✅ Privilege Separation (Implemented):**
+## 9. Security and Privilege Model
 
-Data plane workers drop all privileges and run as `nobody:nobody` immediately after startup. This is achieved through **AF_PACKET FD passing**:
+The [security document](../user_docs/SECURITY.md) owns the privilege model. This section describes the mechanism in the code.
 
-1. **Supervisor creates sockets**: The supervisor creates fully-configured `AF_PACKET` sockets with `PACKET_FANOUT_CPU` enabled while running as root.
-2. **FD passing via SCM_RIGHTS**: The supervisor passes the socket file descriptor to each worker via Unix domain socket using `SCM_RIGHTS` ancillary data.
-3. **Worker drops privileges**: After receiving the pre-configured socket, each worker drops all privileges to `nobody:nobody` (uid=65534, gid=65534) with no retained capabilities.
-4. **Unprivileged operation**: Workers can continue using the inherited socket FD for packet processing without requiring any privileges.
+The supervisor runs with privileges. It needs `CAP_NET_RAW` to open capture sockets. Its workers need `CAP_SETUID` and `CAP_SETGID` to change user. The supervisor starts each worker with `tokio::process::Command`.
 
-This architecture ensures that any vulnerability in the high-performance data plane code (which processes untrusted network data) cannot lead to root compromise.
+A worker starts in this sequence:
 
-- **DDoS Amplification Risk (Trusted Network & QoS Mitigation):** The risk of DDoS amplification from external, malicious actors is considered mitigated by the operational requirement that the relay's ingress interfaces are connected only to physically secured, trusted network segments. The risk of accidental overload of a unicast destination due to misconfiguration is fully mitigated by the existing advanced QoS design, which allows for the classification and rate-limiting/prioritized dropping of high-bandwidth flows. No additional security-specific mechanisms are required for this threat vector.
+1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, binds it, adds it to the fanout group and attaches the first BPF filter.
+2. **The supervisor passes file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
+3. **The worker opens its decap listener.** A receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, so the worker opens the listener before it drops privileges.
+4. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps `CAP_NET_RAW`, to open Forward and ESP egress sockets, and `CAP_NET_BIND_SERVICE`.
+5. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them.
+
+The worker parses packets from the network, which are not trusted. A fault in that code gives an attacker the rights of `nobody` with those two capabilities, not root.
+
+MCR does not authenticate or rate-limit the packets that it relays. A rule relays every packet that matches it. Connect input interfaces only to trusted networks.

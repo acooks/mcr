@@ -2,7 +2,7 @@
 #
 # Performance Comparison Test: MCR vs. socat (Dual-Bridge Topology)
 #
-# This test implements the dual-bridge topology described in docs/MCR_vs_socat.md
+# This test implements a dual-bridge topology: socat and MCR side by side.
 # to simulate MCR acting as a router between two separate Layer 2 network segments.
 #
 # Topology: Generator (br0) → Relay (veth-mcr0 | veth-mcr1) → Sink (br1)
@@ -15,8 +15,7 @@
 # IMPORTANT NOTE (2025-11-15):
 #   Current socat configuration uses ip-multicast-if=10.0.1.20 to specify egress
 #   interface. Testing shows this does NOT work in the dual-bridge topology - socat
-#   receives packets but fails to forward them (0% delivery). See
-#   docs/experiments/multicast_routing_analysis.md for details. This test may show
+#   receives packets but fails to forward them (0% delivery). This test may show
 #   socat with 100% packet loss, which reflects a real limitation of Layer 4
 #   (UDP socket) approaches in this topology.
 #
@@ -219,13 +218,13 @@ run_mcr_test() {
     echo "[4] Parsing MCR statistics..."
     local ingress_matched=$(grep "STATS:Ingress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'matched=\K[0-9]+' || echo 0)
     local egress_sent=$(grep "STATS:Egress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'sent=\K[0-9]+' || echo 0)
-    local buffer_exhaustion=$(grep "STATS:Ingress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'buf_exhaust=\K[0-9]+' || echo 0)
+    local oversize=$(grep "STATS:Ingress FINAL" "$MCR_LOG" 2>/dev/null | grep -oP 'oversize=\K[0-9]+' || echo 0)
 
     # Write results to file
     cat > "$MCR_RESULTS_FILE" <<EOF
 MCR_INGRESS=$ingress_matched
 MCR_EGRESS=$egress_sent
-MCR_BUF_EXHAUST=$buffer_exhaustion
+MCR_OVERSIZE=$oversize
 EOF
 
     echo "[INFO] MCR test complete: $egress_sent packets forwarded"
@@ -352,7 +351,7 @@ echo ""
 echo "--- MCR Results ---"
 echo "  Ingress Matched: $(printf "%'d" $MCR_INGRESS)"
 echo "  Egress Sent:     $(printf "%'d" $MCR_EGRESS)"
-echo "  Buffer Exhaust:  $(printf "%'d" $MCR_BUF_EXHAUST)"
+echo "  Oversize:        $(printf "%'d" $MCR_OVERSIZE)"
 echo "  Packet Loss:     $(printf "%'d" $mcr_loss) ($mcr_loss_pct%)"
 
 if (( $(echo "$mcr_loss_pct < 1.0" | bc -l) )); then

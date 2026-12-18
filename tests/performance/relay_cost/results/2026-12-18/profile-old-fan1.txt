@@ -1,0 +1,24 @@
+ 6.96% [kernel.kallsyms] [k] __raw_spin_lock_irqsave
+ 4.17% [kernel.kallsyms] [k] _raw_spin_lock_bh
+ 3.94% [kernel.kallsyms] [k] tctx_task_work_run
+ 3.78% [kernel.kallsyms] [k] io_arm_apoll
+ 3.35% [kernel.kallsyms] [k] native_write_msr
+ 2.43% mcrd-old [.] <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
+ 2.30% [kernel.kallsyms] [k] _raw_spin_unlock_irqrestore
+ 1.74% [kernel.kallsyms] [k] avc_has_perm
+ 1.71% [kernel.kallsyms] [k] io_recv
+ 1.68% [kernel.kallsyms] [k] csum_partial_copy_generic
+ 1.67% [kernel.kallsyms] [k] _copy_to_iter
+ 1.57% [kernel.kallsyms] [k] datagram_poll_queue
+ 1.55% [kernel.kallsyms] [k] __update_load_avg_se
+ 1.50% [kernel.kallsyms] [k] __skb_try_recv_datagram
+ 1.47% [kernel.kallsyms] [k] io_poll_task_func
+ 1.40% mcrd-old [.] <multicast_relay::worker::unified_loop::UnifiedDataPlane>::process_completions
+ 1.29% [kernel.kallsyms] [k] security_socket_recvmsg
+ 1.29% [kernel.kallsyms] [k] avc_lookup
+ 1.27% [kernel.kallsyms] [k] __io_arm_poll_handler
+ 1.21% [kernel.kallsyms] [k] _raw_spin_lock
+ 1.14% [kernel.kallsyms] [k] packet_recvmsg
+ 1.09% [kernel.kallsyms] [k] add_wait_queue
+ 1.05% [kernel.kallsyms] [k] try_to_block_task.constprop.0.isra.0
+ 1.01% [kernel.kallsyms] [k] io_recvmsg_prep

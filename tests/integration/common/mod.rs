@@ -35,6 +35,7 @@ macro_rules! require_root {
 pub mod control_client;
 pub mod mcr;
 pub mod network;
+pub mod packet;
 pub mod stats;
 pub mod traffic;
 
@@ -62,4 +63,13 @@ pub fn binary_path(name: &str) -> PathBuf {
     }
 
     path
+}
+
+/// True while the process exists and is not a zombie (/proc/<pid>/stat
+/// state `Z` means dead but not yet reaped).
+pub fn is_process_running(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat.contains(") Z"),
+        Err(_) => false,
+    }
 }

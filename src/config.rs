@@ -372,6 +372,27 @@ impl Config {
             // - Multicast → Unicast (conversion for legacy/cloud systems)
             // - Unicast → Multicast (injection from unicast tunnel)
             // - Unicast → Unicast (general packet forwarding)
+            //
+            // ...but never the 224.0.0.0/24 Local Network Control Block (RFC 5771
+            // §4): link-local protocols use that block and a router must not
+            // forward it off-segment. Guarding it here — the config-load choke point
+            // that startup and `LoadConfig` both pass through — closes the second
+            // install path, so a control-block rule is unrepresentable regardless
+            // of how it arrives (the `AddRule` IPC path is guarded in parallel).
+            if crate::validation::is_local_control_block(rule.input.group) {
+                return Err(ConfigError::NonForwardableGroup {
+                    group: rule.input.group,
+                    context: format!("rule {} input group", idx),
+                });
+            }
+            for output in &rule.outputs {
+                if crate::validation::is_local_control_block(output.group) {
+                    return Err(ConfigError::NonForwardableGroup {
+                        group: output.group,
+                        context: format!("rule {} output group", idx),
+                    });
+                }
+            }
         }
 
         // Validate pinning configuration
@@ -473,6 +494,7 @@ impl ConfigRule {
                     interface: Arc::from(o.interface.as_str()),
                     ttl: o.ttl,
                     source_ip: None, // Static config rules don't specify source_ip
+                    dst_mac: None,
                 })
                 .collect(),
             egress: self.egress,
@@ -521,6 +543,7 @@ impl ConfigRule {
             self.input.group,
             self.input.port,
             protocol,
+            None, // config rules have no source
         )
     }
 }
@@ -798,6 +821,12 @@ pub enum ConfigError {
     InvalidControlPlane {
         reason: String,
     },
+    /// A rule names a group in the 224.0.0.0/24 Local Network Control Block,
+    /// which is never forwardable (RFC 5771 §4).
+    NonForwardableGroup {
+        group: Ipv4Addr,
+        context: String,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -846,6 +875,12 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidControlPlane { reason } => {
                 write!(f, "invalid control plane configuration: {}", reason)
             }
+            ConfigError::NonForwardableGroup { group, context } => write!(
+                f,
+                "{} {} is in the 224.0.0.0/24 Local Network Control Block, which is \
+                 never forwardable (RFC 5771 §4)",
+                context, group
+            ),
         }
     }
 }
@@ -961,6 +996,52 @@ mod tests {
 
         let result = config.validate();
         assert!(matches!(result, Err(ConfigError::DuplicateRule { .. })));
+    }
+
+    #[test]
+    fn test_validate_rejects_control_block_group() {
+        // RFC 5771 §4: a config-loaded rule naming a 224.0.0.0/24 group (input
+        // or output) is rejected at validate() — the startup/LoadConfig choke
+        // point — so the guard can't be bypassed by loading a config.
+        let rule = |in_group: &str, out_group: &str| ConfigRule {
+            name: Some("r".to_string()),
+            input: InputSpec {
+                interface: "eth0".to_string(),
+                group: in_group.parse().unwrap(),
+                port: 5000,
+                protocol: None,
+            },
+            outputs: vec![OutputSpec {
+                group: out_group.parse().unwrap(),
+                port: 5001,
+                interface: "eth1".to_string(),
+                ttl: None,
+            }],
+            egress: EgressMode::Republish,
+            ttl_policy: TtlPolicy::Decrement,
+        };
+        let cfg = |r: ConfigRule| Config {
+            pinning: HashMap::new(),
+            rules: vec![r],
+            pim: None,
+            igmp: None,
+            msdp: None,
+            control_plane: None,
+            multicast_ttl: None,
+        };
+
+        // Control block as input group (OSPF).
+        assert!(matches!(
+            cfg(rule("224.0.0.5", "239.2.2.2")).validate(),
+            Err(ConfigError::NonForwardableGroup { .. })
+        ));
+        // Control block as output group (mDNS).
+        assert!(matches!(
+            cfg(rule("239.1.1.1", "224.0.0.251")).validate(),
+            Err(ConfigError::NonForwardableGroup { .. })
+        ));
+        // Routable 239.x on both sides validates cleanly.
+        assert!(cfg(rule("239.1.1.1", "239.2.2.2")).validate().is_ok());
     }
 
     #[test]
@@ -2426,6 +2507,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,

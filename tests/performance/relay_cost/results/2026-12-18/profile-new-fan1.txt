@@ -1,0 +1,25 @@
+ 10.18% [kernel.kallsyms] [k] _copy_to_iter
+ 3.65% mcrd-new [.] multicast_relay::worker::data_plane_integrated::run_unified_data_plane
+ 2.79% [kernel.kallsyms] [k] native_write_msr
+ 2.57% [kernel.kallsyms] [k] packet_recvmsg
+ 2.48% [kernel.kallsyms] [k] selinux_ip_postroute
+ 2.46% [kernel.kallsyms] [k] __skb_try_recv_from_queue
+ 2.37% [kernel.kallsyms] [k] __pi_memset
+ 2.37% [kernel.kallsyms] [k] ip_finish_output2
+ 2.27% [kernel.kallsyms] [k] csum_partial_copy_generic
+ 2.11% libc.so.6 [.] __internal_syscall_cancel
+ 2.07% [kernel.kallsyms] [k] native_sched_clock
+ 1.96% [kernel.kallsyms] [k] kmem_cache_alloc_noprof
+ 1.94% [kernel.kallsyms] [k] fdget
+ 1.91% [kernel.kallsyms] [k] entry_SYSRETQ_unsafe_stack
+ 1.79% [kernel.kallsyms] [k] __list_del_entry_valid_or_report
+ 1.66% libc.so.6 [.] __syscall_cancel_arch_start
+ 1.62% [kernel.kallsyms] [k] copy_iovec_from_user
+ 1.59% [kernel.kallsyms] [k] _copy_from_user
+ 1.58% [kernel.kallsyms] [k] update_curr
+ 1.50% [kernel.kallsyms] [k] ktime_get
+ 1.40% [kernel.kallsyms] [k] io_req_task_complete
+ 1.39% mcrd-new [.] <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
+ 1.29% libc.so.6 [.] syscall
+ 1.07% [kernel.kallsyms] [k] _raw_spin_lock_irqsave
+ 1.07% [kernel.kallsyms] [k] fput

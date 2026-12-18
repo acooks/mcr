@@ -1,446 +1,201 @@
-# Network Topology Tests
+# Topology Tests
 
-This directory contains end-to-end integration tests that validate the multicast relay application using different network topologies. Each test runs in an **isolated network namespace** to ensure zero host pollution and automatic cleanup.
+Each script in this directory is an end-to-end test of `mcrd`.
+A script makes network namespaces and veth pairs, starts one or more `mcrd` instances, and sends packets with `mcrgen`.
+Then it examines the counters in the `mcrd` logs, or the packets that a receiver gets.
+The header of each script tells what it tests.
+The functions in [common.sh](common.sh) have usage comments.
 
-## Architecture
-
-### Network Namespace Isolation
-
-All tests use `unshare --net` to create an isolated network namespace that is automatically destroyed when the test exits. This provides:
-
-- ✅ **Zero host pollution** - veth interfaces exist only in test namespace
-- ✅ **Automatic cleanup** - namespace destroyed even on crash/SIGTERM
-- ✅ **Safe parallelism** - multiple tests can run concurrently
-- ✅ **No manual cleanup** - no leaked interfaces or namespaces
-
-### Test Structure
-
-Each topology test follows this pattern:
+## Running
 
 ```bash
-#!/bin/bash
-# 1. Build binaries (in host namespace)
-cargo build --release
-
-# 2. Run test in isolated namespace
-unshare --net --mount-proc --map-root-user bash -c '
-    # Source common functions
-    source tests/topologies/common.sh
-
-    # Set up network topology (veth pairs)
-    setup_veth_pair veth0 veth1 10.0.0.1/24 10.0.0.2/24
-
-    # Start MCR instances
-    start_mcr mcr1 veth0 /tmp/mcr1.sock
-
-    # Configure forwarding rules
-    add_rule /tmp/mcr1.sock veth0 239.1.1.1 5001 "239.2.2.2:5002:veth1"
-
-    # Run traffic
-    run_traffic 10.0.0.1 239.1.1.1 5001 1000000 1400 500000
-
-    # Validate results
-    validate_stat /tmp/mcr1.log "STATS:Ingress" "matched" 800000 "Packets matched"
-'
-# Namespace auto-destroyed here
+cargo build --release --bins             # cargo is often not in root's PATH
+sudo -E tests/topologies/chain_3hop.sh   # one script
+just test-topologies                     # all scripts
 ```
 
-## Available Topologies
+The `just` recipes are in [the testing guide](../../developer_docs/TESTING.md).
+They set `MCR_STATS_INTERVAL_MS=100`. Use `sudo -E` to keep such variables.
 
-### 1. Chain (3-hop) - `chain_3hop.sh`
+Run one script at a time.
+The scripts use fixed namespace names and fixed socket and log paths in `/tmp`, so two scripts can collide.
 
-**Status:** ✅ Implemented
+### Requirements
 
-**Topology:**
+- Root. Each script stops if it does not run as root.
+- `ip` and `bridge` from `iproute2`, and `taskset`.
+- `python3` for `msdp_sa`, `multi_downstream`, `payload_integrity`, `pim_join` and `protocol_forward`.
+- `socat` for `igmp_passive`, `pim_join` and `protocol_e2e`.
+- `perf` for `baseline_test.sh --profiling`.
 
-```text
-Traffic Gen → MCR-1 → MCR-2 → MCR-3
+### Variables
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `RELAY_BINARY`, `CONTROL_CLIENT_BINARY`, `TRAFFIC_GENERATOR_BINARY` | `target/release/mcrd`, `mcrctl`, `mcrgen` | The binaries. If one is missing, the script runs `cargo build --release`. |
+| `CI=true` | unset | Lower rates or pass thresholds in `baseline_test`, `chain_3hop` and `tree_fanout`. Fewer packets in `msdp_sa`, `multi_downstream` and `protocol_forward`. |
+| `TIMEOUT_SOCKET_READY` | 30 s | How long to wait for the control socket of an `mcrd`. |
+| `TIMEOUT_BRIDGE_FORWARD` | 10 s | How long to wait for bridge ports to forward. |
+| `TIMEOUT_GRACEFUL_SHUTDOWN` | 2 s | How long cleanup waits after SIGTERM before it uses SIGKILL. |
+
+## Namespaces and cleanup
+
+The scripts use three methods:
+
+| Method | Scripts | Cleanup |
+| --- | --- | --- |
+| `init_test` makes one namespace, `mcr_<script name>`. | `baseline_test`, `dynamic_rules`, `edge_cases`, `fault_tolerance`, `multi_worker`, `payload_integrity`, `tree_converge` | An EXIT trap sends SIGTERM to each `mcrd`, then kills what is left and deletes the namespace. |
+| `unshare --net` runs the test in an unnamed namespace. | `chain_3hop`, `high_fanout_50`, `tree_fanout`, `multi_downstream`, `protocol_forward`, `tunnel_multicast` | The namespace goes when the inner shell exits. Receiver namespaces that a script adds are deleted by its trap. |
+| `init_multi_ns_test` makes one namespace for each `mcrd`. | `msdp_peer`, `msdp_sa`, `pim_join`, `pim_neighbor`, `protocol_e2e` | A trap calls `cleanup_multi_ns`. |
+
+`igmp_passive` makes its namespace, `mcr_igmp_passive`, itself.
+A named namespace stays if the script gets SIGKILL.
+`init_test`, `init_multi_ns_test` and `igmp_passive` delete an old namespace of the same name before they start.
+`pim_join` and `msdp_sa` do not do this for `mcr_pim_recv` and `mcr_msdp_recv`.
+Use `ip netns list` to find a namespace that stays, and `sudo ip netns del <name>` to delete it.
+
+## Topologies
+
+`start_mcr` starts `mcrd supervisor --num-workers 1` on one input interface, pinned to one CPU core.
+The data plane scripts then add rules with `mcrctl add`.
+The protocol scripts give `mcrd` a configuration file instead (`start_mcr_with_config`).
+
+### Single relay
+
+`setup_bridge_topology` connects the generator and `mcrd` through a bridge.
+Each has its own veth pair. All of it is in one namespace.
+
+```mermaid
+flowchart LR
+    gen["mcrgen<br>veth-gen 10.0.0.1"] -->|"239.1.1.1:5001"| br0["br0<br>veth-gen-p, veth-mcr-p"]
+    br0 --> mcrd["mcrd<br>veth-mcr 10.0.0.2"]
+    mcrd -->|"239.2.2.2:5002"| lo["lo"]
 ```
 
-**Tests:**
+Most of these scripts use the groups in the diagram.
+`high_fanout_50` has the same shape without the bridge: one veth pair, `veth0` (10.0.0.1) to `veth0p` (10.0.0.2).
 
-- Serial forwarding through multiple hops
-- Buffer management across hops
-- Stats accuracy at each hop
-- No packet corruption
+### Relay chain
 
-**Usage:**
+`baseline_test` connects two relays through two bridges:
 
-```bash
-sudo tests/topologies/chain_3hop.sh
+```mermaid
+flowchart LR
+    gen["mcrgen<br>veth-gen0 10.0.0.1"] -->|"239.1.1.1:5001"| br0["br0"]
+    br0 --> m1["mcrd 1<br>in: veth-mcr0 10.0.0.2<br>out: veth-mcr1a 10.0.1.1"]
+    m1 -->|"239.2.2.2:5002"| br1["br1"]
+    br1 --> m2["mcrd 2<br>in: veth-mcr1b 10.0.1.2"]
+    m2 -->|"239.9.9.9:5099"| lo["lo"]
 ```
 
-**Expected Outcome:**
+`chain_3hop` has three relays and no bridges.
+The veth pairs are `veth0`/`veth0p`, `veth1a`/`veth1b` and `veth2a`/`veth2b` (10.0.0.0/24, 10.0.1.0/24, 10.0.2.0/24).
+The groups are 239.1.1.1:5001, 239.2.2.2:5002, 239.3.3.3:5003, then 239.9.9.9:5099 on `lo`.
 
-- MCR-1: Receives ~1M packets, forwards most
-- MCR-2: Receives packets from MCR-1, forwards most
-- MCR-3: Receives packets from MCR-2 (terminus)
-- Packet loss expected due to buffer backpressure (by design)
+### Fan-out tree
 
-### 2. Tree (1:N Fanout) - `tree_fanout.sh`
+In `tree_fanout`, one rule on relay 1 has three outputs. Each output goes on its own veth pair to a relay that counts the packets.
 
-**Status:** ✅ Implemented
-
-**Topology:**
-
-```text
-                    ┌→ MCR-2
-Traffic Gen → MCR-1 ┼→ MCR-3
-                    └→ MCR-4
+```mermaid
+flowchart LR
+    gen["mcrgen<br>veth0 10.0.0.1"] -->|"239.1.1.1:5001"| m1["mcrd 1<br>veth0p 10.0.0.2"]
+    m1 -->|"239.2.2.2:5002<br>veth1a to veth1b"| m2["mcrd 2"]
+    m1 -->|"239.3.3.3:5003<br>veth2a to veth2b"| m3["mcrd 3"]
+    m1 -->|"239.4.4.4:5004<br>veth3a to veth3b"| m4["mcrd 4"]
+    m2 & m3 & m4 -->|"239.9.9.9:5099"| lo["lo"]
 ```
 
-**Tests:**
+### Protocol chain
 
-- Head-end replication (1 input → N outputs)
-- Buffer pool under amplification (3x traffic)
-- Per-output stats tracking
-- Egress queue fairness
+`protocol_e2e` puts each `mcrd` in its own namespace.
+The source and the receiver are in the namespace of the nearest `mcrd`.
 
-**Usage:**
-
-```bash
-sudo tests/topologies/tree_fanout.sh
+```mermaid
+flowchart LR
+    subgraph dr1ns [mcr_e2e_dr1]
+        src["source<br>veth_s 10.0.0.1"] --> dr1["mcrd DR1<br>veth_s_p 10.0.0.2"]
+    end
+    subgraph rp1ns [mcr_e2e_rp1]
+        rp1["mcrd RP1"]
+    end
+    subgraph rp2ns [mcr_e2e_rp2]
+        rp2["mcrd RP2"]
+    end
+    subgraph dr2ns [mcr_e2e_dr2]
+        dr2["mcrd DR2<br>veth_r 10.3.0.1"] --> rcv["receiver<br>veth_r_p 10.3.0.2"]
+    end
+    dr1 ---|"10.1.0.2 to 10.1.0.1"| rp1
+    rp1 ---|"MSDP<br>10.5.0.1 to 10.5.0.2"| rp2
+    rp2 ---|"10.2.0.1 to 10.2.0.2"| dr2
 ```
 
-### 3. High Fanout (1:50) - `high_fanout_50.sh`
-
-**Status:** ✅ Implemented
-
-**Topology:**
-
-```text
-Traffic Gen → MCR → 50 outputs (loopback)
-```
-
-**Tests:**
-
-- High fanout ratio (1 input → 50 outputs)
-- VecDeque-based send queue performance under amplification
-- Buffer pool performance with 50x traffic multiplication
-- Egress queue management with many destinations
-
-**Usage:**
-
-```bash
-sudo tests/topologies/high_fanout_50.sh
-```
-
-**Expected Outcome:**
-
-- Matched packets ≈ 10,000 (input)
-- TX packets ≈ 500,000 (50x amplification)
-- Zero buffer exhaustion at 10k pps input rate
-
-### 4. Tree (N:1 Convergence) - `tree_converge.sh`
-
-**Status:** ✅ Implemented
-
-**Topology:**
-
-```text
-Traffic Gen 1 (239.1.1.1) ─┐
-Traffic Gen 2 (239.1.1.2) ─┼→ MCR ─→ Sink
-Traffic Gen 3 (239.1.1.3) ─┘
-```
-
-**Tests:**
-
-- Multiple independent rules on same interface
-- Per-rule packet counting (isolation)
-- Fair handling of concurrent streams
-- No cross-talk between rules
-
-**Usage:**
-
-```bash
-sudo tests/topologies/tree_converge.sh
-```
-
-### 5. Diamond (Multipath) - `diamond.sh`
-
-**Status:** 🔜 Planned
-
-**Topology:**
-
-```text
-               ┌→ MCR-2 ┐
-Traffic Gen → MCR-1      → MCR-4
-               └→ MCR-3 ┘
-```
-
-**Tests:**
-
-- Multiple paths converge at destination
-- No duplicate packets
-- Timing/ordering consistency
-- Independent path failures
-
-### 6. Full Mesh - `mesh.sh`
-
-**Status:** 🔜 Planned
-
-**Topology:**
-
-```text
-Every MCR instance forwards to every other MCR instance
-```
-
-**Tests:**
-
-- Scalability (N² connections)
-- Cross-talk isolation
-- Rule management complexity
-- Resource utilization
-
-### 7. Multi-Worker Mode - `multi_worker.sh`
-
-**Status:** ✅ Implemented
-
-**Topology:**
-
-```text
-Traffic Generator → MCR (2 workers with PACKET_FANOUT) → Sink
-```
-
-**Tests:**
-
-- PACKET_FANOUT kernel packet distribution
-- Multiple workers processing traffic concurrently
-- Combined stats validation
-- No packet duplication
-
-**Usage:**
-
-```bash
-sudo tests/topologies/multi_worker.sh
-```
-
-### 8. Fault Tolerance - `fault_tolerance.sh`
-
-**Status:** ✅ Implemented
-
-**Tests:**
-
-- Graceful shutdown during active traffic
-- SIGTERM signal handling
-- Multiple SIGTERM resilience
-- Final stats persistence on shutdown
-- No zombie processes or resource leaks
-
-**Usage:**
-
-```bash
-sudo tests/topologies/fault_tolerance.sh
-```
-
-### 9. Edge Cases - `edge_cases.sh`
-
-**Status:** ✅ Implemented
-
-**Tests:**
-
-- Minimum packet size (64 bytes)
-- Maximum MTU packet size (1472 bytes)
-- Buffer pool under high load stress
-- Minimum valid UDP packet handling
-
-**Usage:**
-
-```bash
-sudo tests/topologies/edge_cases.sh
-```
-
-### 10. Dynamic Rule Changes - `dynamic_rules.sh`
-
-**Status:** ✅ Implemented
-
-**Tests:**
-
-- Traffic before rule exists (not_matched counter)
-- Adding rules during active traffic
-- Multiple concurrent rules
-- Rule listing and visibility
-
-**Usage:**
-
-```bash
-sudo tests/topologies/dynamic_rules.sh
-```
-
-## Baseline Performance Tests
-
-These tests validate forwarding efficiency at specific packet rates. All baseline
-tests use a unified parameterized script (`baseline_test.sh`).
-
-### baseline_test.sh (Unified Script)
-
-**Status:** ✅ Implemented
-
-Parameterized baseline test supporting any rate/packet count combination.
-
-```bash
-# Quick test at 100k pps (default)
-sudo tests/topologies/baseline_test.sh
-
-# Custom parameters
-sudo tests/topologies/baseline_test.sh --rate 150000 --packets 1000000
-
-# With profiling (requires perf)
-sudo tests/topologies/baseline_test.sh --rate 100000 --packets 6000000 --profiling
-```
-
-### baseline_100k.sh
-
-**Status:** ✅ Implemented
-
-Validates 100% packet forwarding at 100k pps (100k packets, ~1 second).
-
-```bash
-sudo tests/topologies/baseline_100k.sh
-```
-
-### baseline_150k_60s.sh
-
-**Status:** ✅ Implemented
-
-60-second sustained performance test at 150k pps (9M packets). Validates that
-performance is sustainable under load. Runs in CI nightly.
-
-```bash
-sudo tests/topologies/baseline_150k_60s.sh
-```
-
-## Common Functions Library
-
-The `common.sh` library provides reusable functions for all topology tests:
-
-### Network Setup
-
-- `enable_loopback()` - Enable lo interface in namespace
-- `setup_veth_pair <n1> <n2> <ip1> <ip2>` - Create and configure veth pair
-
-### MCR Management
-
-- `start_mcr <name> <iface> <socket> [logfile] [core_id]` - Start MCR instance
-- `wait_for_sockets <sock1> [sock2] ...` - Wait for control sockets
-- `add_rule <socket> <in_if> <in_grp> <in_port> <out_spec>` - Configure rule
-
-### Traffic & Validation
-
-- `run_traffic <ip> <group> <port> <count> <size> <rate>` - Generate traffic
-- `get_stats <logfile>` - Extract final stats
-- `validate_stat <log> <type> <field> <min> <desc>` - Assert stat value
-
-### Monitoring & Cleanup
-
-- `start_log_monitor <name> <logfile>` - Monitor logs in background
-- `graceful_cleanup_unshare <pid_var1> [pid_var2] ...` - Gracefully terminate MCR instances
-
-## Running Tests
-
-### Single Test
-
-```bash
-# Run specific topology test
-sudo tests/topologies/chain_3hop.sh
-```
-
-### All Tests
-
-```bash
-# Run all topology tests sequentially
-for test in tests/topologies/*.sh; do
-    [ "$test" = "tests/topologies/common.sh" ] && continue
-    echo "=== Running $(basename $test) ==="
-    sudo "$test" || exit 1
-done
-```
-
-### With Coverage
-
-```bash
-# Run tests with coverage measurement (future)
-sudo tests/topologies/run_with_coverage.sh
-```
-
-## Requirements
-
-- **Root privileges** - Required for `unshare --net` and `AF_PACKET` sockets
-- **Linux kernel** - Network namespaces (any modern kernel)
-- **ip command** - From `iproute2` package
+The links are the veth pairs `veth_d1r1`/`veth_r1d1`, `veth_r1r2`/`veth_r2r1` and `veth_r2d2`/`veth_d2r2`.
+The other protocol scripts use parts of this chain:
+
+| Script | Chain | Namespaces |
+| --- | --- | --- |
+| `pim_neighbor` | `mcrd` to `mcrd`, 10.1.0.0/24 | `mcr_pim_n1`, `mcr_pim_n2` |
+| `msdp_peer` | `mcrd` to `mcrd`, 10.3.0.0/24 | `mcr_msdp_p1`, `mcr_msdp_p2` |
+| `pim_join` | source, RP, LHR, receiver | `mcr_pim_rp` (with the source), `mcr_pim_lhr`, `mcr_pim_recv` |
+| `msdp_sa` | source, RP1, RP2, receiver | `mcr_msdp_rp1` (with the source), `mcr_msdp_rp2`, `mcr_msdp_recv` |
+| `igmp_passive` | source, `mcrd`, receiver | `mcr_igmp_passive` (all) |
+| `protocol_forward` | source, `mcrd`, receiver | unnamed (source, `mcrd`), `ns_recv_<pid>` |
+| `multi_downstream` | source, `mcrd`, two receivers | unnamed (source, `mcrd`), one for each receiver |
+
+## What each script checks
+
+A script exits 0 when all its checks pass, and 1 when one fails.
+Each percentage is a minimum.
+"Matched" is the `matched` count in the `STATS:Ingress` lines of the `mcrd` log. "Sent" is the `sent` count in `STATS:Egress`.
+
+### Data plane
+
+| Script | Shape | Traffic | Pass conditions |
+| --- | --- | --- | --- |
+| `baseline_test` | Chain, 2 relays | Options below | Each relay matches 80% of the packets (70% above 100k pps, 60% with `CI=true`). Relay 1 sends within 5% of what it matches. |
+| `chain_3hop` | Chain, 3 relays | 500k packets at 250k pps (`CI=true`: 50k at 50k pps) | Relay 1 matches and sends 25% of the packets. Relay 2 matches and sends 20%. Relay 3 matches 20%. |
+| `tree_fanout` | Fan-out 1:3 | 500k packets at 300k pps (`CI=true`: 50k at 50k pps) | Relay 1 matches 10% and sends 3 times its matched count, within 10%. Each leaf matches 8%. |
+| `high_fanout_50` | Single relay, 50 outputs on `lo` | 10k packets at 10k pps | Matched is 60% of 10k. Sent is 60% of 500k. No oversize drops. |
+| `tree_converge` | Single relay, 3 generators (10.0.0.11 to .13), 3 rules | 30k packets at 30k pps from each | The total matched is 80% of 90k. The script does not check each rule. |
+| `multi_worker` | Single relay, `--num-workers 2` | 100k packets at 100k pps | The sum of matched over the workers is 90% of 100k. One worker or more ran. The script only logs the `PACKET_FANOUT` state. |
+| `edge_cases` | Single relay | Four runs, a new `mcrd` for each | 90% matched for 64-byte and 1472-byte packets (10k at 10k pps) and for 46-byte packets (5k at 5k pps). 80% of 100k 1400-byte packets at 150k pps, with no oversize drops. |
+| `dynamic_rules` | Single relay | 10k-packet phases | Traffic before its rule counts in `no_match` (80%). Rules added during the run match 80% of the later traffic. `mcrctl list` shows the rule for 239.1.1.1. |
+| `fault_tolerance` | Single relay | Traffic during shutdown | `mcrd` exits within 20 s of SIGTERM and logs its stats. A second `mcrd` exits within 20 s of three quick SIGTERMs, with no panic in its log. |
+| `payload_integrity` | Single relay, Python receiver on `lo` | 75k packets, about 105 MB, from seed 12345 | The SHA-256 of the received data is equal to that of the sent data. |
+
+`baseline_test.sh` options:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--rate RATE` | 100000 | Packets per second. Environment: `SEND_RATE`. |
+| `--packets COUNT` | 100000 | Packets to send. Environment: `PACKET_COUNT`. |
+| `--profiling` | off | Records a system-wide `perf` profile in `/tmp/mcr.perf.data`. |
+| `PACKET_SIZE` (environment) | 1400 | Bytes in each packet. |
+
+[compare.sh](../performance/relay_cost/compare.sh) runs `baseline_test.sh` of each build that it compares.
+
+### Protocols
+
+| Script | Pass conditions |
+| --- | --- |
+| `pim_neighbor` | Each `mcrd` finds the other as a PIM neighbour. The script only logs DR election and neighbour expiry. |
+| `msdp_peer` | Each peer becomes Active or Established, and stays after a keepalive interval. |
+| `pim_join` | The RP and LHR are PIM neighbours. The LHR finds the IGMP group and makes a route. The receiver gets 80% of the packets. |
+| `msdp_sa` | The MSDP peers become Active and the RPs are PIM neighbours. The receiver gets 80% of the packets. The script only logs the SA cache. |
+| `protocol_e2e` | All PIM neighbours and MSDP peers come up. DR2 finds the IGMP group and makes a route. The script sends traffic but does not check that the receiver gets it. |
+| `igmp_passive` | An IGMP report enables IGMP on `veth_r`, which has no IGMP configuration. A (\*,G) route and a forwarding rule appear. The script only logs the forwarded count. |
+| `protocol_forward` | `mcrd` finds the IGMP group and makes a route without static rules. The receiver gets 80% of the packets. |
+| `multi_downstream` | The second receiver joins a group that has a route already. The route then has both downstream interfaces, and each receiver gets 80% of the packets. |
+| `tunnel_multicast` | `veth` has `IFF_MULTICAST`. `mcrd` warns about the IPIP interface, which has no `IFF_MULTICAST`, and does not stop. |
+
+## CI
+
+[nightly.yml](../../.github/workflows/nightly.yml) runs the data plane scripts except `payload_integrity`.
+It also runs `baseline_test.sh --rate 50000 --packets 3000000`, which takes 60 s.
+GitHub Actions sets `CI=true`.
+[performance.yml](../../.github/workflows/performance.yml) runs `chain_3hop` with `CI=true`.
 
 ## Debugging
 
-### View Logs
-
-Logs persist after test completion in `/tmp/`:
-
-```bash
-tail -f /tmp/mcr1.log
-tail -50 /tmp/mcr1.log | grep STATS
-```
-
-### Run Test Manually
-
-To debug interactively, extract the inner bash script and run it:
-
-```bash
-# Enter isolated namespace
-sudo unshare --net --mount-proc --map-root-user bash
-
-# Inside namespace, set up topology manually
-ip link set lo up
-ip link add veth0 type veth peer name veth1
-# ... etc
-```
-
-### Common Issues
-
-#### "Operation not permitted" creating veth
-
-- Ensure running with `sudo`
-- Check that `unshare` supports `--map-root-user`
-
-#### "Timeout waiting for socket"
-
-- Check `/tmp/mcrN.log` for startup errors
-- Verify binaries are built: `ls -la target/release/mcrd`
-- Ensure loopback is enabled: `ip link set lo up`
-
-#### "No stats found"
-
-- Check MCR instance is running: `ps aux | grep mcrd`
-- Verify traffic generator completed: check its exit code
-- Look for errors in logs: `grep ERROR /tmp/mcr1.log`
-
-## Coverage Contribution
-
-These topology tests provide end-to-end coverage for:
-
-- ✅ **Ingress path** - AF_PACKET receive, parsing, rule lookup
-- ✅ **Egress path** - io_uring send, buffer management
-- ✅ **Buffer pools** - Allocation, exhaustion, reuse
-- ✅ **Stats reporting** - Counters, rates, aggregation
-- ✅ **Multi-instance coordination** - Process isolation
-- ✅ **Head-end replication** - 1:N amplification
-- ✅ **High fanout scenarios** - 1:50 replication (VecDeque send queue)
-- ✅ **Multi-worker mode** - PACKET_FANOUT kernel distribution
-- ✅ **N:1 convergence** - Multiple sources to single destination
-- ✅ **Fault tolerance** - Graceful shutdown, signal handling
-- ✅ **Edge cases** - Min/max packet sizes, buffer stress
-- ✅ **Dynamic rules** - Runtime rule addition and concurrent rules
-
-**Not covered** (blocked by architectural debt):
-
-- ⚠️ Privilege separation (workers run as root - D24)
-- ⚠️ Lazy socket creation (eager creation - D23)
-- ⚠️ Multi-interface per worker (--interface parameter - D21)
-
-## Future Enhancements
-
-- [ ] Coverage measurement integration
-- [x] Performance benchmarking mode (baseline_*_60s.sh tests)
-- [ ] Fault injection (link down, process kill)
-- [x] Long-duration stress tests (60-second profiling tests)
-- [x] CI/CD integration (GitHub Actions workflows added)
-- [ ] Rust-based test harness (as alternative to bash)
+- The `mcrd` logs stay in `/tmp` after the run. Each script names its own, for example `/tmp/mcr1.log`.
+- If a control socket does not come up, `wait_for_sockets` prints the last 20 lines of the log.

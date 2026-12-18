@@ -12,20 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
-use crate::common::{ControlClient, McrInstance, NetworkNamespace, VethPair};
-
-/// Helper to check if a process is running (not a zombie)
-fn is_process_running(pid: u32) -> bool {
-    // Check /proc/{pid}/stat exists and process is not a zombie
-    let stat_path = format!("/proc/{}/stat", pid);
-    if let Ok(stat) = std::fs::read_to_string(&stat_path) {
-        // Second field is state: R=running, S=sleeping, Z=zombie, etc.
-        // A zombie process is dead but waiting to be reaped
-        !stat.contains(") Z")
-    } else {
-        false
-    }
-}
+use crate::common::{is_process_running, ControlClient, McrInstance, NetworkNamespace, VethPair};
 
 /// Helper to forcibly kill a worker process by PID and wait for it to die
 async fn kill_worker(pid: u32) -> Result<()> {
@@ -365,6 +352,7 @@ async fn test_worker_spawns_when_interface_appears() -> Result<()> {
             interface: Arc::from("lo"),
             ttl: None,
             source_ip: None,
+            dst_mac: None,
         }],
         egress: multicast_relay::EgressMode::Republish,
         ttl_policy: multicast_relay::TtlPolicy::Decrement,
@@ -462,5 +450,784 @@ async fn test_worker_spawns_when_interface_appears() -> Result<()> {
     );
 
     println!("[TEST] Late interface worker spawn test PASSED");
+    Ok(())
+}
+
+// ============================================================================
+// Interface re-create and admin-down
+// ============================================================================
+//
+// A DataPlane worker captures on an AF_PACKET socket bound to an ifindex, and
+// its egress sockets are bound to the output's ifindex (Forward) or device
+// (Republish/Encap, SO_BINDTODEVICE). Deleting a device and re-creating it
+// under the same name gives the name a new ifindex; every socket bound to the
+// old one goes dead. These tests drive that on veth pairs and count the
+// packets that reach the far side. Worker status is only used to report the
+// PID; the verdict is the packet count.
+//
+// Expected values do not come from the implementation: before the fix,
+// before workers re-bound on their own, a delete + re-create of the input
+// forwarded 0/50 afterwards (with and without a rule re-add), and 50/50 once
+// the stale worker was killed and respawned by name. Scenario labels: (A)
+// input re-created, (B) the same with a rule re-add, (C) an output
+// re-created, (D) admin-down then admin-up.
+
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::process::Command;
+use std::time::Instant;
+
+const RB_MAGIC: [u8; 4] = [0x7f, 0x4d, 0x0d, 0x79];
+const RB_PEER: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 2);
+/// Unicast ESP endpoint: the rule captures ESP sent to one local address.
+const RB_EP: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 1);
+/// Group for the encap (Republish) rule.
+const RB_GROUP: Ipv4Addr = Ipv4Addr::new(239, 9, 9, 9);
+const RB_ENCAP_SRC: &str = "10.77.0.1/24";
+const RB_ENCAP_DST: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+const RB_ENCAP_PORT: u16 = 45000;
+
+const MAC_SRC: &str = "02:00:00:00:0d:01";
+const MAC_IN0: &str = "02:00:00:00:0d:02";
+const MAC_OUT0: &str = "02:00:00:00:0d:03";
+const MAC_SINK: &str = "02:00:00:00:0d:04";
+const MAC_OUT1: &str = "02:00:00:00:0d:05";
+const MAC_SINK1: &str = "02:00:00:00:0d:06";
+
+/// Wait after a re-create before measuring. The respawn backoff starts at
+/// 250 ms and doubles per failed spawn (worker_manager INITIAL_BACKOFF_MS);
+/// with the device absent for 1 s the first spawn that can succeed starts
+/// at most ~1.5 s after the re-create. 4 s covers that with margin.
+const RB_SETTLE: Duration = Duration::from_secs(4);
+
+fn ip(args: &[&str]) -> Result<()> {
+    let out = Command::new("ip").args(args).output().context("run ip")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "ip {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Create a veth pair with fixed MACs and bring both ends up.
+fn rb_veth(a: &str, a_mac: &str, b: &str, b_mac: &str) -> Result<()> {
+    ip(&[
+        "link", "add", a, "address", a_mac, "type", "veth", "peer", "name", b, "address", b_mac,
+    ])?;
+    ip(&["link", "set", a, "up"])?;
+    ip(&["link", "set", b, "up"])
+}
+
+fn rb_encap_leg() -> Result<()> {
+    rb_veth("out1", MAC_OUT1, "sink1", MAC_SINK1)?;
+    ip(&["addr", "add", RB_ENCAP_SRC, "dev", "out1"])?;
+    ip(&[
+        "neigh",
+        "replace",
+        &RB_ENCAP_DST.to_string(),
+        "lladdr",
+        MAC_SINK1,
+        "dev",
+        "out1",
+        "nud",
+        "permanent",
+    ])
+}
+
+fn mac(s: &str) -> [u8; 6] {
+    let mut m = [0u8; 6];
+    for (i, part) in s.split(':').enumerate() {
+        m[i] = u8::from_str_radix(part, 16).unwrap();
+    }
+    m
+}
+
+fn ifindex(name: &str) -> Result<i32> {
+    let c = std::ffi::CString::new(name)?;
+    let i = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    if i == 0 {
+        anyhow::bail!("no interface {}", name);
+    }
+    Ok(i as i32)
+}
+
+/// AF_PACKET socket bound to `name`, receiving ETH_P_ALL.
+fn packet_socket(name: &str) -> Result<OwnedFd> {
+    let proto = (libc::ETH_P_ALL as u16).to_be();
+    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto as i32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("AF_PACKET socket");
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    sll.sll_family = libc::AF_PACKET as u16;
+    sll.sll_protocol = proto;
+    sll.sll_ifindex = ifindex(name)?;
+    let r = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &sll as *const _ as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error()).context("bind AF_PACKET");
+    }
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 100_000,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    Ok(fd)
+}
+
+/// Ethernet + IPv4 + ESP frame whose ESP body is MAGIC | seq | filler.
+fn esp_frame(dst_mac: [u8; 6], dst_ip: Ipv4Addr, seq: u32) -> Vec<u8> {
+    let mut payload = RB_MAGIC.to_vec();
+    payload.extend_from_slice(&seq.to_be_bytes());
+    payload.extend_from_slice(&[b'x'; 64]);
+    let total = (20 + payload.len()) as u16;
+    let mut iph = vec![0x45, 0];
+    iph.extend_from_slice(&total.to_be_bytes());
+    iph.extend_from_slice(&(seq as u16).to_be_bytes());
+    iph.extend_from_slice(&[0, 0, 64, 50, 0, 0]);
+    iph.extend_from_slice(&RB_PEER.octets());
+    iph.extend_from_slice(&dst_ip.octets());
+    let mut sum: u32 = iph
+        .chunks(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+        .sum();
+    while sum > 0xffff {
+        sum = (sum >> 16) + (sum & 0xffff);
+    }
+    let csum = !(sum as u16);
+    iph[10..12].copy_from_slice(&csum.to_be_bytes());
+    let mut f = dst_mac.to_vec();
+    f.extend_from_slice(&mac(MAC_SRC));
+    f.extend_from_slice(&[0x08, 0x00]);
+    f.extend_from_slice(&iph);
+    f.extend_from_slice(&payload);
+    f
+}
+
+/// What the sender aims at: the unicast EP (Forward rule) or the group
+/// (Encap rule).
+#[derive(Clone, Copy)]
+enum Flow {
+    Unicast,
+    Group,
+}
+
+impl Flow {
+    fn frame(self, seq: u32) -> Vec<u8> {
+        match self {
+            Flow::Unicast => esp_frame(mac(MAC_IN0), RB_EP, seq),
+            Flow::Group => {
+                let o = RB_GROUP.octets();
+                esp_frame([0x01, 0x00, 0x5e, o[1] & 0x7f, o[2], o[3]], RB_GROUP, seq)
+            }
+        }
+    }
+}
+
+/// Send `count` frames on `src` starting at `seq`, `gap` apart. Send errors
+/// are ignored: a down peer is part of some scenarios.
+fn send_frames(src: &str, flow: Flow, seq: u32, count: u32, gap: Duration) -> Result<()> {
+    let fd = packet_socket(src)?;
+    for s in seq..seq + count {
+        let f = flow.frame(s);
+        unsafe {
+            libc::send(
+                fd.as_raw_fd(),
+                f.as_ptr() as *const libc::c_void,
+                f.len(),
+                0,
+            );
+        }
+        std::thread::sleep(gap);
+    }
+    Ok(())
+}
+
+/// Collect the sequence numbers of MAGIC-tagged frames arriving on `sink`
+/// (the forwarded ESP, or the ESP inside an encap UDP payload) until
+/// `stop` is dropped or set.
+fn start_counter(
+    sink: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<std::thread::JoinHandle<HashSet<u32>>> {
+    let fd = packet_socket(sink)?;
+    Ok(std::thread::spawn(move || {
+        let mut seen = HashSet::new();
+        let mut buf = [0u8; 2048];
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            let n = unsafe {
+                libc::recvfrom(
+                    fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    0,
+                    &mut sll as *mut _ as *mut libc::sockaddr,
+                    &mut len,
+                )
+            };
+            if n <= 0 || sll.sll_pkttype == libc::PACKET_OUTGOING {
+                continue;
+            }
+            let f = &buf[..n as usize];
+            if let Some(p) = f.windows(4).position(|w| w == RB_MAGIC) {
+                if f.len() >= p + 8 {
+                    seen.insert(u32::from_be_bytes([f[p + 4], f[p + 5], f[p + 6], f[p + 7]]));
+                }
+            }
+        }
+        seen
+    }))
+}
+
+/// Send 50 frames on `src` and count how many of them arrive on `sink`.
+fn trial(src: &str, sink: &str, flow: Flow, seq: u32) -> Result<usize> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counter = start_counter(sink, Arc::clone(&stop))?;
+    send_frames(src, flow, seq, 50, Duration::from_millis(10))?;
+    std::thread::sleep(Duration::from_millis(1000));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = counter.join().unwrap();
+    Ok(seen.iter().filter(|s| (seq..seq + 50).contains(*s)).count())
+}
+
+fn forward_rule() -> ForwardingRule {
+    forward_rule_on("in0", "out0")
+}
+
+/// The Forward rule with the interfaces named by `input` and `output`, which
+/// may be altnames of in0 and out0.
+fn forward_rule_on(input: &str, output: &str) -> ForwardingRule {
+    ForwardingRule {
+        rule_id: "esp-ep-in0".to_string(),
+        name: Some("esp-ep-in0".to_string()),
+        input_interface: input.to_string(),
+        input_group: RB_EP,
+        input_port: 0,
+        input_protocol: 50,
+        input_source: None,
+        outputs: vec![OutputDestination {
+            group: RB_EP,
+            port: 0,
+            interface: Arc::from(output),
+            ttl: None,
+            source_ip: None,
+            dst_mac: Some(mac(MAC_SINK)),
+        }],
+        egress: multicast_relay::EgressMode::Forward,
+        ttl_policy: multicast_relay::TtlPolicy::Preserve,
+        source: RuleSource::Dynamic,
+    }
+}
+
+async fn add_encap_rule(client: &ControlClient<'_>) -> Result<()> {
+    let resp = client
+        .send_command(multicast_relay::SupervisorCommand::AddEncapRule {
+            rule_id: "encap-in0".to_string(),
+            name: Some("encap-in0".to_string()),
+            input_interface: "in0".to_string(),
+            input_group: RB_GROUP,
+            input_protocol: 50,
+            input_source: None,
+            vni: 7,
+            outputs: vec![multicast_relay::EncapOutput {
+                dst: RB_ENCAP_DST,
+                port: RB_ENCAP_PORT,
+                interface: "out1".to_string(),
+                source_ip: None,
+            }],
+        })
+        .await?;
+    match resp {
+        multicast_relay::Response::Success(_) => Ok(()),
+        other => anyhow::bail!("AddEncapRule: {:?}", other),
+    }
+}
+
+async fn worker_pid(client: &ControlClient<'_>, iface: &str) -> Option<u32> {
+    client.list_workers().await.ok()?.into_iter().find_map(|w| {
+        (w.worker_type == "DataPlane"
+            && w.interface.as_deref() == Some(iface)
+            && matches!(w.status, WorkerStatus::Running))
+        .then_some(w.pid)
+    })
+}
+
+/// Worker (re)spawns for `iface` after the first one, from the supervisor's
+/// own log lines (health-tick restart or netlink-triggered spawn).
+fn respawns(mcr: &McrInstance, iface: &str) -> usize {
+    let log = std::fs::read_to_string(mcr.log_path()).unwrap_or_default();
+    let tag = format!("for interface '{}' core", iface);
+    log.lines()
+        .filter(|l| {
+            l.contains(&tag) && (l.contains("restarted") || l.contains("netlink triggered"))
+        })
+        .count()
+}
+
+/// Workers the supervisor stopped for a re-bind, from its log.
+fn stops(mcr: &McrInstance) -> usize {
+    let log = std::fs::read_to_string(mcr.log_path()).unwrap_or_default();
+    log.lines()
+        .filter(|l| l.contains("stopping worker PID"))
+        .count()
+}
+
+/// Give `dev` the alternative name `alt` (as systemd does, e.g. enx<MAC>).
+fn altname(dev: &str, alt: &str) -> Result<()> {
+    ip(&["link", "property", "add", "dev", dev, "altname", alt])
+}
+
+/// One namespace, one mcrd, and the in0 -> out0 Forward rule (plus, with
+/// `encap`, the in0 -> out1 Encap rule). Returns the baseline in0 worker PID
+/// after checking that the fresh rule forwards.
+struct Rig {
+    mcr: McrInstance,
+    /// Name the rule uses for in0 (in0 itself or an altname of it)
+    input: &'static str,
+    _ns: NetworkNamespace,
+}
+
+impl Rig {
+    async fn start(encap: bool) -> Result<(Self, u32)> {
+        Self::start_with(encap, "in0", "out0").await
+    }
+
+    /// As `start`, with the rule naming in0 and out0 by `input` and
+    /// `output`; a name other than in0/out0 is added to it as an altname.
+    async fn start_with(
+        encap: bool,
+        input: &'static str,
+        output: &'static str,
+    ) -> Result<(Self, u32)> {
+        let ns = NetworkNamespace::enter()?;
+        ns.enable_loopback().await?;
+        rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+        rb_veth("out0", MAC_OUT0, "sink", MAC_SINK)?;
+        if input != "in0" {
+            altname("in0", input)?;
+        }
+        if output != "out0" {
+            altname("out0", output)?;
+        }
+        if encap {
+            rb_encap_leg()?;
+        }
+        let mcr = McrInstance::builder()
+            .num_workers(1)
+            .start_async()
+            .await
+            .context("Failed to start supervisor")?;
+        let rig = Rig {
+            mcr,
+            input,
+            _ns: ns,
+        };
+        let client = ControlClient::new(rig.mcr.control_socket());
+        client.add_rule(forward_rule_on(input, output)).await?;
+        if encap {
+            add_encap_rule(&client).await?;
+        }
+        sleep(Duration::from_millis(1000)).await;
+        let pid = worker_pid(&client, input)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no in0 worker"))?;
+        let flow = if encap { Flow::Group } else { Flow::Unicast };
+        let sink = if encap { "sink1" } else { "sink" };
+        let fresh = trial("src", sink, flow, 1_000)?;
+        println!("[TEST] fresh rule: {fresh}/50");
+        anyhow::ensure!(fresh >= 49, "fresh rule forwarded only {fresh}/50");
+        Ok((rig, pid))
+    }
+
+    fn client(&self) -> ControlClient<'_> {
+        ControlClient::new(self.mcr.control_socket())
+    }
+
+    /// Final checks shared by the re-create tests: traffic recovered and the
+    /// in0 worker was respawned exactly once.
+    async fn expect_one_respawn(&self, got: usize, pid0: u32) -> Result<()> {
+        let pid1 = worker_pid(&self.client(), self.input).await;
+        let n = respawns(&self.mcr, self.input);
+        println!("[TEST] after re-create: {got}/50 forwarded; in0 worker {pid0} -> {pid1:?}; respawns={n}");
+        assert!(got >= 49, "after re-create only {got}/50 forwarded");
+        assert!(
+            pid1.is_some_and(|p| p != pid0),
+            "in0 worker PID did not change ({pid0} -> {pid1:?})"
+        );
+        assert_eq!(n, 1, "in0 worker respawned {n} times, want exactly 1");
+        Ok(())
+    }
+}
+
+/// (A) Delete and re-create the capture device, no rule re-add: the worker
+/// must re-bind on its own. 0/50 before the fix.
+#[tokio::test]
+async fn test_ingress_recreate_without_readd_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    ip(&["link", "del", "src"])?;
+    sleep(Duration::from_secs(1)).await;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// (B) As (A), with an idempotent rule re-add right after the re-create, as
+/// a control plane that re-installs its rules periodically sends. 0/50
+/// before the fix.
+#[tokio::test]
+async fn test_ingress_recreate_with_readd_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    ip(&["link", "del", "src"])?;
+    sleep(Duration::from_secs(1)).await;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    rig.client().add_rule(forward_rule()).await?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// (C, Forward) Delete and re-create a Forward output. The worker's
+/// AF_PACKET send socket is bound to the old ifindex; the first send after
+/// the re-create fails and the in0 worker must be respawned once.
+#[tokio::test]
+async fn test_forward_output_recreate_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    ip(&["link", "del", "sink"])?;
+    sleep(Duration::from_secs(1)).await;
+    rb_veth("out0", MAC_OUT0, "sink", MAC_SINK)?;
+    // Traffic is what exposes a stale egress socket; these frames may be lost.
+    send_frames("src", Flow::Unicast, 1_500, 10, Duration::from_millis(10))?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// (C, Encap) Delete and re-create an encap output (Republish UDP
+/// socket with SO_BINDTODEVICE). Same expectation as the Forward case.
+#[tokio::test]
+async fn test_encap_output_recreate_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(true).await?;
+    ip(&["link", "del", "sink1"])?;
+    sleep(Duration::from_secs(1)).await;
+    rb_encap_leg()?;
+    send_frames("src", Flow::Group, 1_500, 10, Duration::from_millis(10))?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink1", Flow::Group, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// (D) Admin-down then admin-up of `dev` under 5 s of continuous input: the
+/// ifindex never changes, so no worker may be respawned, and forwarding
+/// resumes once the device is up again.
+async fn admin_down_up(dev: &str, output: &'static str) -> Result<()> {
+    let (rig, pid0) = Rig::start_with(false, "in0", output).await?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counter = start_counter("sink", Arc::clone(&stop))?;
+    // 500 frames, 10 ms apart: seq 10_000 + i is sent at ~i * 10 ms.
+    let sender = std::thread::spawn(|| {
+        send_frames("src", Flow::Unicast, 10_000, 500, Duration::from_millis(10))
+    });
+    let t0 = Instant::now();
+    sleep(Duration::from_millis(1000)).await;
+    ip(&["link", "set", dev, "down"])?;
+    sleep(Duration::from_millis(1500)).await;
+    ip(&["link", "set", dev, "up"])?;
+    let up_at = t0.elapsed();
+    sender.join().unwrap()?;
+    sleep(Duration::from_millis(1000)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = counter.join().unwrap();
+
+    // Frames sent from 0.5 s after the up to the end of the stream.
+    let first = 10_000 + ((up_at.as_millis() as u32 + 500) / 10);
+    let window: Vec<u32> = (first..10_500).collect();
+    let resumed = window.iter().filter(|s| seen.contains(s)).count();
+    let after = trial("src", "sink", Flow::Unicast, 20_000)?;
+    let pid1 = worker_pid(&rig.client(), "in0").await;
+    let n = respawns(&rig.mcr, "in0");
+    println!(
+        "[TEST] {dev} down/up: stream {}/500, after-up window {resumed}/{}, trial {after}/50, in0 worker {pid0} -> {pid1:?}, respawns={n}",
+        seen.len(),
+        window.len()
+    );
+    assert_eq!(
+        n, 0,
+        "admin down/up of {dev} respawned the in0 worker {n} times"
+    );
+    assert_eq!(
+        pid1,
+        Some(pid0),
+        "in0 worker PID changed across admin down/up of {dev}"
+    );
+    assert!(
+        resumed * 10 >= window.len() * 9,
+        "only {resumed}/{} frames forwarded after {dev} came back up",
+        window.len()
+    );
+    assert!(after >= 49, "after {dev} down/up only {after}/50 forwarded");
+    Ok(())
+}
+
+/// (D, input) Admin-down/up of the capture device.
+#[tokio::test]
+async fn test_input_admin_down_up_keeps_worker() -> Result<()> {
+    require_root!();
+    admin_down_up("in0", "out0").await
+}
+
+/// (D, output) Admin-down/up of a Forward output: sends fail ENETDOWN while
+/// it is down, which must not be read as a re-created device.
+#[tokio::test]
+async fn test_output_admin_down_up_keeps_worker() -> Result<()> {
+    require_root!();
+    admin_down_up("out0", "out0").await
+}
+
+/// Capture device renamed away while alive and a new device created under
+/// its name, then the rule re-added: no ENETDOWN names the change (the old
+/// device lives on), so only the supervisor's ifindex comparison on the
+/// re-add can move the worker to the new device.
+#[tokio::test]
+async fn test_ingress_renamed_away_readd_rebinds() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    ip(&["link", "set", "in0", "down"])?;
+    // Let the worker take its admin-down ENETDOWN while the name still
+    // matches, so the rename below is not what it sees.
+    sleep(Duration::from_millis(300)).await;
+    ip(&["link", "set", "in0", "name", "in0old"])?;
+    ip(&["link", "set", "in0old", "up"])?;
+    ip(&["link", "set", "src", "name", "srcold"])?;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    rig.client().add_rule(forward_rule()).await?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// Capture device set admin-down and then deleted, re-created, no re-add.
+/// The kernel reports ENETDOWN to the capture socket only at the admin-down
+/// (when the ifindex still names the device); the later unregister raises
+/// no second error. Only the netlink RTM_DELLINK, matched by ifindex, can
+/// tell the supervisor the worker's device is gone.
+#[tokio::test]
+async fn test_ingress_down_then_delete_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    ip(&["link", "set", "in0", "down"])?;
+    sleep(Duration::from_millis(300)).await;
+    ip(&["link", "del", "src"])?;
+    sleep(Duration::from_secs(1)).await;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// (D, output by altname) As the output case, with the rule naming out0 by
+/// an altname. if_indextoname returns the primary name only, so a check that
+/// compares it with the rule's name would call every altname-named output
+/// re-created and respawn the worker on each ENETDOWN.
+#[tokio::test]
+async fn test_output_by_altname_admin_down_up_keeps_worker() -> Result<()> {
+    require_root!();
+    admin_down_up("out0", "outalt0").await
+}
+
+/// Input named by an altname: repeated rule re-adds (as from a control plane
+/// that re-installs its rules periodically) must not stop the worker, and a
+/// delete + re-create
+/// (the altname re-added to the new device) must still recover.
+#[tokio::test]
+async fn test_input_by_altname_readd_keeps_worker_recreate_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start_with(false, "inalt0", "out0").await?;
+    for _ in 0..5 {
+        rig.client()
+            .add_rule(forward_rule_on("inalt0", "out0"))
+            .await?;
+        sleep(Duration::from_millis(300)).await;
+    }
+    sleep(Duration::from_millis(500)).await;
+    let steady = trial("src", "sink", Flow::Unicast, 1_500)?;
+    let pid_steady = worker_pid(&rig.client(), "inalt0").await;
+    let n_stops = stops(&rig.mcr);
+    println!("[TEST] altname input, 5 re-adds: {steady}/50, worker {pid0} -> {pid_steady:?}, stops={n_stops}");
+    assert_eq!(
+        n_stops, 0,
+        "rule re-adds stopped the altname-named worker {n_stops} times"
+    );
+    assert_eq!(
+        pid_steady,
+        Some(pid0),
+        "rule re-adds changed the worker PID"
+    );
+    assert!(steady >= 49, "with re-adds only {steady}/50 forwarded");
+
+    ip(&["link", "del", "src"])?;
+    sleep(Duration::from_secs(1)).await;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    altname("in0", "inalt0")?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// (A) with the supervisor unable to act on the removal, so the worker's own
+/// capture-ENETDOWN exit is the only path that can recover (no rule re-add,
+/// so EnsureWorkers never runs). The supervisor is stopped across the
+/// replacement, which re-creates `in0` at its old ifindex: when it resumes,
+/// the removal it reads names an ifindex the interface has again, so its
+/// check finds nothing stale. (This test used to kill the supervisor's link
+/// monitor with a receive-queue overrun; the monitor now survives one.)
+#[tokio::test]
+async fn test_ingress_recreate_worker_path_alone_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    let in0_index = nix::net::if_::if_nametoindex("in0")?.to_string();
+    let sup = Pid::from_raw(rig.mcr.pid() as i32);
+    kill(sup, Signal::SIGSTOP)?;
+    let replaced = (|| {
+        ip(&["link", "del", "src"])?;
+        std::thread::sleep(Duration::from_secs(1));
+        ip(&[
+            "link", "add", "src", "address", MAC_SRC, "type", "veth", "peer", "name", "in0",
+            "address", MAC_IN0, "index", &in0_index,
+        ])?;
+        ip(&["link", "set", "src", "up"])?;
+        ip(&["link", "set", "in0", "up"])
+    })();
+    kill(sup, Signal::SIGCONT)?;
+    replaced?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    let n_stops = stops(&rig.mcr);
+    println!("[TEST] supervisor stops across the replacement: {n_stops}");
+    assert_eq!(
+        n_stops, 0,
+        "a supervisor stop fired, so the worker path was not alone"
+    );
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// Admin-down then delete (as `test_ingress_down_then_delete_recovers`) of
+/// an input the rule names by an altname. RTM_DELLINK carries the primary
+/// name only, so the supervisor must find the worker by the removed ifindex.
+#[tokio::test]
+async fn test_input_by_altname_down_then_delete_recovers() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start_with(false, "inalt0", "out0").await?;
+    ip(&["link", "set", "in0", "down"])?;
+    sleep(Duration::from_millis(300)).await;
+    ip(&["link", "del", "src"])?;
+    sleep(Duration::from_secs(1)).await;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    altname("in0", "inalt0")?;
+    sleep(RB_SETTLE).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
+/// Number of sockets the process holds, from /proc/<pid>/fd.
+fn socket_fd_count(pid: u32) -> Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        if let Ok(target) = std::fs::read_link(entry?.path()) {
+            if target.to_string_lossy().starts_with("socket:") {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Given one data-plane worker killed and restarted 5 times, the
+/// supervisor's socket count does not grow with the restarts.
+///
+/// Each spawn creates two socket pairs whose worker ends are handed to the
+/// worker: the start-up socket (the worker's fd 3) and the command stream
+/// (passed over the start-up socket). The supervisor must close its copies
+/// of those ends, or it leaks two sockets per spawn and keeps each
+/// worker's command stream open from both sides.
+#[tokio::test]
+async fn test_worker_restarts_do_not_leak_supervisor_sockets() -> Result<()> {
+    require_root!();
+    const RESTARTS: usize = 5;
+
+    let mcr = McrInstance::builder()
+        .num_workers(1)
+        .start_async()
+        .await
+        .context("Failed to start supervisor")?;
+    let client = ControlClient::new(mcr.control_socket());
+    sleep(Duration::from_millis(500)).await;
+
+    client
+        .add_rule_with_name(
+            "fd-leak-rule".to_string(),
+            None,
+            "lo".to_string(),
+            "239.0.0.1".parse()?,
+            5000,
+            vec![],
+        )
+        .await?;
+
+    // Waits for a running data-plane worker other than `old`.
+    async fn running_worker(client: &ControlClient<'_>, old: Option<u32>) -> Result<u32> {
+        for _ in 0..200 {
+            if let Ok(workers) = client.list_workers().await {
+                if let Some(w) = workers.iter().find(|w| {
+                    w.worker_type == "DataPlane" && Some(w.pid) != old && is_process_running(w.pid)
+                }) {
+                    return Ok(w.pid);
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("no running data-plane worker (previous {old:?})")
+    }
+
+    let mut pid = running_worker(&client, None).await?;
+    sleep(Duration::from_millis(500)).await;
+    let before = socket_fd_count(mcr.pid())?;
+
+    for _ in 0..RESTARTS {
+        kill_worker(pid).await?;
+        pid = running_worker(&client, Some(pid)).await?;
+    }
+    sleep(Duration::from_millis(500)).await;
+    let after = socket_fd_count(mcr.pid())?;
+
+    println!("[TEST] supervisor sockets: {before} before, {after} after {RESTARTS} restarts");
+    assert!(
+        after < before + RESTARTS,
+        "supervisor sockets grew from {before} to {after} over {RESTARTS} worker restarts"
+    );
     Ok(())
 }

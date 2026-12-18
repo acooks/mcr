@@ -21,7 +21,7 @@ pub use timestamp::{local_timestamp, rfc3339_utc};
 pub use consumer::{AsyncConsumer, LogSink, StderrSink, StdoutSink};
 pub use entry::{KeyValue, LogEntry};
 pub use facility::Facility;
-pub use logger::{LogRegistry, Logger};
+pub use logger::{flush_stderr_lines, stderr_line, LogRegistry, Logger};
 pub use ringbuffer::MPSCRingBuffer;
 pub use severity::Severity;
 

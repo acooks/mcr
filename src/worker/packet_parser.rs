@@ -15,37 +15,42 @@
 //! (Packet Parsing Performance) to evaluate unsafe pointer manipulation.
 
 use std::net::Ipv4Addr;
-use thiserror::Error;
 
 use crate::{IP_PROTO_ESP, IP_PROTO_IGMP, IP_PROTO_PIM};
 
 /// Errors that can occur during packet parsing
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
-    #[error("Packet too short: expected at least {expected} bytes, got {actual}")]
-    PacketTooShort { expected: usize, actual: usize },
-
-    #[error("Invalid EtherType: expected 0x0800 (IPv4), got {0:#06x}")]
+    PacketTooShort {
+        expected: usize,
+        actual: usize,
+    },
     InvalidEtherType(u16),
-
-    #[error("Invalid IP version: expected 4, got {0}")]
     InvalidIpVersion(u8),
-
-    #[error("Unsupported IP protocol: {0}")]
     InvalidIpProtocol(u8),
-
-    #[error("IP header checksum mismatch: expected {expected:#06x}, got {actual:#06x}")]
-    IpChecksumMismatch { expected: u16, actual: u16 },
-
-    #[error("UDP checksum mismatch: expected {expected:#06x}, got {actual:#06x}")]
-    UdpChecksumMismatch { expected: u16, actual: u16 },
-
-    #[error("Fragmented packet (D30: fragments are not supported)")]
+    IpChecksumMismatch {
+        expected: u16,
+        actual: u16,
+    },
+    UdpChecksumMismatch {
+        expected: u16,
+        actual: u16,
+    },
     FragmentedPacket,
-
-    #[error("IP header length too small: {0} bytes")]
     IpHeaderTooSmall(u8),
+    BadTotalLength {
+        total: usize,
+        header: usize,
+        captured: usize,
+    },
 }
+
+/// Ethernet L2 header length. `ARPHRD_ETHER` interfaces prefix every captured
+/// frame with this many bytes (dst MAC, src MAC, EtherType) before the IP
+/// header. Layerless interfaces (`ARPHRD_NONE`, e.g. a WireGuard `wg-*` interface
+/// presented to the routing namespace) carry no L2 header — the IP header
+/// starts at byte 0.
+pub const ETH_HLEN: usize = 14;
 
 /// Parsed Ethernet header
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +59,44 @@ pub struct EthernetHeader {
     pub src_mac: [u8; 6],
     pub ether_type: u16,
 }
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PacketTooShort { expected, actual } => write!(
+                f,
+                "Packet too short: expected at least {expected} bytes, got {actual}"
+            ),
+            Self::InvalidEtherType(v) => {
+                write!(f, "Invalid EtherType: expected 0x0800 (IPv4), got {v:#06x}")
+            }
+            Self::InvalidIpVersion(v) => write!(f, "Invalid IP version: expected 4, got {v}"),
+            Self::InvalidIpProtocol(v) => write!(f, "Unsupported IP protocol: {v}"),
+            Self::IpChecksumMismatch { expected, actual } => write!(
+                f,
+                "IP header checksum mismatch: expected {expected:#06x}, got {actual:#06x}"
+            ),
+            Self::UdpChecksumMismatch { expected, actual } => write!(
+                f,
+                "UDP checksum mismatch: expected {expected:#06x}, got {actual:#06x}"
+            ),
+            Self::FragmentedPacket => {
+                write!(f, "Fragmented packet (D30: fragments are not supported)")
+            }
+            Self::IpHeaderTooSmall(v) => write!(f, "IP header length too small: {v} bytes"),
+            Self::BadTotalLength {
+                total,
+                header,
+                captured,
+            } => write!(
+                f,
+                "IP total length {total} outside header {header} to captured {captured} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
 
 /// Parsed IPv4 header
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +327,18 @@ pub enum ParsedPacket {
 }
 
 impl ParsedPacket {
+    /// The IPv4 header's whole TOS byte: DSCP in the upper six bits, ECN in
+    /// the lower two.
+    pub fn tos(&self) -> u8 {
+        let ipv4 = match self {
+            ParsedPacket::Udp(h) => &h.ipv4,
+            ParsedPacket::Esp { ipv4, .. } => ipv4,
+            ParsedPacket::Igmp { ipv4, .. } => ipv4,
+            ParsedPacket::Pim { ipv4, .. } => ipv4,
+        };
+        (ipv4.dscp << 2) | ipv4.ecn
+    }
+
     /// Get the source IP address
     pub fn src_ip(&self) -> Ipv4Addr {
         match self {
@@ -349,6 +404,8 @@ pub fn parse_packet(data: &[u8], validate_checksums: bool) -> Result<PacketHeade
     // Parse IPv4 header (starts at byte 14)
     let ip_offset = 14;
     let ipv4 = parse_ipv4(&data[ip_offset..], validate_checksums)?;
+    // Measure what follows against the datagram, not the padded frame.
+    let data = &data[..ip_offset + ipv4.total_length as usize];
 
     // Check for fragmentation (D30: reject fragments)
     if ipv4.is_fragmented() {
@@ -403,17 +460,45 @@ pub fn parse_packet(data: &[u8], validate_checksums: bool) -> Result<PacketHeade
 /// # Returns
 /// Parsed packet variant, or an error if parsing fails
 pub fn parse_packet_any(data: &[u8], validate_checksums: bool) -> Result<ParsedPacket, ParseError> {
-    // Parse Ethernet header (14 bytes minimum)
-    let ethernet = parse_ethernet(data)?;
+    parse_packet_any_l2(data, validate_checksums, ETH_HLEN)
+}
 
-    // Verify it's IPv4
-    if ethernet.ether_type != 0x0800 {
-        return Err(ParseError::InvalidEtherType(ethernet.ether_type));
-    }
+/// Parse an IPv4 packet whose IP header begins `l2_header_len` bytes into
+/// `data`. Pass [`ETH_HLEN`] for an Ethernet interface (the captured frame carries
+/// a 14-byte L2 header); pass `0` for a layerless interface (`ARPHRD_NONE`, e.g. a
+/// WireGuard `wg-*` interface presented to the routing namespace), where
+/// AF_PACKET `SOCK_RAW` delivers the packet starting at the IP header.
+///
+/// On the layerless path there is no L2 header to parse, so a placeholder
+/// `EthernetHeader` is synthesized to keep the parsed structs' shape. No
+/// consumer reads the captured L2 MAC — Forward-mode egress builds its own L2
+/// header from the rule's `dst_mac` plus the output interface's MAC.
+pub fn parse_packet_any_l2(
+    data: &[u8],
+    validate_checksums: bool,
+    l2_header_len: usize,
+) -> Result<ParsedPacket, ParseError> {
+    let ethernet = if l2_header_len == 0 {
+        // Layerless interface: no Ethernet header; IP starts at byte 0.
+        EthernetHeader {
+            dst_mac: [0u8; 6],
+            src_mac: [0u8; 6],
+            ether_type: 0x0800,
+        }
+    } else {
+        // Parse the Ethernet header (14 bytes minimum) and verify it's IPv4.
+        let ethernet = parse_ethernet(data)?;
+        if ethernet.ether_type != 0x0800 {
+            return Err(ParseError::InvalidEtherType(ethernet.ether_type));
+        }
+        ethernet
+    };
 
-    // Parse IPv4 header (starts at byte 14)
-    let ip_offset = 14;
+    // IP header starts after the L2 header (byte 0 on a layerless interface).
+    let ip_offset = l2_header_len;
     let ipv4 = parse_ipv4(&data[ip_offset..], validate_checksums)?;
+    // Measure what follows against the datagram, not the padded frame.
+    let data = &data[..ip_offset + ipv4.total_length as usize];
 
     // Check for fragmentation (D30: reject fragments)
     if ipv4.is_fragmented() {
@@ -466,13 +551,6 @@ pub fn parse_packet_any(data: &[u8], validate_checksums: bool) -> Result<ParsedP
             // payload_offset starts at ESP header — raw socket egress sends full ESP header + encrypted data + ICV
             let payload_offset = esp_offset;
             let payload_len = ipv4.total_length as usize - ipv4.header_len();
-            let expected_total = ip_offset + ipv4.total_length as usize;
-            if data.len() < expected_total {
-                return Err(ParseError::PacketTooShort {
-                    expected: expected_total,
-                    actual: data.len(),
-                });
-            }
             Ok(ParsedPacket::Esp {
                 ethernet,
                 ipv4,
@@ -635,6 +713,17 @@ fn parse_ipv4(data: &[u8], validate_checksum: bool) -> Result<Ipv4Header, ParseE
     let dscp = (data[1] >> 2) & 0x3F;
     let ecn = data[1] & 0x03;
     let total_length = u16::from_be_bytes([data[2], data[3]]);
+    // RFC 791: the total length counts header and data. The capture tap
+    // sees frames before the kernel's own check (ip_rcv_core), which drops a
+    // datagram whose total length is below its header or past the bytes
+    // received; this drops the same ones. Bytes past it are link padding.
+    if (total_length as usize) < header_len || total_length as usize > data.len() {
+        return Err(ParseError::BadTotalLength {
+            total: total_length as usize,
+            header: header_len,
+            captured: data.len(),
+        });
+    }
     let identification = u16::from_be_bytes([data[4], data[5]]);
 
     // Parse flags and fragment offset
@@ -700,6 +789,12 @@ fn parse_udp(
     // Validate UDP checksum if requested (D32)
     // Note: UDP checksum is optional for IPv4 (checksum = 0 means no checksum)
     if validate_checksum && checksum != 0 {
+        if length as usize > data.len() {
+            return Err(ParseError::PacketTooShort {
+                expected: length as usize,
+                actual: data.len(),
+            });
+        }
         let calculated = calculate_udp_checksum(ip_header, &data[..length as usize]);
         if calculated != checksum {
             return Err(ParseError::UdpChecksumMismatch {
@@ -715,6 +810,56 @@ fn parse_udp(
         length,
         checksum,
     })
+}
+
+/// Length of the `virtio_net_hdr` an AF_PACKET socket with `PACKET_VNET_HDR`
+/// puts before each frame.
+pub const VNET_HDR_LEN: usize = 10;
+
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+
+/// Finish an L4 checksum the sender left to offload. `hdr` is the
+/// `virtio_net_hdr` received before `frame` (host byte order, as AF_PACKET
+/// writes it). When it says the checksum is needed, the Internet checksum of
+/// everything from `csum_start` to the end of the frame is stored at
+/// `csum_start + csum_offset`, as the kernel's `skb_checksum_help` does,
+/// including writing 0xFFFF for a zero result. The field already holds the
+/// pseudo-header sum, so the sum covers it. Returns whether it finished one.
+pub fn finish_offloaded_checksum(hdr: &[u8; VNET_HDR_LEN], frame: &mut [u8]) -> bool {
+    if hdr[0] & VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
+        return false;
+    }
+    let start = u16::from_ne_bytes([hdr[6], hdr[7]]) as usize;
+    let at = start + u16::from_ne_bytes([hdr[8], hdr[9]]) as usize;
+    if at + 2 > frame.len() {
+        return false;
+    }
+    let checksum = match !ones_complement_sum(&frame[start..]) {
+        0 => 0xffff,
+        c => c,
+    };
+    frame[at..at + 2].copy_from_slice(&checksum.to_be_bytes());
+    true
+}
+
+/// The one's-complement sum of `data` read as 16-bit big-endian words, a
+/// last odd byte padded with zero (RFC 1071), folded to 16 bits. It adds
+/// native-endian 32-bit words and converts the folded sum to network order:
+/// the sum does not depend on byte order (RFC 1071 §2(B)), and 2^16 is 1
+/// modulo 0xffff, so a 32-bit word adds its two 16-bit halves.
+fn ones_complement_sum(data: &[u8]) -> u16 {
+    let mut sum: u64 = 0;
+    let (words, rest) = data.as_chunks::<4>();
+    for w in words {
+        sum += u32::from_ne_bytes(*w) as u64;
+    }
+    let mut tail = [0u8; 4];
+    tail[..rest.len()].copy_from_slice(rest);
+    sum += u32::from_ne_bytes(tail) as u64;
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    u16::from_be(sum as u16)
 }
 
 /// Calculate IPv4 header checksum
@@ -786,6 +931,86 @@ fn calculate_udp_checksum(ip_header: &Ipv4Header, udp_data: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One's complement sum of `data` as 16-bit big-endian words, folded.
+    fn ones_sum(data: &[u8]) -> u16 {
+        let mut sum: u64 = data
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u64)
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    /// An Ethernet/IPv4/UDP frame with a `payload_len`-byte payload, its UDP
+    /// checksum field zero, and the UDP pseudo-header (RFC 768).
+    fn udp_frame(payload_len: usize) -> (Vec<u8>, Vec<u8>) {
+        let udp_len = 8 + payload_len;
+        let mut frame = vec![0u8; 14];
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0]);
+        frame[16..18].copy_from_slice(&((20 + udp_len) as u16).to_be_bytes());
+        frame.extend_from_slice(&[10, 0, 0, 1, 239, 1, 1, 1]);
+        frame.extend_from_slice(&[0x13, 0x88, 0x13, 0x89]);
+        frame.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend((0..payload_len).map(|i| (i * 7) as u8));
+        let mut pseudo = frame[26..34].to_vec();
+        pseudo.extend_from_slice(&[0, 17]);
+        pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+        (frame, pseudo)
+    }
+
+    /// `virtio_net_hdr` for a checksum at the UDP header (offset 34) plus 6.
+    fn needs_csum() -> [u8; VNET_HDR_LEN] {
+        let mut hdr = [0u8; VNET_HDR_LEN];
+        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        hdr[6..8].copy_from_slice(&34u16.to_ne_bytes());
+        hdr[8..10].copy_from_slice(&6u16.to_ne_bytes());
+        hdr
+    }
+
+    /// Given a frame as an offloading sender leaves it (the UDP checksum
+    /// field holds the folded pseudo-header sum, as Linux's udp4_hwcsum
+    /// writes it), finishing it yields the RFC 768 checksum, computed here
+    /// over the pseudo-header and the datagram independently.
+    #[test]
+    fn finish_offloaded_checksum_yields_the_rfc_768_checksum() {
+        for payload_len in (0..=9).chain([200, 1471]) {
+            let (mut frame, pseudo) = udp_frame(payload_len);
+            let mut whole = pseudo.clone();
+            whole.extend_from_slice(&frame[34..]);
+            let expected = match !ones_sum(&whole) {
+                0 => 0xffff,
+                c => c,
+            };
+            frame[40..42].copy_from_slice(&ones_sum(&pseudo).to_be_bytes());
+
+            assert!(finish_offloaded_checksum(&needs_csum(), &mut frame));
+            assert_eq!(
+                u16::from_be_bytes([frame[40], frame[41]]),
+                expected,
+                "payload {payload_len}"
+            );
+        }
+    }
+
+    /// A header without NEEDS_CSUM, or one whose offsets fall outside the
+    /// frame, leaves the frame as it is.
+    #[test]
+    fn finish_offloaded_checksum_leaves_other_frames() {
+        let (frame, _) = udp_frame(10);
+        let mut copy = frame.clone();
+        assert!(!finish_offloaded_checksum(&[0; VNET_HDR_LEN], &mut copy));
+        assert_eq!(copy, frame);
+
+        let mut hdr = needs_csum();
+        hdr[6..8].copy_from_slice(&(frame.len() as u16).to_ne_bytes());
+        assert!(!finish_offloaded_checksum(&hdr, &mut copy));
+        assert_eq!(copy, frame);
+    }
 
     /// Create a minimal valid Ethernet/IPv4/UDP packet for testing
     fn create_test_packet() -> Vec<u8> {
@@ -926,18 +1151,6 @@ mod tests {
     }
 
     #[test]
-    fn test_buffer_size_for_payload() {
-        use crate::worker::buffer_pool::BufferSize;
-
-        let packet = create_test_packet();
-        let headers = parse_packet(&packet, false).unwrap();
-
-        // 16-byte payload should use Small buffer
-        let size = BufferSize::for_payload(headers.payload_len);
-        assert_eq!(size, Some(BufferSize::Small));
-    }
-
-    #[test]
     fn test_ip_checksum_calculation() {
         let packet = create_test_packet();
         let ip_start = 14;
@@ -1020,7 +1233,7 @@ mod tests {
         // IPv4 header
         packet.push(0x45); // Version 4, IHL 5
         packet.push(0x00);
-        packet.extend_from_slice(&[0x00, 0x1C]); // Total length: 28 bytes (20 IP + 8 UDP)
+        packet.extend_from_slice(&[0x00, 0x1A]); // Total length: 26 bytes (20 IP + 6 of UDP)
         packet.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
         packet.push(64);
         packet.push(17); // UDP
@@ -1544,6 +1757,50 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_esp_packet_layerless() {
+        // Same ESP packet as `test_parse_esp_packet` but with the 14-byte
+        // Ethernet header stripped — exactly how AF_PACKET SOCK_RAW delivers it
+        // on a layerless (ARPHRD_NONE) interface such as a WireGuard `wg-*`
+        // interface, where the IP header is at byte 0. (Regression for the bug
+        // where mcrd relayed 0 inbound ESP on `wg0` because the parser
+        // assumed a 14-byte Ethernet header that the layerless interface omits.)
+        let eth_framed = create_esp_packet();
+        let layerless = &eth_framed[ETH_HLEN..];
+
+        let parsed = parse_packet_any_l2(layerless, false, 0)
+            .expect("layerless ESP packet must parse at L2 offset 0");
+        match &parsed {
+            ParsedPacket::Esp {
+                ipv4,
+                esp,
+                payload_offset,
+                payload_len,
+                ..
+            } => {
+                assert_eq!(ipv4.protocol, 50);
+                assert_eq!(ipv4.src_ip, Ipv4Addr::new(10, 1, 0, 1));
+                assert_eq!(ipv4.dst_ip, Ipv4Addr::new(239, 255, 0, 100));
+                assert_eq!(esp.spi, 256);
+                assert_eq!(esp.seq_no, 1);
+                // ESP header starts at the IP-header end: 0 (no L2) + 20 (IP).
+                assert_eq!(*payload_offset, 20);
+                assert_eq!(*payload_len, 32);
+            }
+            _ => panic!("Expected ESP packet, got {:?}", parsed),
+        }
+
+        // The Ethernet path is unchanged: same bytes WITH the L2 header parse to
+        // the same payload, just shifted by ETH_HLEN.
+        let eth_parsed = parse_packet_any_l2(&eth_framed, false, ETH_HLEN)
+            .expect("ethernet ESP packet must still parse");
+        if let ParsedPacket::Esp { payload_offset, .. } = &eth_parsed {
+            assert_eq!(*payload_offset, ETH_HLEN + 20);
+        } else {
+            panic!("Expected ESP packet on the ethernet path");
+        }
+    }
+
+    #[test]
     fn test_parse_packet_rejects_esp() {
         // parse_packet() is UDP-only and should reject ESP
         let packet = create_esp_packet();
@@ -1578,5 +1835,148 @@ mod tests {
             ParseError::PacketTooShort { expected: 8, .. } => {} // Expected
             e => panic!("Expected PacketTooShort, got {:?}", e),
         }
+    }
+
+    /// Rewrite the IPv4 total length of a frame whose IP header starts at
+    /// `ip_off`, and its header checksum.
+    fn set_total_length(packet: &mut [u8], ip_off: usize, total: u16) {
+        packet[ip_off + 2..ip_off + 4].copy_from_slice(&total.to_be_bytes());
+        packet[ip_off + 10..ip_off + 12].copy_from_slice(&[0, 0]);
+        let sum = calculate_ip_checksum(&packet[ip_off..ip_off + 20]);
+        packet[ip_off + 10..ip_off + 12].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    /// RFC 791 / the kernel's ip_rcv_core: a total length below the IP
+    /// header is not a datagram. Given such an ESP frame, at either L2
+    /// offset, the parser rejects it rather than compute its payload length.
+    #[test]
+    fn an_esp_total_length_below_the_header_is_rejected() {
+        for total in [0u16, 10, 19] {
+            let mut framed = create_esp_packet();
+            set_total_length(&mut framed, ETH_HLEN, total);
+            for (data, l2) in [(&framed[..], ETH_HLEN), (&framed[ETH_HLEN..], 0)] {
+                assert!(
+                    matches!(
+                        parse_packet_any_l2(data, false, l2),
+                        Err(ParseError::BadTotalLength { header: 20, .. })
+                    ),
+                    "total {total}, L2 {l2}"
+                );
+            }
+        }
+    }
+
+    /// The lower bound is the header's own length, options included: given
+    /// a 24-byte header (IHL 6), a total length of 20 to 23 is rejected for
+    /// ESP and UDP at either L2 offset, though it is at least 20.
+    #[test]
+    fn a_total_length_below_an_options_header_is_rejected() {
+        for protocol in [50u8, 17] {
+            for total in 20u16..24 {
+                let mut framed = create_esp_packet();
+                framed.splice(ETH_HLEN + 20..ETH_HLEN + 20, [1u8, 1, 1, 1]); // NOP options
+                framed[ETH_HLEN] = 0x46;
+                framed[ETH_HLEN + 9] = protocol;
+                framed[ETH_HLEN + 2..ETH_HLEN + 4].copy_from_slice(&total.to_be_bytes());
+                framed[ETH_HLEN + 10..ETH_HLEN + 12].copy_from_slice(&[0, 0]);
+                let sum = calculate_ip_checksum(&framed[ETH_HLEN..ETH_HLEN + 24]);
+                framed[ETH_HLEN + 10..ETH_HLEN + 12].copy_from_slice(&sum.to_be_bytes());
+                for (data, l2) in [(&framed[..], ETH_HLEN), (&framed[ETH_HLEN..], 0)] {
+                    assert!(
+                        matches!(
+                            parse_packet_any_l2(data, false, l2),
+                            Err(ParseError::BadTotalLength { header: 24, .. })
+                        ),
+                        "protocol {protocol}, total {total}, L2 {l2}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An ESP total length past the captured bytes is rejected by the same
+    /// check, now that the ESP arm has no bounds check of its own.
+    #[test]
+    fn an_esp_total_length_past_the_captured_bytes_is_rejected() {
+        let mut packet = create_esp_packet();
+        set_total_length(&mut packet, ETH_HLEN, 1500);
+        assert!(matches!(
+            parse_packet_any(&packet, false),
+            Err(ParseError::BadTotalLength { total: 1500, .. })
+        ));
+    }
+
+    /// The same rule's other half: a total length past the bytes captured
+    /// from the IP header on is rejected, here a UDP frame whose UDP length
+    /// does fit the frame.
+    #[test]
+    fn a_udp_total_length_past_the_captured_bytes_is_rejected() {
+        let mut packet = create_test_packet();
+        set_total_length(&mut packet, ETH_HLEN, 1500);
+        assert!(matches!(
+            parse_packet_any(&packet, false),
+            Err(ParseError::BadTotalLength {
+                total: 1500,
+                captured: 44,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_packet(&packet, false),
+            Err(ParseError::BadTotalLength { total: 1500, .. })
+        ));
+    }
+
+    /// Ethernet pads a short frame to 60 bytes (IEEE 802.3 minimum, less
+    /// the FCS), so the captured bytes run past the total length. Given a
+    /// 30-byte datagram padded to 60, the parser still accepts it: the check
+    /// must not take padding for a bad length.
+    #[test]
+    fn a_padded_minimum_frame_parses_as_its_datagram() {
+        let mut packet = create_test_packet();
+        packet.truncate(ETH_HLEN + 28 + 2);
+        set_total_length(&mut packet, ETH_HLEN, 30);
+        packet[ETH_HLEN + 24..ETH_HLEN + 26].copy_from_slice(&10u16.to_be_bytes());
+        packet.resize(60, 0);
+        match parse_packet_any(&packet, false) {
+            Ok(ParsedPacket::Udp(h)) => {
+                assert_eq!(h.ipv4.total_length, 30);
+                assert_eq!(h.payload_len, 2);
+            }
+            other => panic!("expected UDP, got {other:?}"),
+        }
+    }
+
+    /// A UDP length that runs past its datagram into the padding claims
+    /// bytes the sender did not send (the kernel's __udp4_lib_rcv drops it
+    /// once the datagram is trimmed to its total length).
+    #[test]
+    fn a_udp_length_running_into_the_padding_is_rejected() {
+        let mut packet = create_test_packet();
+        packet.truncate(ETH_HLEN + 28 + 2);
+        set_total_length(&mut packet, ETH_HLEN, 30);
+        packet[ETH_HLEN + 24..ETH_HLEN + 26].copy_from_slice(&24u16.to_be_bytes());
+        packet.resize(60, 0);
+        assert!(matches!(
+            parse_packet_any(&packet, false),
+            Err(ParseError::PacketTooShort { .. })
+        ));
+        assert!(matches!(
+            parse_packet(&packet, false),
+            Err(ParseError::PacketTooShort { .. })
+        ));
+    }
+
+    /// With checksums validated, a UDP length past the datagram is reported,
+    /// not sliced.
+    #[test]
+    fn a_checksummed_udp_length_past_the_datagram_is_rejected() {
+        let mut packet = create_test_packet();
+        packet[ETH_HLEN + 24..ETH_HLEN + 26].copy_from_slice(&200u16.to_be_bytes());
+        packet[ETH_HLEN + 26..ETH_HLEN + 28].copy_from_slice(&[0x12, 0x34]);
+        assert!(matches!(
+            parse_packet_any(&packet, true),
+            Err(ParseError::PacketTooShort { expected: 200, .. })
+        ));
     }
 }

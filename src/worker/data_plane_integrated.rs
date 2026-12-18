@@ -6,7 +6,6 @@
 
 use crate::logging::{Facility, Logger};
 use crate::worker::{
-    buffer_pool::BufferPool,
     unified_loop::{UnifiedConfig, UnifiedDataPlane},
     IngressChannelSet,
 };
@@ -25,23 +24,7 @@ pub fn run_unified_data_plane(
     // Extract FDs from channel sets
     let cmd_stream_fd = ingress_channels.cmd_stream_fd;
     let af_packet_fd = ingress_channels.af_packet_fd;
-
-    // Get buffer pool configuration from environment
-    let buffer_pool_small = std::env::var("MCR_BUFFER_POOL_SMALL")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
-    let buffer_pool_standard = std::env::var("MCR_BUFFER_POOL_STANDARD")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(500);
-    let buffer_pool_jumbo = std::env::var("MCR_BUFFER_POOL_JUMBO")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(200);
-
-    // Create buffer pool
-    let buffer_pool = BufferPool::new(buffer_pool_small, buffer_pool_standard, buffer_pool_jumbo);
+    let decap_listener = ingress_channels.decap_listener;
 
     // Get interface name (still needed for IP lookups)
     let interface_name = config
@@ -57,11 +40,11 @@ pub fn run_unified_data_plane(
     let mut unified = UnifiedDataPlane::new_with_socket(
         &interface_name,
         unified_config,
-        buffer_pool,
         cmd_stream_fd,
         af_packet_fd,
         logger.clone(),
     )?;
+    unified.set_decap_listener(decap_listener);
 
     logger.debug(Facility::DataPlane, "Event loop starting");
 

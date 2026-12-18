@@ -4,8 +4,8 @@
 //!
 //! This module provides real-time detection of network interface changes
 //! (add, remove, up, down) using Linux netlink sockets. When changes are
-//! detected, the global interface cache is refreshed immediately rather
-//! than waiting for the TTL to expire.
+//! detected, the global interface cache is marked stale, so the next lookup
+//! refreshes it rather than waiting for the TTL to expire.
 //!
 //! Interface events are also sent to the supervisor via a channel, enabling
 //! immediate retry of pending worker spawns when interfaces come up.
@@ -68,8 +68,14 @@ const fn align4(len: usize) -> usize {
 pub enum InterfaceEvent {
     /// Interface has come up or been added
     Up(String),
-    /// Interface has gone down or been removed
-    Down(String),
+    /// Interface has been removed (RTM_DELLINK). `ifindex` is the index it
+    /// had: the supervisor uses it to find the workers bound to the removed
+    /// device, whatever name (primary or altname) their rules use.
+    Down { name: String, ifindex: i32 },
+    /// The monitor's receive queue overran and link events were lost: the
+    /// supervisor re-checks every worker and pending spawn against the
+    /// interfaces as they are now.
+    Resync,
 }
 
 /// Newtype so we can impl `AsRawFd` for `AsyncFd`.
@@ -126,7 +132,9 @@ fn create_netlink_socket() -> std::io::Result<NetlinkSocket> {
 
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
-    addr.nl_groups = libc::RTMGRP_LINK as u32;
+    // RTMGRP_LINK is absent from bionic's libc; the rtnetlink UAPI value is stable.
+    const RTMGRP_LINK: u32 = 1;
+    addr.nl_groups = RTMGRP_LINK;
 
     let ret = unsafe {
         libc::bind(
@@ -238,11 +246,10 @@ fn parse_netlink_events(data: &[u8]) -> Vec<InterfaceEvent> {
                 Some(InterfaceEvent::Up(name))
             }
             RTM_DELLINK => {
-                let name = parse_ifname_from_nlmsg(payload).unwrap_or_else(|| {
-                    let idx = parse_ifindex_from_nlmsg(payload).unwrap_or(0);
-                    format!("index {}", idx)
-                });
-                Some(InterfaceEvent::Down(name))
+                let ifindex = parse_ifindex_from_nlmsg(payload).unwrap_or(0);
+                let name = parse_ifname_from_nlmsg(payload)
+                    .unwrap_or_else(|| format!("index {}", ifindex));
+                Some(InterfaceEvent::Down { name, ifindex })
             }
             _ => None,
         };
@@ -263,7 +270,9 @@ async fn run_netlink_monitor(
     tx: mpsc::Sender<InterfaceEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sock = create_netlink_socket()?;
-    let async_fd = AsyncFd::new(sock)?;
+    // SAFETY: `NetlinkSocket` owns its descriptor and closes it only on drop,
+    // so it stays open for the life of the AsyncFd.
+    let async_fd = unsafe { AsyncFd::register(sock) }.map_err(std::io::Error::from)?;
 
     logger.info(
         Facility::Supervisor,
@@ -309,7 +318,11 @@ async fn run_netlink_monitor(
                     );
                     continue;
                 }
-                for event in parse_netlink_events(&buf[..n]) {
+                let events = parse_netlink_events(&buf[..n]);
+                if !events.is_empty() {
+                    global_interface_cache().invalidate();
+                }
+                for event in events {
                     match &event {
                         InterfaceEvent::Up(name) => {
                             logger.debug(
@@ -320,20 +333,34 @@ async fn run_netlink_monitor(
                                 ),
                             );
                         }
-                        InterfaceEvent::Down(name) => {
+                        InterfaceEvent::Down { name, ifindex } => {
                             logger.debug(
                                 Facility::Supervisor,
-                                &format!("Netlink: interface {} removed, refreshing cache", name),
+                                &format!(
+                                    "Netlink: interface {} (ifindex {}) removed, refreshing cache",
+                                    name, ifindex
+                                ),
                             );
                         }
+                        InterfaceEvent::Resync => {}
                     }
-                    global_interface_cache().refresh();
                     let _ = tx.send(event).await;
                 }
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
                 // EINTR — signal interrupted recv(), just retry
                 continue;
+            }
+            Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                // The kernel dropped link events that did not fit the
+                // receive queue. The socket stays usable; what was lost is
+                // recovered from the interfaces' current state.
+                logger.warning(
+                    Facility::Supervisor,
+                    "Netlink monitor: receive queue overran, link events lost; resynchronising",
+                );
+                global_interface_cache().invalidate();
+                let _ = tx.send(InterfaceEvent::Resync).await;
             }
             Ok(Err(e)) => {
                 return Err(Box::new(e));
@@ -496,7 +523,10 @@ mod tests {
         let events = parse_netlink_events(&msg);
         assert_eq!(events.len(), 1);
         match &events[0] {
-            InterfaceEvent::Down(name) => assert_eq!(name, "wlan0"),
+            InterfaceEvent::Down { name, ifindex } => {
+                assert_eq!(name, "wlan0");
+                assert_eq!(*ifindex, 5);
+            }
             other => panic!("Expected Down, got {:?}", other),
         }
     }
@@ -514,7 +544,10 @@ mod tests {
             other => panic!("Expected Up(eth0), got {:?}", other),
         }
         match &events[1] {
-            InterfaceEvent::Down(name) => assert_eq!(name, "eth1"),
+            InterfaceEvent::Down { name, ifindex } => {
+                assert_eq!(name, "eth1");
+                assert_eq!(*ifindex, 3);
+            }
             other => panic!("Expected Down(eth1), got {:?}", other),
         }
     }

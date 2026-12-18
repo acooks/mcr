@@ -1,203 +1,143 @@
 # MCR Security Model
 
-This document describes the security architecture of MCR (Multicast Relay) and provides guidance for secure deployment.
+This document describes the privilege model of MCR and the capabilities that
+MCR needs. To report a vulnerability, see the
+[security policy](../SECURITY.md). For the deployment steps, see
+[GUIDE.md](./GUIDE.md).
 
-## Table of Contents
+## Processes
 
-- [Architecture Overview](#architecture-overview)
-- [Privilege Model](#privilege-model)
-  - [Supervisor Process](#supervisor-process)
-  - [Worker Processes](#worker-processes)
-- [Required Capabilities](#required-capabilities)
-- [Socket Security](#socket-security)
-- [Deployment Recommendations](#deployment-recommendations)
-- [Threat Model](#threat-model)
+| Process | Privileges | Function |
+| --- | --- | --- |
+| Supervisor (`mcrd supervisor`) | Root, or the capabilities below | Creates the capture sockets, starts the workers, holds the rules, serves the control socket. |
+| Worker (`mcrd worker`) | User `nobody` with `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` | Relays packets. |
+| `mcrctl` | Access to the control socket | Sends commands to the supervisor. |
 
-## Architecture Overview
+The supervisor does not relay packets. But with IGMP, PIM-SM or MSDP
+enabled, the supervisor receives protocol packets and parses them with its
+full privileges.
 
-MCR uses a supervisor-worker architecture for privilege separation:
+## How a Worker Starts
 
-```text
-                    ┌─────────────────────┐
-                    │     Supervisor      │
-                    │  (elevated privs)   │
-                    │                     │
-                    │  - Control socket   │
-                    │  - Worker spawning  │
-                    │  - Rule management  │
-                    └──────────┬──────────┘
-                               │
-              ┌────────────────┼────────────────┐
-              │                │                │
-              ▼                ▼                ▼
-       ┌────────────┐   ┌────────────┐   ┌────────────┐
-       │  Worker 1  │   │  Worker 2  │   │  Worker N  │
-       │ (nobody)   │   │ (nobody)   │   │ (nobody)   │
-       │            │   │            │   │            │
-       │ AF_PACKET  │   │ AF_PACKET  │   │ AF_PACKET  │
-       │ io_uring   │   │ io_uring   │   │ io_uring   │
-       └────────────┘   └────────────┘   └────────────┘
-```
+1. The supervisor creates the capture socket and binds it to the input
+   interface. This needs `CAP_NET_RAW`.
+2. The supervisor starts the worker process. The worker gets a socket pair as
+   file descriptor 3, a pipe for its log and a pipe for its statistics.
+3. The supervisor sends the command socket and the capture socket to the
+   worker with `SCM_RIGHTS`.
+4. The worker creates the UDP socket that it uses for decap rules.
+5. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
+   `CAP_SETUID` and `CAP_SETGID`.
+6. The worker keeps `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` and drops all
+   other capabilities.
 
-**Key security properties:**
+The channels between the supervisor and a worker are socket pairs and pipes.
+They have no path in the filesystem, thus other processes cannot open them.
 
-- Supervisor handles all privileged operations
-- Workers drop to `nobody:nobody` immediately after setup
-- Workers have minimal capabilities (only what they inherited before dropping privileges)
-- Each worker is isolated to specific network interfaces
+If the supervisor runs as UID 65534 and GID 65534, the worker does not change
+its user and does not change its capabilities.
 
-## Privilege Model
+## What a Worker Can Do
 
-### Supervisor Process
+After the privilege drop, the worker creates its egress sockets. A Forward
+output and an ESP output need `CAP_NET_RAW`. This is why the worker keeps it.
 
-The supervisor process runs with elevated privileges and is responsible for:
+MCR does not put a worker in a sandbox. An attacker who controls a worker
+can do these things:
 
-1. **Creating AF_PACKET sockets** - Requires `CAP_NET_RAW`
-2. **Spawning worker processes** - Creates child processes
-3. **Dropping worker privileges** - Requires `CAP_SETUID` and `CAP_SETGID`
-4. **Managing the control socket** - Accepts administrative commands
+- Use `CAP_NET_RAW` to read and send frames on all interfaces of the host,
+  not only on the interfaces in its rules.
+- Read all files that the user `nobody` can read.
 
-The supervisor never processes network traffic directly.
+The worker does not have `CAP_SETUID`, `CAP_SETGID` or `CAP_NET_ADMIN`.
 
-### Worker Processes
+## Capabilities
 
-Worker processes run as `nobody:nobody` and handle all packet forwarding:
+| Capability | Necessary | Used for |
+| --- | --- | --- |
+| `CAP_NET_RAW` | Yes | The supervisor creates capture sockets, and the raw sockets for IGMP and PIM-SM. The worker creates Forward and ESP egress sockets. |
+| `CAP_SETUID`, `CAP_SETGID` | Yes | The worker changes to the user `nobody`. |
+| `CAP_NET_BIND_SERVICE` | Yes | The worker keeps it. The supervisor also needs it for MSDP, which listens on TCP port 639. |
+| `CAP_NET_ADMIN` | No | The supervisor sets the queue of a capture socket above `net.core.rmem_max`. The IGMP querier sets its interface to receive all multicast. |
 
-1. **Receive packets** - Using inherited AF_PACKET socket
-2. **Forward packets** - Using io_uring for zero-copy transmission
-3. **Report statistics** - Via FD passed from supervisor
+A worker can keep only a capability that the supervisor has. If the
+supervisor does not have `CAP_NET_BIND_SERVICE`, the worker stops with
+`capset failure`.
 
-Workers cannot:
+Without `CAP_NET_ADMIN`, the kernel limits the queue of a capture socket to
+`net.core.rmem_max`. See [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
 
-- Create new sockets
-- Access the filesystem (beyond inherited file descriptors)
-- Escalate privileges
-- Communicate with other workers except through the supervisor
+The host must have a user with UID 65534.
 
-## Required Capabilities
+### How to Give the Capabilities
 
-MCR requires the following Linux capabilities:
+There are three methods:
 
-| Capability | Purpose | Used By |
-|------------|---------|---------|
-| `CAP_NET_RAW` | Create AF_PACKET sockets for raw packet access | Supervisor (at startup) |
-| `CAP_SETUID` | Drop worker process to nobody UID | Supervisor (when spawning workers) |
-| `CAP_SETGID` | Drop worker process to nobody GID | Supervisor (when spawning workers) |
+- Run the supervisor as root. The supervisor then has all capabilities, and
+  the workers still drop to `nobody`.
+- Use the systemd unit `packaging/systemd/mcrd.service`. It runs the
+  supervisor as the user `mcr` with ambient capabilities.
+- Set file capabilities on `mcrd` with `setcap`, or with `just set-caps` in
+  the source tree.
 
-### Setting Capabilities
+The unit file and `just set-caps` give `CAP_NET_RAW`, `CAP_SETUID` and
+`CAP_SETGID`. Add the other capabilities from the table.
 
-**File capabilities (one-time setup):**
+In a container, give the container the same capabilities.
 
-```bash
-sudo setcap 'cap_net_raw,cap_setuid,cap_setgid=eip' /usr/local/bin/mcrd
-```
+## Control Socket
 
-**Systemd ambient capabilities (recommended for production):**
+`mcrctl` and other clients send commands to the supervisor on a Unix socket.
 
-```ini
-[Service]
-User=mcr
-Group=mcr
-AmbientCapabilities=CAP_NET_RAW CAP_SETUID CAP_SETGID
-CapabilityBoundingSet=CAP_NET_RAW CAP_SETUID CAP_SETGID
-```
+- The default path is `/tmp/mcrd_control.sock`. The systemd unit uses
+  `/run/mcr/mcrd.sock`.
+- The control socket has no authentication. A process that can write to the
+  socket file can send all commands.
+- The supervisor does not set the owner or the mode of the socket file. The
+  umask of the supervisor sets the mode.
+- A client can make the supervisor write the running configuration to a path
+  that the client gives (`mcrctl config save --file`).
 
-## Socket Security
-
-MCR uses a Unix domain socket for administrative commands:
-
-### Control Socket
-
-- **Purpose:** Administrative commands (add/remove rules, list status)
-- **Default path:** `/run/mcr/control.sock`
-- **Ownership:** mcr:mcr (or the user running mcrd)
-- **Permissions:** 0660
-
-**Protection:** Only users in the mcr group can send commands.
-
-### Worker Communication
-
-Workers communicate with the supervisor using file descriptors passed via `SCM_RIGHTS` at spawn time. This approach is more secure than filesystem sockets because:
-
-- No filesystem socket that could be accessed by other processes
-- Communication channels are private between supervisor and each worker
-- No need for CAP_CHOWN to change socket ownership
-
-## Deployment Recommendations
-
-### Production Deployment
-
-1. **Use systemd** with ambient capabilities (see `packaging/systemd/mcrd.service`)
-2. **Create dedicated user** using sysusers.d (see `packaging/systemd/mcrd.sysusers`)
-3. **Restrict control socket access** to authorized users via group membership
-4. **Use separate runtime directory** at `/run/mcr/` instead of `/tmp/`
-
-### Development/Testing
-
-For development, you can use file capabilities:
+Thus access to the control socket is equal to the privileges of the
+supervisor. Put the socket in a directory that only trusted users can use:
 
 ```bash
-# One-time setup
-just set-caps
-
-# Run without sudo
-mcrd supervisor --config config.json5
+sudo install -d -m 0750 /run/mcr
+sudo mcrd supervisor --control-socket-path /run/mcr/mcrd.sock
 ```
 
-### Docker/Container Deployment
+## The systemd Unit
 
-When running in containers, add required capabilities:
+`packaging/systemd/mcrd.service` adds these limits to the capabilities:
 
-```bash
-docker run --cap-add=NET_RAW --cap-add=SETUID --cap-add=SETGID mcr
-```
+- `CapabilityBoundingSet` has the same capabilities as `AmbientCapabilities`,
+  thus the service cannot get other capabilities.
+- `ProtectSystem=strict` and `ProtectHome=yes` make the filesystem read-only
+  or hidden, apart from the runtime and state directories of the service.
+- `PrivateTmp=yes` and `PrivateDevices=yes` give the service its own `/tmp`
+  and a minimum `/dev`.
+- `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`,
+  `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`,
+  `MemoryDenyWriteExecute` and `LockPersonality` are on.
 
-Or in docker-compose.yml:
+`packaging/systemd/mcrd.sysusers` creates the user `mcr`.
 
-```yaml
-services:
-  mcr:
-    image: mcr
-    cap_add:
-      - NET_RAW
-      - SETUID
-      - SETGID
-```
+## Scope
 
-## Threat Model
+MCR has these protections:
 
-### In Scope
+- A worker has no root privileges. See
+  [What a Worker Can Do](#what-a-worker-can-do) for the limits.
+- A worker examines the headers of each packet before it uses them. It
+  counts a packet that it cannot parse in `filtered`.
+- A worker has limits: 10000 rules, 100000 flow counters and 10000 egress
+  sockets. When a queue is full, packets are dropped and counted.
 
-MCR is designed to defend against:
+MCR does not protect against these things:
 
-1. **Privilege escalation from workers** - Workers run as nobody with no capabilities
-2. **Malformed packets** - Workers validate packets before processing
-3. **Resource exhaustion** - Back-pressure mechanisms drop excess traffic
-4. **Control socket abuse** - Socket permissions restrict access
+- Bad packet content. MCR relays the payload and does not examine it.
+- A flood of traffic. MCR has no rate limit.
+- A local user who can write to the control socket.
+- An attacker who has root or physical access to the host.
 
-### Out of Scope
-
-MCR does not protect against:
-
-1. **Network-level attacks** - MCR relays packets; it does not filter malicious content
-2. **Root compromise** - If an attacker has root, they can bypass all protections
-3. **Physical access** - Physical access to the machine bypasses software protections
-4. **Denial of service** - A sufficiently powerful traffic flood will overwhelm the system
-
-### Security Considerations
-
-1. **AF_PACKET access** - Workers inherit open AF_PACKET sockets. A compromised worker could send arbitrary packets on its assigned interfaces.
-
-2. **io_uring** - Workers use io_uring for performance. While io_uring has had security vulnerabilities in the past, MCR uses a minimal subset of operations.
-
-3. **Worker communication** - Workers communicate with the supervisor via inherited file descriptors (passed via SCM_RIGHTS at spawn). These channels are private and cannot be accessed by other processes.
-
-## Reporting Security Issues
-
-If you discover a security vulnerability in MCR, please report it responsibly:
-
-1. **Do not** open a public issue
-2. Contact the maintainers privately
-3. Allow time for a fix before public disclosure
-
-See the project README for contact information.
+The [security policy](../SECURITY.md) lists the known limits.

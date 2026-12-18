@@ -114,7 +114,7 @@ Data Plane Worker Process                 Supervisor Process
 
 - Additional output sinks (file, syslog) - infrastructure exists, not yet configured
 - Metrics extraction from logs
-- Log streaming to mcrctl (see INTERACTIVE_CLI_DESIGN.md)
+- Log streaming to mcrctl (see [ROADMAP.md](../developer_docs/ROADMAP.md))
 - Runtime log level control via control socket (commands defined, not yet wired up)
 
 ## Quick Start Example

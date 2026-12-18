@@ -3,7 +3,6 @@
 **/target/
 
 # Cargo.lock for library crates (keep root Cargo.lock for reproducible builds)
-experiments/**/Cargo.lock
 
 # Coverage reports
 tarpaulin-report.html
@@ -23,3 +22,6 @@ test_results/
 
 # Local cargo config (vendor paths, cross-compilation toolchains)
 .cargo/config.toml
+
+# Local assistant state
+.claude/

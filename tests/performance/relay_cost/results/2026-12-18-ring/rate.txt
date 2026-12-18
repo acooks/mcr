@@ -1,0 +1,198 @@
+trial=1 load=0.55 relay=mcrd-old fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=2033 gen_pps=99922 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.59 relay=mcrd-new fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1533 gen_pps=99925 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.54 relay=pollrelay fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1733 gen_pps=99923   per_pkt:
+trial=1 load=1.38 relay=mcrd-old fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=2017 gen_pps=199832 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.35 relay=mcrd-new fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1550 gen_pps=199861 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.14 relay=pollrelay fanout=1 batch=1 rate=200000 sent=600000 relayed=600000 cpu_ns_per_pkt=1783 gen_pps=199859   per_pkt:
+trial=1 load=1.14 relay=mcrd-old fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1956 gen_pps=299770 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.97 relay=mcrd-new fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1533 gen_pps=299766 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.05 relay=pollrelay fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1733 gen_pps=299753   per_pkt:
+trial=1 load=1.04 relay=mcrd-old fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1708 gen_pps=399682 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.04 relay=mcrd-new fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1483 gen_pps=399664 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.04 relay=pollrelay fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200000 cpu_ns_per_pkt=1683 gen_pps=399692   per_pkt:
+trial=1 load=1.11 relay=mcrd-old fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1567 gen_pps=499621 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.02 relay=mcrd-new fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1200 gen_pps=499634 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.87 relay=pollrelay fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1540 gen_pps=499625   per_pkt:
+trial=1 load=0.87 relay=mcrd-old fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=933 gen_pps=99932 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.73 relay=mcrd-new fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=700 gen_pps=99940 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.75 relay=pollrelay fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1000 gen_pps=99928   per_pkt:
+trial=1 load=0.77 relay=mcrd-old fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=933 gen_pps=199868 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.79 relay=mcrd-new fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=700 gen_pps=199882 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.89 relay=pollrelay fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1033 gen_pps=199856   per_pkt:
+trial=1 load=0.90 relay=mcrd-old fanout=1 batch=64 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=944 gen_pps=299780 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.91 relay=mcrd-new fanout=1 batch=64 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=711 gen_pps=299756 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.77 relay=pollrelay fanout=1 batch=64 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1033 gen_pps=299769   per_pkt:
+trial=1 load=0.77 relay=mcrd-old fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=958 gen_pps=399724 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.65 relay=mcrd-new fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=708 gen_pps=399698 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.84 relay=pollrelay fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1058 gen_pps=399711   per_pkt:
+trial=1 load=1.01 relay=mcrd-old fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=960 gen_pps=499626 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.17 relay=mcrd-new fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=707 gen_pps=499557 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.24 relay=pollrelay fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500000 cpu_ns_per_pkt=1040 gen_pps=499592   per_pkt:
+trial=1 load=1.46 relay=mcrd-old fanout=1 batch=64 rate=0 sent=1000000 relayed=927191 cpu_ns_per_pkt=787 gen_pps=1318257 capture=72809 egress_full=0   per_pkt:
+trial=1 load=1.50 relay=mcrd-new fanout=1 batch=64 rate=0 sent=1000000 relayed=1000001 cpu_ns_per_pkt=760 gen_pps=1141958 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.38 relay=pollrelay fanout=1 batch=64 rate=0 sent=1000000 relayed=1000000 cpu_ns_per_pkt=720 gen_pps=1331301   per_pkt:
+trial=1 load=1.38 relay=mcrd-old fanout=3 batch=1 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=3033 gen_pps=99925 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.43 relay=mcrd-new fanout=3 batch=1 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=2567 gen_pps=99920 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.32 relay=pollrelay fanout=3 batch=1 rate=100000 sent=300000 relayed=900000 cpu_ns_per_pkt=2700 gen_pps=99924   per_pkt:
+trial=1 load=1.45 relay=mcrd-old fanout=3 batch=1 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=3050 gen_pps=199837 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.23 relay=mcrd-new fanout=3 batch=1 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=2517 gen_pps=199848 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.21 relay=pollrelay fanout=3 batch=1 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=2650 gen_pps=199844   per_pkt:
+trial=1 load=1.27 relay=mcrd-old fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2689 gen_pps=299777 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.33 relay=mcrd-new fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2411 gen_pps=299751 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.39 relay=pollrelay fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2533 gen_pps=299772   per_pkt:
+trial=1 load=1.35 relay=mcrd-old fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=2342 gen_pps=399700 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.49 relay=mcrd-new fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=2042 gen_pps=399701 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.37 relay=pollrelay fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600000 cpu_ns_per_pkt=2317 gen_pps=399672   per_pkt:
+trial=1 load=1.26 relay=mcrd-old fanout=3 batch=1 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1920 gen_pps=499611 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.06 relay=mcrd-new fanout=3 batch=1 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1773 gen_pps=499589 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.06 relay=pollrelay fanout=3 batch=1 rate=500000 sent=1500000 relayed=4500000 cpu_ns_per_pkt=1927 gen_pps=499628   per_pkt:
+trial=1 load=0.97 relay=mcrd-old fanout=3 batch=64 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=1900 gen_pps=99930 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.97 relay=mcrd-new fanout=3 batch=64 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=1533 gen_pps=99931 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.98 relay=pollrelay fanout=3 batch=64 rate=100000 sent=300000 relayed=900000 cpu_ns_per_pkt=1900 gen_pps=99937   per_pkt:
+trial=1 load=1.06 relay=mcrd-old fanout=3 batch=64 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=1933 gen_pps=199872 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.14 relay=mcrd-new fanout=3 batch=64 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=1567 gen_pps=199869 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.04 relay=pollrelay fanout=3 batch=64 rate=200000 sent=600000 relayed=1800000 cpu_ns_per_pkt=1917 gen_pps=199862   per_pkt:
+trial=1 load=1.04 relay=mcrd-old fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1922 gen_pps=299776 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.96 relay=mcrd-new fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1556 gen_pps=299790 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.81 relay=pollrelay fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1900 gen_pps=299774   per_pkt:
+trial=1 load=0.74 relay=mcrd-old fanout=3 batch=64 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=1917 gen_pps=399706 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.84 relay=mcrd-new fanout=3 batch=64 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=1542 gen_pps=399699 capture=0 egress_full=0   per_pkt:
+trial=1 load=0.94 relay=pollrelay fanout=3 batch=64 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=1867 gen_pps=399709   per_pkt:
+trial=1 load=1.02 relay=mcrd-old fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1880 gen_pps=499614 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.10 relay=mcrd-new fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1540 gen_pps=499635 capture=0 egress_full=0   per_pkt:
+trial=1 load=1.01 relay=pollrelay fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1873 gen_pps=499601   per_pkt:
+trial=1 load=1.09 relay=mcrd-old fanout=3 batch=64 rate=0 sent=1000000 relayed=1164718 cpu_ns_per_pkt=1803 gen_pps=1362446 capture=611761 egress_full=0   per_pkt:
+trial=1 load=1.00 relay=mcrd-new fanout=3 batch=64 rate=0 sent=1000000 relayed=1327410 cpu_ns_per_pkt=1559 gen_pps=1382367 capture=557530 egress_full=0   per_pkt:
+trial=1 load=1.40 relay=pollrelay fanout=3 batch=64 rate=0 sent=1000000 relayed=1272507 cpu_ns_per_pkt=1580 gen_pps=1410811   per_pkt:
+trial=2 load=1.40 relay=mcrd-old fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=2000 gen_pps=99922 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.37 relay=mcrd-new fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1533 gen_pps=99926 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.16 relay=pollrelay fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1733 gen_pps=99920   per_pkt:
+trial=2 load=1.16 relay=mcrd-old fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1967 gen_pps=199835 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.98 relay=mcrd-new fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1533 gen_pps=199853 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.98 relay=pollrelay fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1767 gen_pps=199853   per_pkt:
+trial=2 load=0.98 relay=mcrd-old fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1978 gen_pps=299734 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.99 relay=mcrd-new fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1522 gen_pps=299772 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.07 relay=pollrelay fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1722 gen_pps=299754   per_pkt:
+trial=2 load=1.06 relay=mcrd-old fanout=1 batch=1 rate=400000 sent=1200000 relayed=1199751 cpu_ns_per_pkt=1709 gen_pps=399695 capture=250 egress_full=0   per_pkt:
+trial=2 load=1.22 relay=mcrd-new fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1508 gen_pps=399713 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.03 relay=pollrelay fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200000 cpu_ns_per_pkt=1675 gen_pps=399687   per_pkt:
+trial=2 load=1.03 relay=mcrd-old fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1567 gen_pps=499568 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.87 relay=mcrd-new fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1213 gen_pps=499620 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.96 relay=pollrelay fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500000 cpu_ns_per_pkt=1547 gen_pps=499584   per_pkt:
+trial=2 load=1.05 relay=mcrd-old fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=933 gen_pps=99934 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.12 relay=mcrd-new fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=733 gen_pps=99919 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.27 relay=pollrelay fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1033 gen_pps=99931   per_pkt:
+trial=2 load=1.25 relay=mcrd-old fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=950 gen_pps=199867 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.23 relay=mcrd-new fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=717 gen_pps=199856 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.04 relay=pollrelay fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1017 gen_pps=199860   per_pkt:
+trial=2 load=1.04 relay=mcrd-old fanout=1 batch=64 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=944 gen_pps=299771 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.88 relay=mcrd-new fanout=1 batch=64 rate=300000 sent=900000 relayed=899873 cpu_ns_per_pkt=700 gen_pps=299772 capture=128 egress_full=0   per_pkt:
+trial=2 load=0.97 relay=pollrelay fanout=1 batch=64 rate=300000 sent=900000 relayed=900000 cpu_ns_per_pkt=1033 gen_pps=299782   per_pkt:
+trial=2 load=0.97 relay=mcrd-old fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=950 gen_pps=399697 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.97 relay=mcrd-new fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=700 gen_pps=399691 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.98 relay=pollrelay fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200000 cpu_ns_per_pkt=1042 gen_pps=399717   per_pkt:
+trial=2 load=1.06 relay=mcrd-old fanout=1 batch=64 rate=500000 sent=1500000 relayed=1499725 cpu_ns_per_pkt=954 gen_pps=499620 capture=276 egress_full=0   per_pkt:
+trial=2 load=1.05 relay=mcrd-new fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=707 gen_pps=499648 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.97 relay=pollrelay fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500000 cpu_ns_per_pkt=1040 gen_pps=499607   per_pkt:
+trial=2 load=0.89 relay=mcrd-old fanout=1 batch=64 rate=0 sent=1000000 relayed=925709 cpu_ns_per_pkt=789 gen_pps=1329545 capture=74291 egress_full=0   per_pkt:
+trial=2 load=0.82 relay=mcrd-new fanout=1 batch=64 rate=0 sent=1000000 relayed=1000000 cpu_ns_per_pkt=700 gen_pps=1277462 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.91 relay=pollrelay fanout=1 batch=64 rate=0 sent=1000000 relayed=1000000 cpu_ns_per_pkt=720 gen_pps=1313242   per_pkt:
+trial=2 load=0.91 relay=mcrd-old fanout=3 batch=1 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=3067 gen_pps=99924 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.84 relay=mcrd-new fanout=3 batch=1 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=2567 gen_pps=99923 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.02 relay=pollrelay fanout=3 batch=1 rate=100000 sent=300000 relayed=900000 cpu_ns_per_pkt=2700 gen_pps=99923   per_pkt:
+trial=2 load=0.94 relay=mcrd-old fanout=3 batch=1 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=3017 gen_pps=199844 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.94 relay=mcrd-new fanout=3 batch=1 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=2517 gen_pps=199867 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.95 relay=pollrelay fanout=3 batch=1 rate=200000 sent=600000 relayed=1800000 cpu_ns_per_pkt=2650 gen_pps=199840   per_pkt:
+trial=2 load=0.95 relay=mcrd-old fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2689 gen_pps=299739 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.04 relay=mcrd-new fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2411 gen_pps=299764 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.95 relay=pollrelay fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2556 gen_pps=299775   per_pkt:
+trial=2 load=1.04 relay=mcrd-old fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=2333 gen_pps=399694 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.95 relay=mcrd-new fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=2025 gen_pps=399696 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.81 relay=pollrelay fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600000 cpu_ns_per_pkt=2333 gen_pps=399719   per_pkt:
+trial=2 load=0.74 relay=mcrd-old fanout=3 batch=1 rate=500000 sent=1500000 relayed=4447981 cpu_ns_per_pkt=1929 gen_pps=499611 capture=17340 egress_full=0   per_pkt:
+trial=2 load=0.84 relay=mcrd-new fanout=3 batch=1 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1773 gen_pps=499631 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.94 relay=pollrelay fanout=3 batch=1 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1927 gen_pps=499631   per_pkt:
+trial=2 load=1.02 relay=mcrd-old fanout=3 batch=64 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=1900 gen_pps=99934 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.10 relay=mcrd-new fanout=3 batch=64 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=1533 gen_pps=99932 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.09 relay=pollrelay fanout=3 batch=64 rate=100000 sent=300000 relayed=900000 cpu_ns_per_pkt=1933 gen_pps=99928   per_pkt:
+trial=2 load=1.16 relay=mcrd-old fanout=3 batch=64 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=1900 gen_pps=199864 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.07 relay=mcrd-new fanout=3 batch=64 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=1550 gen_pps=199864 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.91 relay=pollrelay fanout=3 batch=64 rate=200000 sent=600000 relayed=1800000 cpu_ns_per_pkt=1917 gen_pps=199857   per_pkt:
+trial=2 load=0.91 relay=mcrd-old fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1933 gen_pps=299770 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.77 relay=mcrd-new fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1556 gen_pps=299780 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.79 relay=pollrelay fanout=3 batch=64 rate=300000 sent=900000 relayed=2700000 cpu_ns_per_pkt=1900 gen_pps=299778   per_pkt:
+trial=2 load=0.80 relay=mcrd-old fanout=3 batch=64 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=1900 gen_pps=399709 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.90 relay=mcrd-new fanout=3 batch=64 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=1550 gen_pps=399713 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.99 relay=pollrelay fanout=3 batch=64 rate=400000 sent=1200000 relayed=3600000 cpu_ns_per_pkt=1883 gen_pps=399701   per_pkt:
+trial=2 load=1.15 relay=mcrd-old fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1887 gen_pps=499612 capture=0 egress_full=0   per_pkt:
+trial=2 load=1.06 relay=mcrd-new fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1553 gen_pps=499650 capture=0 egress_full=0   per_pkt:
+trial=2 load=0.89 relay=pollrelay fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500000 cpu_ns_per_pkt=1873 gen_pps=499593   per_pkt:
+trial=2 load=0.89 relay=mcrd-old fanout=3 batch=64 rate=0 sent=1000000 relayed=1071213 cpu_ns_per_pkt=1820 gen_pps=1475554 capture=642929 egress_full=0   per_pkt:
+trial=2 load=0.90 relay=mcrd-new fanout=3 batch=64 rate=0 sent=1000000 relayed=1438308 cpu_ns_per_pkt=1564 gen_pps=1278987 capture=520564 egress_full=0   per_pkt:
+trial=2 load=0.91 relay=pollrelay fanout=3 batch=64 rate=0 sent=1000000 relayed=1265310 cpu_ns_per_pkt=1589 gen_pps=1409468   per_pkt:
+trial=3 load=0.91 relay=mcrd-old fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=2033 gen_pps=99936 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.84 relay=mcrd-new fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1533 gen_pps=99924 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.86 relay=pollrelay fanout=1 batch=1 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=1733 gen_pps=99921   per_pkt:
+trial=3 load=0.87 relay=mcrd-old fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=2017 gen_pps=199841 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.96 relay=mcrd-new fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1517 gen_pps=199839 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.96 relay=pollrelay fanout=1 batch=1 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1767 gen_pps=199833   per_pkt:
+trial=3 load=0.97 relay=mcrd-old fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=2000 gen_pps=299762 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.13 relay=mcrd-new fanout=1 batch=1 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1511 gen_pps=299765 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.12 relay=pollrelay fanout=1 batch=1 rate=300000 sent=900000 relayed=900000 cpu_ns_per_pkt=1767 gen_pps=299770   per_pkt:
+trial=3 load=1.11 relay=mcrd-old fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1725 gen_pps=399711 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.94 relay=mcrd-new fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1508 gen_pps=399681 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.02 relay=pollrelay fanout=1 batch=1 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1683 gen_pps=399706   per_pkt:
+trial=3 load=1.18 relay=mcrd-old fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1573 gen_pps=499633 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.41 relay=mcrd-new fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1220 gen_pps=499627 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.46 relay=pollrelay fanout=1 batch=1 rate=500000 sent=1500000 relayed=1500000 cpu_ns_per_pkt=1540 gen_pps=499619   per_pkt:
+trial=3 load=1.42 relay=mcrd-old fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=967 gen_pps=99930 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.39 relay=mcrd-new fanout=1 batch=64 rate=100000 sent=300000 relayed=300001 cpu_ns_per_pkt=700 gen_pps=99936 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.27 relay=pollrelay fanout=1 batch=64 rate=100000 sent=300000 relayed=300000 cpu_ns_per_pkt=1033 gen_pps=99932   per_pkt:
+trial=3 load=1.17 relay=mcrd-old fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=950 gen_pps=199880 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.08 relay=mcrd-new fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=717 gen_pps=199862 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.15 relay=pollrelay fanout=1 batch=64 rate=200000 sent=600000 relayed=600001 cpu_ns_per_pkt=1033 gen_pps=199859   per_pkt:
+trial=3 load=1.05 relay=mcrd-old fanout=1 batch=64 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=956 gen_pps=299786 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.21 relay=mcrd-new fanout=1 batch=64 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=711 gen_pps=299765 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.27 relay=pollrelay fanout=1 batch=64 rate=300000 sent=900000 relayed=900001 cpu_ns_per_pkt=1044 gen_pps=299775   per_pkt:
+trial=3 load=1.25 relay=mcrd-old fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=950 gen_pps=399695 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.23 relay=mcrd-new fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=708 gen_pps=399681 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.21 relay=pollrelay fanout=1 batch=64 rate=400000 sent=1200000 relayed=1200001 cpu_ns_per_pkt=1042 gen_pps=399696   per_pkt:
+trial=3 load=1.20 relay=mcrd-old fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=960 gen_pps=499618 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.18 relay=mcrd-new fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=753 gen_pps=499603 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.08 relay=pollrelay fanout=1 batch=64 rate=500000 sent=1500000 relayed=1500001 cpu_ns_per_pkt=1093 gen_pps=499651   per_pkt:
+trial=3 load=0.99 relay=mcrd-old fanout=1 batch=64 rate=0 sent=1000000 relayed=880670 cpu_ns_per_pkt=829 gen_pps=1306310 capture=119330 egress_full=0   per_pkt:
+trial=3 load=0.99 relay=mcrd-new fanout=1 batch=64 rate=0 sent=1000000 relayed=998681 cpu_ns_per_pkt=701 gen_pps=1260605 capture=1319 egress_full=0   per_pkt:
+trial=3 load=0.91 relay=pollrelay fanout=1 batch=64 rate=0 sent=1000000 relayed=1000000 cpu_ns_per_pkt=730 gen_pps=1286010   per_pkt:
+trial=3 load=0.91 relay=mcrd-old fanout=3 batch=1 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=3100 gen_pps=99925 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.00 relay=mcrd-new fanout=3 batch=1 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=2567 gen_pps=99921 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.00 relay=pollrelay fanout=3 batch=1 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=2700 gen_pps=99926   per_pkt:
+trial=3 load=1.08 relay=mcrd-old fanout=3 batch=1 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=3017 gen_pps=199846 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.07 relay=mcrd-new fanout=3 batch=1 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=2517 gen_pps=199854 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.15 relay=pollrelay fanout=3 batch=1 rate=200000 sent=600000 relayed=1800000 cpu_ns_per_pkt=2650 gen_pps=199850   per_pkt:
+trial=3 load=1.14 relay=mcrd-old fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2667 gen_pps=299770 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.04 relay=mcrd-new fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2422 gen_pps=299776 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.88 relay=pollrelay fanout=3 batch=1 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=2544 gen_pps=299790   per_pkt:
+trial=3 load=0.88 relay=mcrd-old fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=2342 gen_pps=399698 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.75 relay=mcrd-new fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=2025 gen_pps=399698 capture=0 egress_full=0   per_pkt:
+trial=3 load=0.85 relay=pollrelay fanout=3 batch=1 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=2308 gen_pps=399701   per_pkt:
+trial=3 load=1.58 relay=mcrd-old fanout=3 batch=1 rate=500000 sent=1500000 relayed=4495549 cpu_ns_per_pkt=1929 gen_pps=499590 capture=1484 egress_full=0   per_pkt:
+trial=3 load=1.61 relay=mcrd-new fanout=3 batch=1 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1800 gen_pps=499589 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.65 relay=pollrelay fanout=3 batch=1 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1920 gen_pps=499630   per_pkt:
+trial=3 load=1.67 relay=mcrd-old fanout=3 batch=64 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=1933 gen_pps=99936 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.62 relay=mcrd-new fanout=3 batch=64 rate=100000 sent=300000 relayed=900001 cpu_ns_per_pkt=1533 gen_pps=99936 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.37 relay=pollrelay fanout=3 batch=64 rate=100000 sent=300000 relayed=900000 cpu_ns_per_pkt=1900 gen_pps=99937   per_pkt:
+trial=3 load=1.37 relay=mcrd-old fanout=3 batch=64 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=1917 gen_pps=199856 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.16 relay=mcrd-new fanout=3 batch=64 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=1567 gen_pps=199857 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.23 relay=pollrelay fanout=3 batch=64 rate=200000 sent=600000 relayed=1800001 cpu_ns_per_pkt=1917 gen_pps=199871   per_pkt:
+trial=3 load=1.21 relay=mcrd-old fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1911 gen_pps=299768 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.27 relay=mcrd-new fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1578 gen_pps=299778 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.25 relay=pollrelay fanout=3 batch=64 rate=300000 sent=900000 relayed=2700001 cpu_ns_per_pkt=1911 gen_pps=299774   per_pkt:
+trial=3 load=1.31 relay=mcrd-old fanout=3 batch=64 rate=400000 sent=1200000 relayed=3593647 cpu_ns_per_pkt=1920 gen_pps=399714 capture=2118 egress_full=0   per_pkt:
+trial=3 load=1.37 relay=mcrd-new fanout=3 batch=64 rate=400000 sent=1200000 relayed=3599215 cpu_ns_per_pkt=1567 gen_pps=399731 capture=262 egress_full=0   per_pkt:
+trial=3 load=1.23 relay=pollrelay fanout=3 batch=64 rate=400000 sent=1200000 relayed=3600001 cpu_ns_per_pkt=1892 gen_pps=399716   per_pkt:
+trial=3 load=1.23 relay=mcrd-old fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1887 gen_pps=499670 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.04 relay=mcrd-new fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500001 cpu_ns_per_pkt=1560 gen_pps=499632 capture=0 egress_full=0   per_pkt:
+trial=3 load=1.12 relay=pollrelay fanout=3 batch=64 rate=500000 sent=1500000 relayed=4500000 cpu_ns_per_pkt=1887 gen_pps=499613   per_pkt:
+trial=3 load=1.19 relay=mcrd-old fanout=3 batch=64 rate=0 sent=1000000 relayed=1056237 cpu_ns_per_pkt=1818 gen_pps=1489227 capture=647921 egress_full=0   per_pkt:
+trial=3 load=1.19 relay=mcrd-new fanout=3 batch=64 rate=0 sent=1000000 relayed=1326652 cpu_ns_per_pkt=1560 gen_pps=1390137 capture=557783 egress_full=0   per_pkt:
+trial=3 load=1.09 relay=pollrelay fanout=3 batch=64 rate=0 sent=1000000 relayed=1258011 cpu_ns_per_pkt=1598 gen_pps=1412107   per_pkt:

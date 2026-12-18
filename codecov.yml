@@ -23,7 +23,6 @@ coverage:
 # Ignore these paths in coverage reports
 ignore:
   - "src/main.rs"           # Entry point, minimal logic
-  - "experiments/**"         # Experimental code
   - "tests/**"              # Test code itself
   - "benches/**"            # Benchmarks
 

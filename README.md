@@ -1,110 +1,83 @@
-# MCR: A High-Performance Userspace Multicast Relay
+# MCR: A Userspace Multicast Relay for Linux
 
 [![Build Status](https://github.com/acooks/mcr/actions/workflows/rust.yml/badge.svg)](https://github.com/acooks/mcr/actions/workflows/rust.yml)
 [![codecov](https://codecov.io/gh/acooks/mcr/graph/badge.svg)](https://codecov.io/gh/acooks/mcr)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./licenses.html)
 
-**MCR** is a specialized, high-performance multicast relay for Linux, designed to forward multicast traffic between network segments where conventional routing is impossible or inefficient.
+MCR relays multicast UDP packets from one network interface to other interfaces on Linux.
+MCR captures each packet below the kernel's IP stack.
+Thus the kernel's Reverse Path Forwarding (RPF) check cannot drop a packet from a source that has no return route.
+[Why Use MCR](./user_docs/WHY_USE_MCR.md) explains the problem and the method.
 
-It is built for engineers who face challenges with kernel-level multicast forwarding, such as the Reverse Path Forwarding (RPF) check, and require a flexible, scalable, and extremely fast userspace solution.
+MCR has three binaries: `mcrd` is the relay, `mcrctl` is the control client, and `mcrgen` is a traffic generator for tests.
 
----
+## Features
 
-## Key Features
+- A rule relays one input to one output or to many outputs.
+- An input or an output can be a group or a unicast address. For example, MCR relays a group into a VPN tunnel.
+- Each rule uses one of two egress modes, Republish or Forward. See the [Reference Manual](./user_docs/REFERENCE.md).
+- `mcrctl` adds and removes rules while MCR runs. A JSON5 configuration file gives the rules at start.
+- MCR includes an IGMP querier, PIM-SM and MSDP. See [Protocol Capabilities](./user_docs/PROTOCOL_CAPABILITIES.md).
+- MCR counts each drop in a named counter and logs the counters. See the [Operational Guide](./user_docs/OPERATIONAL_GUIDE.md).
 
-- **High Performance:** Built on `io_uring` for asynchronous I/O and zero-copy forwarding, achieving near line-rate speeds.
-- **Bypass RPF Checks:** Captures raw Ethernet frames (`AF_PACKET`) to sidestep kernel routing restrictions.
-- **Flexible Forwarding:** Supports 1-to-1, 1-to-many (fan-out), and multicast-to-unicast (tunneling) scenarios.
-- **Dynamic Control:** Add or remove forwarding rules at runtime via a CLI or JSON5 API without restarting the daemon.
-- **Protocol Support:** IGMPv2 querier for group membership tracking and PIM-SM for dynamic multicast routing.
-- **Observability:** Specialized "at-a-glance" statistics for monitoring high-throughput flows.
+MCR relays IPv4 only.
 
----
+## How MCR Works
 
-## The Problem MCR Solves
+The supervisor is the parent `mcrd` process.
+It starts the workers, sends them the rules, and serves the control socket.
+Each worker relays the packets of one interface on one thread.
 
-In many modern network environments—such as broadcast media facilities, financial data centers, or complex cloud VPCs—multicast traffic needs to traverse network boundaries that are not cleanly routable. Attempting to forward this traffic with standard routers often fails due to the kernel's strict RPF check, which drops packets that arrive on an interface other than the one the kernel would use to route back to the source.
+A worker polls its capture socket, an `AF_PACKET` socket, with `io_uring`.
+The kernel writes each captured packet into a receive ring that the worker maps into its memory.
+The worker reads the packets there, without a system call or a copy.
+The worker sends each copy with a non-blocking `send` or `sendmsg` call.
+If an egress socket cannot take a copy, the worker drops the copy and counts the drop.
 
-**MCR is the solution for this exact problem.** By operating at Layer 2 and using raw `AF_PACKET` sockets, it can receive multicast packets from one network interface and re-transmit them on another, completely bypassing the kernel's IP-layer routing and RPF enforcement.
-
-### Who is MCR for?
-
-- **Network Architects & Cloud Engineers:** Bridge multicast traffic (e.g., discovery protocols, service announcements) between different VPCs, subnets, or physical network segments without complex routing changes.
-- **Broadcast & Media Engineers:** Reliably transport high-bitrate media streams (e.g., SMPTE 2110) across network boundaries in production and lab environments.
-- **Financial Services Developers:** Distribute real-time market data feeds across multiple isolated networks with minimal and predictable latency.
-
----
-
-## Architecture: Performance by Design
-
-MCR is architected from the ground up for maximum throughput and minimal latency. The design combines several modern Linux technologies to achieve near line-rate speeds.
-
-- **Userspace Operation:** Provides maximum flexibility and control, avoiding the limitations and overhead of kernel-level forwarding.
-- **`io_uring` for Asynchronous I/O:** Utilizes Linux's most advanced I/O interface to dramatically reduce syscall overhead and minimize kernel-userspace context switching.
-- **`AF_PACKET` for Raw Sockets:** Reads and writes raw Ethernet frames, allowing for efficient processing and bypassing the kernel's IP stack.
-- **Single-Threaded, Unified Event Loop:** A single thread handles ingress, processing, and egress within one `io_uring` instance, eliminating cross-thread communication overhead and maximizing cache efficiency.
-- **Zero-Copy Fan-Out:** A single ingress packet can be efficiently replicated to multiple egress destinations using a zero-copy `Arc<[u8]>` based architecture.
-
-This combination of technologies allows MCR to operate at speeds approaching line-rate, typically limited only by the underlying hardware.
-
----
+If an interface has more than one worker, the kernel divides its packets between the workers with `PACKET_FANOUT_CPU`.
+See [Architecture](./developer_docs/ARCHITECTURE.md) for the details. Measured figures and the method are in [Performance](./developer_docs/PERFORMANCE.md).
 
 ## Quick Start
 
-### Prerequisites
+MCR needs Linux kernel 5.6 or later and the Rust toolchain.
+The commands below run MCR as root.
 
-- **Linux kernel 5.6+** (recommended: 5.10+ LTS)
-- Rust toolchain (latest stable)
-
-### Build
+Build the binaries and start the supervisor:
 
 ```bash
 cargo build --release
+sudo ./target/release/mcrd supervisor
 ```
 
-### Run
+In a second terminal, add a rule and examine it:
 
 ```bash
-# Start the daemon
-sudo ./target/release/mcrd supervisor
-
-# Add a forwarding rule (in another terminal)
-./target/release/mcrctl add \
-    --input-interface eth0 \
-    --input-group 239.1.1.1 \
-    --input-port 5000 \
-    --outputs 239.2.2.2:6000:eth1
-
-# Check status
-./target/release/mcrctl list
-./target/release/mcrctl stats
-
-# View protocol state (when PIM/IGMP enabled)
-./target/release/mcrctl pim neighbors
-./target/release/mcrctl igmp groups
-./target/release/mcrctl mroute
+sudo ./target/release/mcrctl add --input-interface eth0 --input-group 239.1.1.1 \
+    --input-port 5000 --outputs 239.2.2.2:6000:eth1
+sudo ./target/release/mcrctl list
+sudo ./target/release/mcrctl stats
 ```
 
-For detailed usage, see the [User Guide](./user_docs/GUIDE.md).
-
----
+The rule relays group `239.1.1.1`, UDP port 5000, from `eth0` to group `239.2.2.2`, port 6000, on `eth1`.
+The [User Guide](./user_docs/GUIDE.md) continues from here.
 
 ## Documentation
 
-This project provides separate documentation for users and developers.
+For users:
 
-### For Users
+- [User Guide](./user_docs/GUIDE.md): first run, common operations, deployment and known limits.
+- [Reference Manual](./user_docs/REFERENCE.md): options, commands, configuration fields, kernel requirements and egress modes.
+- [Operational Guide](./user_docs/OPERATIONAL_GUIDE.md): how to read the statistics lines.
+- [Troubleshooting Guide](./user_docs/TROUBLESHOOTING.md): symptoms, causes and fixes.
+- [Security Model](./user_docs/SECURITY.md): privileges and capabilities.
+- [Protocol Capabilities](./user_docs/PROTOCOL_CAPABILITIES.md): IGMP, PIM-SM and MSDP.
+- [Quick Performance Test](./user_docs/QUICK_TEST.md): a throughput check in a network namespace.
+- [Network Namespaces](./user_docs/NAMESPACE_DEPLOYMENT.md): MCR in Linux network namespaces, and more than one instance on a host.
+- [Why Use MCR](./user_docs/WHY_USE_MCR.md): the RPF problem, the method, and a comparison with `socat`.
 
-- **[User Guide](./user_docs/GUIDE.md):** A quick-start guide to get MCR up and running.
-- **[Reference Manual](./user_docs/REFERENCE.md):** The complete reference for configuring MCR, including kernel tuning, environment variables, and control plane commands.
-- **[Protocol Capabilities](./user_docs/PROTOCOL_CAPABILITIES.md):** IGMP, PIM-SM, and MSDP protocol support, including hybrid static + dynamic deployments.
-- **[WHY_USE_MCR.md](./user_docs/WHY_USE_MCR.md):** Explains the core problem MCR solves and compares it to other tools like `socat`.
+For developers:
 
-### For Developers
-
-- **[DEVELOPER_DOCS](./developer_docs/README.md):** The main entry point for all developer-focused documentation, including architecture, testing, and contribution guidelines.
-
----
+- [Developer Documentation](./developer_docs/README.md): architecture, build, tests and contribution rules.
 
 ## License
 
@@ -115,8 +88,6 @@ This project is dual-licensed under either of:
 
 at your option.
 
----
-
 ## Contributing
 
-We welcome contributions! Please see the [Contributing Guide](./developer_docs/CONTRIBUTING.md) for details on how to get started.
+See the [Contributing Guide](./developer_docs/CONTRIBUTING.md).

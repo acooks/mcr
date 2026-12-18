@@ -17,7 +17,22 @@ pub mod protocols;
 
 /// Protocol version for supervisor-client communication.
 /// Increment when making breaking changes to SupervisorCommand or Response.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// v2: AddEncapRule / AddDecapRule (NBMA head-end replication —
+/// wrap captured group ESP in the UDP shim toward unicast-only neighbours,
+/// and the symmetric decap ingress). Clients gate on GetVersion >= 2.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Encap shim: an 8-byte header prepended to the captured IP
+/// datagram, sent as a UDP payload to each subscribed NBMA neighbour:
+/// magic (u16 BE) | version (u8) | reserved (u8) | vni (u32 BE).
+/// The inner frame is carried VERBATIM (ciphertext untouched — zero crypto
+/// at the relay); the receiver's decap rule strips the shim and re-emits
+/// the inner frame, so its receivers decrypt it as if it arrived natively.
+pub const ENCAP_SHIM_MAGIC: u16 = 0x4D43;
+/// Shim format version.
+pub const ENCAP_SHIM_VERSION: u8 = 1;
+/// Total shim length in bytes.
+pub const ENCAP_SHIM_LEN: usize = 8;
 
 /// IP protocol numbers for PIM, IGMP, and ESP
 pub const IP_PROTO_IGMP: u8 = 2;
@@ -41,9 +56,22 @@ pub enum EgressMode {
     /// Compatible with all interface types (VPNs, tunnels, etc.).
     #[default]
     Republish,
-    /// Preserve original IP packet (header + payload) via IP_HDRINCL.
+    /// Preserve original IP packet (header + payload) via AF_PACKET L2 egress.
+    /// Bypasses XFRM and nftables by constructing a raw Ethernet frame.
     /// Used for transit relay (source IP preservation) and non-UDP protocols (ESP).
     Forward,
+    /// Wrap the captured IP datagram (header + payload, verbatim)
+    /// in the 8-byte encap shim and send it as a plain UDP payload to each
+    /// output's unicast destination (`group` field = neighbour address,
+    /// `port` = shim port). Head-end replication toward NBMA neighbours.
+    Encap {
+        /// VXLAN Network Identifier carried in the shim header.
+        vni: u32,
+    },
+    /// The symmetric ingress. Matches shim UDP datagrams, strips
+    /// the shim, and re-emits the inner IP frame at L2 on each output
+    /// interface (Forward-style; dst MAC derived from the inner IP dst).
+    Decap,
 }
 
 /// TTL handling policy for Forward-mode egress.
@@ -137,6 +165,24 @@ pub enum WorkerStatus {
     Restarting { backoff_ms: u64 },
 }
 
+/// A data plane worker's packet counters since it started.
+pub type WorkerCounters = worker::unified_loop::UnifiedStats;
+
+/// What a data plane worker sends on its stats pipe each reporting interval.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WorkerReport {
+    pub flows: Vec<FlowStats>,
+    pub counters: WorkerCounters,
+}
+
+/// One worker's counters as of its latest report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkerStats {
+    pub pid: u32,
+    pub interface: Option<String>,
+    pub counters: WorkerCounters,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct WorkerInfo {
     pub pid: u32,
@@ -174,12 +220,9 @@ pub enum Command {
         #[clap(long, default_value = "/tmp/mcrd_control.sock")]
         control_socket_path: PathBuf,
 
-        /// Network interface for data plane workers to listen on.
-        /// This is required for PACKET_FANOUT_CPU: all workers must bind to the same interface
-        /// with a shared fanout_group_id, allowing the kernel to distribute packets to the
-        /// worker running on the CPU that received the packet (for optimal cache locality).
-        /// Note: ForwardingRule.input_interface serves a different purpose - it will be used
-        /// for rule filtering in multi-interface scenarios. See MULTI_INTERFACE_ARCHITECTURE.md.
+        /// Not used. Workers capture on the interfaces that the configuration
+        /// names: rule inputs and outputs, and `pinning` keys. See
+        /// developer_docs/WORKERS_AND_CPUS.md.
         #[clap(long, default_value = "lo")]
         interface: String,
 
@@ -193,6 +236,9 @@ pub enum Command {
         data_plane: bool,
         #[arg(long)]
         core_id: Option<u32>,
+        /// Pin the worker to `core_id` (a `pinning` entry names its core)
+        #[arg(long)]
+        pin_cpu: bool,
         #[arg(long)]
         input_interface_name: Option<String>,
         #[arg(long)]
@@ -215,6 +261,8 @@ pub enum Command {
 pub struct DataPlaneConfig {
     pub supervisor_pid: u32, // PID of the supervisor process (for shared memory paths)
     pub core_id: Option<u32>,
+    /// Pin the worker to `core_id`; otherwise the scheduler places it
+    pub pin_cpu: bool,
     pub input_interface_name: Option<String>,
     pub input_group: Option<Ipv4Addr>,
     pub input_port: Option<u16>,
@@ -236,6 +284,28 @@ pub struct OutputDestination {
     /// Explicit source IP for egress socket binding.
     /// If None, the source IP is derived from the output interface's IP address.
     /// Use this when forwarding to unnumbered interfaces (e.g., veths without IP addresses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<Ipv4Addr>,
+    /// Explicit destination MAC for Forward mode egress.
+    /// When present, used directly instead of deriving from the group IP.
+    /// Required for unicast ESP delivery to a known next hop, where RFC 1112
+    /// multicast MAC derivation doesn't apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_mac: Option<[u8; 6]>,
+}
+
+/// One output of an `AddEncapRule`: the captured datagram is shim-wrapped
+/// and sent as a UDP payload to `dst:port` out of `interface`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct EncapOutput {
+    pub dst: Ipv4Addr,
+    pub port: u16,
+    pub interface: String,
+    /// Explicit source IP for the outer UDP send. REQUIRED in practice for
+    /// WireGuard interfaces with no IPv4 address — without it the egress
+    /// socket cannot bind and the output is dropped. The caller passes its
+    /// endpoint address (owned host-wide, so bind succeeds regardless of
+    /// `SO_BINDTODEVICE`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ip: Option<Ipv4Addr>,
 }
@@ -267,6 +337,44 @@ pub enum SupervisorCommand {
         #[serde(default)]
         ttl_policy: TtlPolicy,
     },
+    /// Head-end replication toward NBMA (unicast-only) neighbours:
+    /// capture like `AddRule` (input interface/group/protocol/source) and
+    /// send one shim-wrapped unicast copy of the captured IP datagram per
+    /// output. Protocol v2+.
+    AddEncapRule {
+        #[serde(default = "default_rule_id")]
+        rule_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input_interface: String,
+        input_group: Ipv4Addr,
+        /// Must be 50 (ESP): only encrypted group frames are wrapped.
+        #[serde(default = "default_udp_protocol")]
+        input_protocol: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_source: Option<Ipv4Addr>,
+        /// Carried in the shim header for the receiver's decap.
+        vni: u32,
+        outputs: Vec<EncapOutput>,
+    },
+    /// Decap ingress: receive the shim UDP datagrams addressed to
+    /// this host at `port` (a bound UDP listener, so the kernel's own
+    /// delivery checks apply), strip the shim, and re-emit the inner IP
+    /// frame at L2 on each output interface. A wrapper in transit to
+    /// another host is that host's to unwrap. `input_interface` picks the
+    /// worker that binds the listener; the listener does not check which
+    /// interface a wrapper arrived on. Protocol v2+.
+    AddDecapRule {
+        #[serde(default = "default_rule_id")]
+        rule_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input_interface: String,
+        /// Shim UDP destination port to match.
+        port: u16,
+        /// Interfaces to re-emit the inner frame on.
+        outputs: Vec<String>,
+    },
     RemoveRule {
         rule_id: String,
     },
@@ -276,6 +384,8 @@ pub enum SupervisorCommand {
     },
     ListRules,
     GetStats,
+    /// Each worker's packet counters: received, matched, filtered, dropped
+    GetWorkerStats,
     ListWorkers,
     /// Health check - returns OK if supervisor is ready to process traffic
     Ping,
@@ -425,6 +535,7 @@ pub enum Response {
     Error(String),
     Rules(Vec<ForwardingRule>),
     Stats(Vec<FlowStats>),
+    WorkerStats(Vec<WorkerStats>),
     Workers(Vec<WorkerInfo>),
     LogLevels {
         global: logging::Severity,
@@ -942,6 +1053,14 @@ pub struct ForwardingRule {
 pub struct FlowStats {
     pub input_group: Ipv4Addr,
     pub input_port: u16,
+    /// Outer source address of the flow's packets. Flows from different
+    /// sources to the same group are counted apart, so a reader can tell
+    /// which source stopped arriving. Absent from older daemons.
+    #[serde(default)]
+    pub input_source: Option<Ipv4Addr>,
+    /// Interface the flow's packets arrived on. Absent from older daemons.
+    #[serde(default)]
+    pub input_interface: Option<String>,
     /// IP protocol number (default: 17 = UDP, 50 = ESP)
     #[serde(default = "default_udp_protocol")]
     pub input_protocol: u8,
@@ -977,7 +1096,7 @@ pub enum WorkerResponse {
     SyncRulesAck {
         /// Number of rules now in the worker's ruleset
         rule_count: usize,
-        /// Hash of the ruleset for verification
+        /// `compute_ruleset_hash` over the `SyncRules` rules this answers
         ruleset_hash: u64,
     },
     /// Error response
@@ -1003,14 +1122,26 @@ fn default_rule_id() -> String {
     String::new()
 }
 
-/// Generate a stable rule ID from the input tuple (interface, group, port, protocol).
-/// This produces a deterministic 16-character hex string that is stable across reloads.
-pub fn generate_rule_id(interface: &str, group: Ipv4Addr, port: u16, protocol: u8) -> String {
+/// Generate a stable rule ID from the input tuple (interface, group, port,
+/// protocol, and source when there is one). This produces a deterministic
+/// 16-character hex string that is stable across reloads. Workers keep one
+/// rule per source, so rules for different sources need different IDs; a
+/// rule without a source hashes as it always has.
+pub fn generate_rule_id(
+    interface: &str,
+    group: Ipv4Addr,
+    port: u16,
+    protocol: u8,
+    source: Option<Ipv4Addr>,
+) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     interface.hash(&mut hasher);
     group.hash(&mut hasher);
     port.hash(&mut hasher);
     protocol.hash(&mut hasher);
+    if let Some(source) = source {
+        source.hash(&mut hasher);
+    }
     format!("{:016x}", hasher.finish())
 }
 
@@ -1054,6 +1185,7 @@ mod tests {
                 interface: "127.0.0.1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1113,6 +1245,8 @@ mod tests {
         let stats = FlowStats {
             input_group: "224.0.0.1".parse().unwrap(),
             input_port: 5000,
+            input_source: None,
+            input_interface: None,
             input_protocol: 17,
             packets_relayed: 100,
             bytes_relayed: 12345,
@@ -1141,6 +1275,7 @@ mod tests {
                 interface: "127.0.0.1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1167,6 +1302,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1216,6 +1352,8 @@ mod tests {
         let stats = FlowStats {
             input_group: "224.0.0.1".parse().unwrap(),
             input_port: 5000,
+            input_source: None,
+            input_interface: None,
             input_protocol: 17,
             packets_relayed: 100,
             bytes_relayed: 12345,
@@ -1239,8 +1377,8 @@ mod tests {
     #[test]
     fn test_generate_rule_id_is_stable() {
         // Same inputs should produce same ID
-        let id1 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17);
-        let id2 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17);
+        let id1 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17, None);
+        let id2 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 17, None);
         assert_eq!(id1, id2, "Same inputs should generate same ID");
 
         // ID should be 16 hex characters
@@ -1251,17 +1389,17 @@ mod tests {
         );
 
         // Different inputs should produce different IDs
-        let id3 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5001, 17);
+        let id3 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5001, 17, None);
         assert_ne!(id1, id3, "Different port should generate different ID");
 
-        let id4 = generate_rule_id("eth1", "224.0.0.1".parse().unwrap(), 5000, 17);
+        let id4 = generate_rule_id("eth1", "224.0.0.1".parse().unwrap(), 5000, 17, None);
         assert_ne!(id1, id4, "Different interface should generate different ID");
 
-        let id5 = generate_rule_id("eth0", "224.0.0.2".parse().unwrap(), 5000, 17);
+        let id5 = generate_rule_id("eth0", "224.0.0.2".parse().unwrap(), 5000, 17, None);
         assert_ne!(id1, id5, "Different group should generate different ID");
 
         // Different protocol should generate different ID
-        let id6 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 50);
+        let id6 = generate_rule_id("eth0", "224.0.0.1".parse().unwrap(), 5000, 50, None);
         assert_ne!(id1, id6, "Different protocol should generate different ID");
     }
 
@@ -1429,6 +1567,7 @@ mod tests {
                 interface: "eth1".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Republish,
             ttl_policy: TtlPolicy::Decrement,
@@ -1490,6 +1629,8 @@ mod tests {
         let stats = FlowStats {
             input_group: "239.255.0.100".parse().unwrap(),
             input_port: 0,
+            input_source: None,
+            input_interface: None,
             input_protocol: 50,
             packets_relayed: 1000,
             bytes_relayed: 500000,
@@ -1577,6 +1718,7 @@ mod tests {
                 interface: "vr-link2".into(),
                 ttl: None,
                 source_ip: None,
+                dst_mac: None,
             }],
             egress: EgressMode::Forward,
             ttl_policy: TtlPolicy::Decrement,

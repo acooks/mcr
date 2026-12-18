@@ -5,17 +5,14 @@
 //! This module handles spawning, monitoring, and managing data plane worker processes.
 //! Workers are spawned per-interface with configurable core pinning and fanout groups.
 
-use super::send_sink;
+use super::{frame, send_frame};
 use anyhow::Result;
 use std::collections::HashMap;
-#[cfg(not(feature = "testing"))]
-use std::os::unix::io::FromRawFd;
-use std::os::unix::io::{AsRawFd, IntoRawFd};
+use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::Duration;
-use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use crate::logging::{Facility, Logger};
 use crate::{log_debug, log_info, log_warning, RelayCommand};
@@ -39,6 +36,8 @@ pub(super) type CmdStreamWithInterface = (String, Arc<tokio::sync::Mutex<UnixStr
 /// returned by `spawn_data_plane_worker()`.
 pub(super) struct SpawnedWorker {
     pub child: tokio::process::Child,
+    /// Ifindex the worker's capture socket is bound to
+    pub ifindex: i32,
     pub ingress_cmd_stream: UnixStream,
     pub log_pipe: Option<std::os::unix::io::OwnedFd>,
     pub stats_pipe: Option<std::os::unix::io::OwnedFd>,
@@ -60,6 +59,12 @@ pub(super) struct Worker {
     pub(super) log_pipe: Option<std::os::unix::io::OwnedFd>,
     #[cfg_attr(feature = "testing", allow(dead_code))]
     pub(super) stats_pipe: Option<std::os::unix::io::OwnedFd>,
+    /// Ifindex the capture socket is bound to. A same-name re-create of the
+    /// interface changes the name's ifindex and strands this worker.
+    pub(super) ifindex: i32,
+    /// Killed for a re-bind and not yet reaped: gets no commands, and the
+    /// health tick restarts it without backoff once it has exited.
+    pub(super) stopping: bool,
 }
 
 /// Per-interface worker configuration and state
@@ -88,7 +93,7 @@ pub(super) struct WorkerManager {
     // Worker state
     pub(super) workers: HashMap<u32, Worker>,
     pub(super) backoff_counters: HashMap<(String, u32), u64>,
-    pub(super) worker_stats: Arc<Mutex<HashMap<u32, Vec<crate::FlowStats>>>>,
+    pub(super) worker_stats: Arc<Mutex<HashMap<u32, crate::WorkerReport>>>,
 
     /// Tracks workers currently being restarted (interface, core_id) -> backoff_ms
     pub(super) restarting: HashMap<(String, u32), u64>,
@@ -115,10 +120,14 @@ pub(super) struct ExitedWorkerInfo {
 /// IMPORTANT: The AF_PACKET socket is created BEFORE spawning the child process.
 /// This ensures that if socket creation fails (e.g., interface doesn't exist),
 /// no orphaned child process is left running.
+///
+/// With `pin_cpu`, the worker pins itself to `core_id`; otherwise `core_id`
+/// only identifies it and the scheduler places it.
 pub async fn spawn_data_plane_worker(
     core_id: u32,
     interface: String,
     fanout_group_id: u16,
+    pin_cpu: bool,
     logger: &Logger,
 ) -> Result<SpawnedWorker> {
     logger.debug(
@@ -131,7 +140,7 @@ pub async fn spawn_data_plane_worker(
 
     // Create AF_PACKET socket FIRST - if this fails (e.g., interface doesn't exist),
     // we return early without spawning a child process. This prevents orphaned workers.
-    let af_packet_socket =
+    let (af_packet_socket, ifindex) =
         socket_helpers::create_af_packet_socket(&interface, fanout_group_id, logger)?;
 
     log_debug!(
@@ -145,11 +154,12 @@ pub async fn spawn_data_plane_worker(
     );
 
     // Create pipe for worker stderr (for JSON logging).
-    // Keep as OwnedFd to ensure cleanup on error paths.
+    // Keep as OwnedFd to ensure cleanup on error paths. Every end is
+    // close-on-exec, so no other worker spawned later inherits one; the child
+    // keeps only its own write end, made inheritable in pre_exec below.
     #[cfg(not(feature = "testing"))]
     let (log_read_fd, log_write_fd) = {
-        use nix::unistd::pipe;
-        let (read_fd, write_fd) = pipe()?;
+        let (read_fd, write_fd) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
         (Some(read_fd), Some(write_fd))
     };
     #[cfg(feature = "testing")]
@@ -162,8 +172,7 @@ pub async fn spawn_data_plane_worker(
     // Keep as OwnedFd to ensure cleanup on error paths.
     #[cfg(not(feature = "testing"))]
     let (stats_read_fd, stats_write_fd) = {
-        use nix::unistd::pipe;
-        let (read_fd, write_fd) = pipe()?;
+        let (read_fd, write_fd) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
         (Some(read_fd), Some(write_fd))
     };
     #[cfg(feature = "testing")]
@@ -181,13 +190,21 @@ pub async fn spawn_data_plane_worker(
     );
     #[cfg(not(feature = "testing"))]
     let stats_read_raw = stats_read_fd.as_ref().map(|fd| fd.as_raw_fd());
+    #[cfg(not(feature = "testing"))]
+    let stats_write_raw = stats_write_fd.as_ref().map(|fd| fd.as_raw_fd());
+    // pre_exec renumbers onto fds 3 (start-up socket) and 2 (log pipe); a
+    // stats fd with either number would be overwritten before exec.
+    #[cfg(not(feature = "testing"))]
+    if let Some(fd @ (2 | 3)) = stats_write_raw {
+        anyhow::bail!("stats pipe write end is fd {fd}, which the worker's stdio setup overwrites");
+    }
 
     // Create the supervisor-worker communication socket pair
     let (supervisor_sock, worker_sock) = UnixStream::pair()?;
 
-    // Keep worker_sock alive as FD 3 for the child process
-    let worker_sock_std = worker_sock.into_std()?;
-    let worker_fd = worker_sock_std.into_raw_fd();
+    // The child gets worker_sock as FD 3; the parent closes its copy after spawn.
+    let worker_sock_owned: std::os::fd::OwnedFd = worker_sock.into_std()?.into();
+    let worker_fd = worker_sock_owned.as_raw_fd();
 
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -200,17 +217,14 @@ pub async fn spawn_data_plane_worker(
         .arg("--fanout-group-id")
         .arg(fanout_group_id.to_string())
         .process_group(0);
+    if pin_cpu {
+        command.arg("--pin-cpu");
+    }
 
     // Pass stats pipe FD via environment variable
     #[cfg(not(feature = "testing"))]
-    if let Some(ref write_fd) = stats_write_fd {
-        use nix::fcntl::{fcntl, FcntlArg, FdFlag};
-        use std::os::fd::AsFd;
-        command.env("MCR_STATS_PIPE_FD", write_fd.as_raw_fd().to_string());
-        let flags = fcntl(write_fd.as_fd(), FcntlArg::F_GETFD)?;
-        let mut fd_flags = FdFlag::from_bits_truncate(flags);
-        fd_flags.remove(FdFlag::FD_CLOEXEC);
-        fcntl(write_fd.as_fd(), FcntlArg::F_SETFD(fd_flags))?;
+    if let Some(write_fd) = stats_write_raw {
+        command.env("MCR_STATS_PIPE_FD", write_fd.to_string());
     }
 
     // Ensure worker_sock becomes FD 3 in the child, and redirect stderr to pipe.
@@ -248,11 +262,22 @@ pub async fn spawn_data_plane_worker(
                 }
             }
 
+            // The stats write end is passed by number, so it must survive
+            // exec. Cleared here, in the child only, so that no other worker
+            // spawned while this fd is open inherits it.
+            #[cfg(not(feature = "testing"))]
+            if let Some(write_fd) = stats_write_raw {
+                if libc::fcntl(write_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+
             Ok(())
         });
     }
 
     let child = command.spawn()?;
+    drop(worker_sock_owned);
 
     // Close write ends in parent by dropping the OwnedFds.
     // Read ends are kept for log/stats consumption.
@@ -273,6 +298,7 @@ pub async fn spawn_data_plane_worker(
 
     Ok(SpawnedWorker {
         child,
+        ifindex,
         ingress_cmd_stream: ingress_cmd_supervisor_stream,
         log_pipe,
         stats_pipe,
@@ -299,6 +325,13 @@ impl WorkerManager {
             restarting: HashMap::new(),
             pending_spawns: HashMap::new(),
         }
+    }
+
+    /// Whether `interface`'s workers are pinned to their cores: only a
+    /// `pinning` entry pins. Pinning the others to cores counted from 0 would
+    /// put every interface's first worker on the same core.
+    pub(super) fn pins_cpu(&self, interface: &str) -> bool {
+        self.pinning.contains_key(interface)
     }
 
     /// Get or create fanout group ID for an interface
@@ -370,6 +403,7 @@ impl WorkerManager {
             core_id,
             interface.to_string(),
             fanout_group_id,
+            self.pins_cpu(interface),
             &self.logger,
         )
         .await?;
@@ -392,6 +426,8 @@ impl WorkerManager {
                 ingress_cmd_stream: Some(ingress_cmd_stream_arc),
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
+                ifindex: spawned.ifindex,
+                stopping: false,
             },
         );
 
@@ -504,7 +540,12 @@ impl WorkerManager {
         for (pid, worker) in &mut self.workers {
             match worker.child.try_wait() {
                 Ok(Some(status)) => {
-                    exited_workers.push((*pid, worker.worker_type.clone(), status));
+                    exited_workers.push((
+                        *pid,
+                        worker.worker_type.clone(),
+                        status,
+                        worker.stopping,
+                    ));
                 }
                 Ok(None) => continue,
                 Err(e) => {
@@ -519,14 +560,26 @@ impl WorkerManager {
         }
 
         let mut result = Vec::new();
-        for (pid, worker_type, status) in exited_workers {
+        for (pid, worker_type, status, stopping) in exited_workers {
             self.workers.remove(&pid);
 
             let WorkerType::DataPlane { interface, core_id } = worker_type;
             let backoff_key = (interface.clone(), core_id);
-            let graceful = status.success();
+            let graceful = status.success() || stopping;
 
-            let backoff_ms = if graceful {
+            let backoff_ms = if stopping {
+                log_info!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!(
+                        "Data Plane worker PID {} (interface={}, core={}) stopped for re-bind, restarting immediately",
+                        pid, interface, core_id
+                    )
+                );
+                self.backoff_counters
+                    .insert(backoff_key.clone(), INITIAL_BACKOFF_MS);
+                0
+            } else if graceful {
                 log_info!(
                     self.logger,
                     Facility::Supervisor,
@@ -681,6 +734,8 @@ impl WorkerManager {
                 ingress_cmd_stream: Some(ingress_cmd_stream_arc),
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
+                ifindex: spawned.ifindex,
+                stopping: false,
             },
         );
 
@@ -713,6 +768,59 @@ impl WorkerManager {
         Ok(pid)
     }
 
+    /// Stop the workers whose capture socket is bound to an ifindex that no
+    /// longer names their interface (it was deleted, or re-created or
+    /// renamed so the name moved to another device), as judged by
+    /// [`socket_helpers::ifindex_names`]. That check is also what keeps a
+    /// worker already re-bound to a re-created device running. `interface`
+    /// and `ifindex` only narrow which workers are looked at: EnsureWorkers
+    /// passes the rule's interface; a netlink RTM_DELLINK passes the index it
+    /// removed, and no name, since the worker may know the device by an
+    /// altname the message does not carry.
+    ///
+    /// A stopped worker is marked `stopping` and SIGKILLed; the health tick
+    /// reaps it and restarts it through the normal path, which replays its
+    /// rules from `master_rules`. Waiting for the reap before the restart
+    /// matters: PACKET_FANOUT refuses to join a group whose existing member
+    /// is bound to another device. Returns the PIDs stopped.
+    pub(super) fn stop_stale_workers(
+        &mut self,
+        interface: Option<&str>,
+        ifindex: Option<i32>,
+    ) -> Vec<u32> {
+        let mut stopped = Vec::new();
+        for w in self.workers.values_mut() {
+            let WorkerType::DataPlane {
+                interface: iface, ..
+            } = &w.worker_type;
+            if w.stopping
+                || interface.is_some_and(|i| i != iface)
+                || ifindex.is_some_and(|i| i != w.ifindex)
+                || socket_helpers::ifindex_names(iface, w.ifindex)
+            {
+                continue;
+            }
+            w.stopping = true;
+            if let Err(e) = w.child.start_kill() {
+                log_warning!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!("Failed to stop worker {} for re-bind: {}", w.pid, e)
+                );
+            }
+            log_info!(
+                self.logger,
+                Facility::Supervisor,
+                &format!(
+                    "Interface '{}' no longer has ifindex {}; stopping worker PID {} to re-bind",
+                    iface, w.ifindex, w.pid
+                )
+            );
+            stopped.push(w.pid);
+        }
+        stopped
+    }
+
     /// Check if an interface has workers currently being restarted
     pub(super) fn is_restarting_for_interface(&self, interface: &str) -> bool {
         self.restarting.keys().any(|(iface, _)| iface == interface)
@@ -729,7 +837,7 @@ impl WorkerManager {
         let mut shutdown_tasks = Vec::new();
 
         for worker in self.workers.values() {
-            let cmd_bytes = serde_json::to_vec(&RelayCommand::Shutdown).unwrap();
+            let cmd_bytes = frame(&serde_json::to_vec(&RelayCommand::Shutdown).unwrap()).unwrap();
 
             if let Some(ingress_stream) = &worker.ingress_cmd_stream {
                 let stream_mutex = ingress_stream.clone();
@@ -738,8 +846,7 @@ impl WorkerManager {
 
                 let task = tokio::spawn(async move {
                     let mut stream = stream_mutex.lock().await;
-                    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                    if let Err(e) = send_sink(&mut framed, cmd_bytes_clone.into()).await {
+                    if let Err(e) = send_frame(&mut *stream, &cmd_bytes_clone).await {
                         eprintln!(
                             "[Supervisor] Failed to send Shutdown to {} ingress: {}",
                             worker_type_desc, e
@@ -852,7 +959,7 @@ impl WorkerManager {
     pub(super) fn get_all_dp_cmd_streams(&self) -> Vec<CmdStream> {
         self.workers
             .values()
-            .filter(|w| matches!(w.worker_type, WorkerType::DataPlane { .. }))
+            .filter(|w| !w.stopping)
             .filter_map(|w| w.ingress_cmd_stream.clone())
             .collect()
     }
@@ -861,6 +968,7 @@ impl WorkerManager {
     pub(super) fn get_all_dp_cmd_streams_with_interface(&self) -> Vec<CmdStreamWithInterface> {
         self.workers
             .values()
+            .filter(|w| !w.stopping)
             .filter_map(|w| {
                 let WorkerType::DataPlane { interface, .. } = &w.worker_type;
                 w.ingress_cmd_stream
@@ -884,7 +992,11 @@ impl WorkerManager {
                     worker_type: "DataPlane".to_string(),
                     core_id: Some(*core_id),
                     interface: Some(interface.clone()),
-                    status: crate::WorkerStatus::Running,
+                    status: if w.stopping {
+                        crate::WorkerStatus::Restarting { backoff_ms: 0 }
+                    } else {
+                        crate::WorkerStatus::Running
+                    },
                 }
             })
             .collect();
@@ -914,10 +1026,8 @@ impl WorkerManager {
     ) -> Result<()> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let dup_fd_owned = nix::unistd::dup(pipe_fd)?;
-        let dup_fd = dup_fd_owned.into_raw_fd();
-
-        let std_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+        // try_clone dups close-on-exec, so later workers do not inherit it.
+        let std_file = std::fs::File::from(pipe_fd.try_clone()?);
         let tokio_file = tokio::fs::File::from_std(std_file);
         let reader = BufReader::new(tokio_file);
         let mut lines = reader.lines();
@@ -941,10 +1051,8 @@ impl WorkerManager {
     ) -> Result<()> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let dup_fd_owned = nix::unistd::dup(pipe_fd)?;
-        let dup_fd = dup_fd_owned.into_raw_fd();
-
-        let std_file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+        // try_clone dups close-on-exec, so later workers do not inherit it.
+        let std_file = std::fs::File::from(pipe_fd.try_clone()?);
         let tokio_file = tokio::fs::File::from_std(std_file);
         let reader = BufReader::new(tokio_file);
         let mut lines = reader.lines();
@@ -953,7 +1061,7 @@ impl WorkerManager {
 
         tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                match serde_json::from_str::<Vec<crate::FlowStats>>(&line) {
+                match serde_json::from_str::<crate::WorkerReport>(&line) {
                     Ok(stats) => {
                         worker_stats.lock().unwrap().insert(worker_pid, stats);
                     }
@@ -1153,5 +1261,72 @@ mod tests {
         assert!(core_ids.contains(&0));
         assert!(core_ids.contains(&1));
         assert!(core_ids.contains(&2));
+    }
+
+    // ── Re-bind stop ──
+
+    fn test_worker(child: Child, interface: &str, ifindex: i32) -> Worker {
+        Worker {
+            pid: child.id().unwrap(),
+            worker_type: WorkerType::DataPlane {
+                interface: interface.to_string(),
+                core_id: 0,
+            },
+            child,
+            ingress_cmd_stream: None,
+            log_pipe: None,
+            stats_pipe: None,
+            ifindex,
+            stopping: false,
+        }
+    }
+
+    /// A worker bound to an ifindex its interface no longer has is stopped
+    /// and restarted with no backoff; one whose ifindex still names the
+    /// interface is left alone; a worker that failed on its own still backs
+    /// off. "lo" is ifindex 1 in every network namespace; i32::MAX names no
+    /// device.
+    #[tokio::test]
+    async fn stale_worker_is_stopped_and_restarted_without_backoff() {
+        let mut mgr = create_test_manager();
+        let spawn = |prog: &str, args: &[&str]| Command::new(prog).args(args).spawn().unwrap();
+        let live = test_worker(spawn("sleep", &["30"]), "lo", 1);
+        let stale = test_worker(spawn("sleep", &["30"]), "lo", i32::MAX);
+        let failed = test_worker(spawn("false", &[]), "eth9", 1);
+        let (live_pid, stale_pid, failed_pid) = (live.pid, stale.pid, failed.pid);
+        for w in [live, stale, failed] {
+            mgr.workers.insert(w.pid, w);
+        }
+
+        assert_eq!(mgr.stop_stale_workers(Some("lo"), None), vec![stale_pid]);
+        assert!(mgr.workers[&stale_pid].stopping);
+        assert!(!mgr.workers[&live_pid].stopping);
+        // Stopping workers get no further commands.
+        assert!(mgr.get_all_dp_cmd_streams().is_empty());
+
+        for pid in [stale_pid, failed_pid] {
+            mgr.workers
+                .get_mut(&pid)
+                .unwrap()
+                .child
+                .wait()
+                .await
+                .unwrap();
+        }
+        let exited = mgr.detect_exited_workers();
+        assert_eq!(exited.len(), 2);
+        let stale_info = exited.iter().find(|i| i.interface == "lo").unwrap();
+        assert!(stale_info.graceful);
+        assert_eq!(stale_info.backoff_ms, 0);
+        let failed_info = exited.iter().find(|i| i.interface == "eth9").unwrap();
+        assert!(!failed_info.graceful);
+        assert_eq!(failed_info.backoff_ms, INITIAL_BACKOFF_MS);
+
+        mgr.workers
+            .get_mut(&live_pid)
+            .unwrap()
+            .child
+            .start_kill()
+            .unwrap();
     }
 }

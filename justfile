@@ -93,7 +93,7 @@ test-integration: build-release
 
     cargo test --test integration --no-run --release 2>/dev/null
 
-    TEST_BINARY=$(find target/release/deps -name 'integration-*' -type f -executable ! -name '*.d' | head -1)
+    TEST_BINARY=$(cargo test --test integration --no-run --release --message-format=json 2>/dev/null | jq -r 'select(.target.name == "integration" and .executable != null) | .executable' | tail -1)
     if [ -z "$TEST_BINARY" ]; then
         echo "ERROR: Integration test binary not found"
         exit 1
@@ -166,11 +166,13 @@ test-topology-protocol: build-release
     echo ""
     echo "All protocol integration tests passed!"
 
-# Run performance tests (calls sudo internally)
+# Run every test that needs root: integration tests, then topology tests
+test-root: test-integration test-topologies
+
+# Run the baseline throughput test (calls sudo internally)
 test-performance: build-release
     @echo "--- Running performance tests ---"
-    @sudo bash scripts/setup_kernel_tuning.sh
-    @sudo bash tests/data_plane_pipeline_veth.sh
+    @sudo -E bash tests/topologies/baseline_test.sh
 
 # =============================================================================
 # COVERAGE
@@ -212,10 +214,12 @@ coverage:
 
     echo ""
     echo "Running integration tests..."
-    TEST_BINARY=$(find target/release/deps -name 'integration-*' -type f -executable ! -name '*.d' | head -1)
-    if [ -n "$TEST_BINARY" ]; then
-        sudo -E LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" "$TEST_BINARY" --test-threads=1
+    TEST_BINARY=$(cargo test --test integration --no-run --release --message-format=json 2>/dev/null | jq -r 'select(.target.name == "integration" and .executable != null) | .executable' | tail -1)
+    if [ -z "$TEST_BINARY" ]; then
+        echo "ERROR: Integration test binary not found"
+        exit 1
     fi
+    sudo -E LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" "$TEST_BINARY" --test-threads=1
 
     echo ""
     echo "Running topology tests..."
@@ -254,12 +258,11 @@ coverage:
 
     echo ""
     echo "Generating report..."
-    # Exclude experiments/ directory from coverage (not part of the test suite)
-    cargo llvm-cov report --release --html --output-dir target/coverage --ignore-filename-regex 'experiments/'
+    cargo llvm-cov report --release --html --output-dir target/coverage
 
     echo ""
     echo "=== Coverage Summary ==="
-    cargo llvm-cov report --release --ignore-filename-regex 'experiments/'
+    cargo llvm-cov report --release
 
     echo ""
     echo "Report: target/coverage/html/index.html"
@@ -268,7 +271,7 @@ coverage:
 coverage-quick:
     #!/usr/bin/env bash
     set -euxo pipefail
-    cargo llvm-cov --lib --html --output-dir target/coverage --ignore-filename-regex 'experiments/'
+    cargo llvm-cov --lib --html --output-dir target/coverage
     echo "Report: target/coverage/html/index.html"
 
 # =============================================================================

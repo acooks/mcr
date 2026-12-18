@@ -1,107 +1,62 @@
-# Security
+# Security Policy
 
-## Reporting Security Issues
+## Report a Vulnerability
 
-If you discover a security vulnerability in MCR, please report it privately by
-contacting the maintainers. Do not open a public issue for security
-vulnerabilities.
+Report a vulnerability in MCR privately to the maintainers. Do not open a
+public issue for a vulnerability. Give the maintainers time to make a fix
+before you publish the details.
 
 ## Security Model
 
-MCR (Multicast Relay) operates as a privileged system service that requires
-`CAP_NET_RAW` capability (or root access) for raw socket operations. The
-security model is designed around privilege separation:
+[user_docs/SECURITY.md](user_docs/SECURITY.md) describes the privilege model,
+the capabilities, the control socket and the limits of the worker privilege
+drop.
 
-1. **Supervisor Process**: Runs with elevated privileges, spawns worker
-   processes, and manages the control socket.
-
-2. **Worker Processes**: Drop privileges after initialization, retaining only
-   `CAP_NET_RAW` for packet I/O operations.
-
-3. **Control Client**: Unprivileged CLI tool that communicates with the
-   supervisor via Unix socket.
-
-## Known Limitations
-
-### Control Socket Access
-
-The control socket (`/tmp/mcrd_control.sock`) does not implement
-authentication. Any local user with access to the socket can add, remove, or
-list forwarding rules. Restrict socket access using file permissions or deploy
-MCR in environments where local access is trusted.
+## Known Limits
 
 ### Input Validation
 
-The following input validation is performed:
+The supervisor examines each rule that it gets:
 
-- **Interface names**: Limited to 15 characters (IFNAMSIZ), alphanumeric plus
-  `-`, `_`, `.` characters. Cannot start with `-` or `.`.
+- An interface name has 1 to 15 characters: letters, digits, `-`, `_` and
+  `.`. It cannot start with a digit, `-` or `.`.
+- A UDP port is 1 to 65535.
+- A group in `224.0.0.0/24` is refused (RFC 5771).
+- An input interface cannot also be an output of the same rule.
 
-- **Port numbers**: Must be 1-65535 (port 0 rejected).
+The supervisor does not examine these things:
 
-- **IP addresses**: Parsed using Rust's standard library, which validates
-  format but not reachability or multicast membership.
+- An IP address must have a correct format. The supervisor does not examine
+  if it is reachable or if it is a multicast address.
+- An interface does not have to exist when `mcrctl add` adds a rule. The
+  supervisor tries to start the worker again later.
 
-Interface existence is not validated at rule creation time. Rules referencing
-non-existent interfaces will fail at runtime when workers attempt to bind.
+### Packets
 
-### Packet Processing
+- MCR relays the payload of a packet and does not examine it.
+- MCR does not authenticate or encrypt the packets that it relays.
+- MCR has no rate limit. It relays a flow at the rate that the flow arrives,
+  thus one flow can fill an output interface.
 
-- MCR operates at Layer 2/3, forwarding UDP payloads without deep inspection.
+### Denial of Service
 
-- No authentication or encryption of relayed packets (by design - MCR is a
-  transparent relay).
+- The supervisor has no limit on the number of rules. A client of the
+  control socket can use up memory with many rules. A worker accepts a
+  maximum of 10000 rules.
+- The control socket has no authentication.
 
-- No rate limiting on packet forwarding. A high-volume input stream will be
-  forwarded at full rate.
+### Logs and Statistics
 
-### Denial of Service Considerations
+- If a worker cannot deliver a statistics report to the supervisor, it counts
+  the failure in `stats_pipe_errors` and continues to relay.
+- Most log messages have no rate limit. A fault that occurs for each packet
+  can write one line for each packet.
 
-- The supervisor accepts unlimited rules. An attacker with control socket
-  access could exhaust memory by adding many rules.
+## Recommendations
 
-- No per-flow rate limiting. A single high-bandwidth flow could saturate
-  output interfaces.
-
-- Worker processes are not sandboxed beyond capability dropping. A compromised
-  worker retains `CAP_NET_RAW`.
-
-### Logging and Monitoring
-
-- Stats pipe write errors are tracked (`stats_pipe_errors` counter) but do not
-  halt packet processing.
-
-- Log messages are not rate-limited. High-volume error conditions could
-  generate excessive logs.
-
-## Security Hardening Recommendations
-
-1. **Restrict control socket access**: Change the socket path to a protected
-   directory and set appropriate permissions.
-
-   ```bash
-   sudo ./mcrd supervisor \
-       --control-socket-path /var/run/mcr/control.sock
-   ```
-
-2. **Run workers as unprivileged user**: Use `--user` and `--group` flags.
-
-   ```bash
-   sudo ./mcrd supervisor --user mcr --group mcr
-   ```
-
-3. **Network segmentation**: Deploy MCR on a dedicated multicast network
-   segment with appropriate firewall rules.
-
-4. **Monitor for anomalies**: Use the `GetStats` API to monitor packet rates
-   and detect unusual traffic patterns.
-
-## Changelog
-
-### Recent Security Improvements
-
-- Added interface name validation (IFNAMSIZ limit, character restrictions)
-- Added port number validation (reject port 0)
-- Added stats pipe error tracking (no longer silently suppressed)
-- Removed misleading `dtls_enabled` API field (was never implemented)
-- Removed unused `prometheus_addr` configuration (was never implemented)
+1. Limit access to the control socket. See
+   [user_docs/SECURITY.md](user_docs/SECURITY.md#control-socket).
+2. Put MCR on a network segment that is only for multicast, behind a
+   firewall.
+3. Monitor the packet rates and the drop counters with `mcrctl stats` and
+   `mcrctl worker-stats`.

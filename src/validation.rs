@@ -40,6 +40,40 @@ pub fn validate_unicast_address(addr: Ipv4Addr, context: &str) -> ValidationResu
     }
 }
 
+/// Whether an IPv4 multicast address is in the `224.0.0.0/24` Local Network
+/// Control Block (RFC 5771) — the link-scope, never-forwardable range.
+#[inline]
+pub fn is_local_control_block(addr: Ipv4Addr) -> bool {
+    let o = addr.octets();
+    o[0] == 224 && o[1] == 0 && o[2] == 0
+}
+
+/// Validate that a multicast group is forwardable, i.e. NOT in the
+/// `224.0.0.0/24` Local Network Control Block.
+///
+/// Link-local protocols use that block (RFC 5771 §4: OSPF on `224.0.0.5`,
+/// PIM on `224.0.0.13`, mDNS on `224.0.0.251`) and a router must never forward
+/// it off-segment. Rejecting a control-block group at the authoritative rule-accept
+/// path makes such a forwarding rule *unrepresentable* — the structural relay
+/// guard `mcrctl` (a client) cannot bypass. The range is narrowed to the `/24`,
+/// not the `224.0.0.0/4` multicast blanket, because MCR legitimately forwards
+/// `239.x` data.
+///
+/// # Returns
+/// * `Ok(())` if the group is forwardable (outside `224.0.0.0/24`)
+/// * `Err(reason)` if the group is in the Local Network Control Block
+pub fn validate_forwardable_group(addr: Ipv4Addr, context: &str) -> ValidationResult {
+    if is_local_control_block(addr) {
+        Err(format!(
+            "{} {} is in the 224.0.0.0/24 Local Network Control Block, which is \
+             never forwardable (RFC 5771 §4)",
+            context, addr
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Validate an interface name according to Linux kernel rules.
 ///
 /// # Rules
@@ -138,6 +172,40 @@ mod tests {
     #[test]
     fn test_broadcast_address() {
         assert!(!is_valid_unicast("255.255.255.255".parse().unwrap()));
+    }
+
+    // --- control-block (RFC 5771 §4) tests ---
+
+    #[test]
+    fn test_is_local_control_block() {
+        // In 224.0.0.0/24: link-local protocol groups and the block's edges.
+        assert!(is_local_control_block("224.0.0.5".parse().unwrap())); // OSPF
+        assert!(is_local_control_block("224.0.0.13".parse().unwrap())); // PIM
+        assert!(is_local_control_block("224.0.0.251".parse().unwrap())); // mDNS
+        assert!(is_local_control_block("224.0.0.0".parse().unwrap()));
+        assert!(is_local_control_block("224.0.0.255".parse().unwrap()));
+        // Outside /24: routable multicast MCR legitimately forwards.
+        assert!(!is_local_control_block("224.0.1.0".parse().unwrap()));
+        assert!(!is_local_control_block("239.1.1.1".parse().unwrap()));
+        assert!(!is_local_control_block("239.255.77.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_validate_forwardable_group_rejects_control_block() {
+        // A control-block group is rejected as an input or output group.
+        assert!(validate_forwardable_group("224.0.0.5".parse().unwrap(), "input_group").is_err());
+        let err = validate_forwardable_group("224.0.0.251".parse().unwrap(), "output[0].group")
+            .unwrap_err();
+        assert!(
+            err.contains("224.0.0.0/24"),
+            "message names the block: {err}"
+        );
+        assert!(
+            err.contains("output[0].group"),
+            "message carries context: {err}"
+        );
+        // Routable 239.x data is forwardable.
+        assert!(validate_forwardable_group("239.1.1.1".parse().unwrap(), "input_group").is_ok());
     }
 
     #[test]

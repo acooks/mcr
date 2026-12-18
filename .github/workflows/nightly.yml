@@ -162,7 +162,7 @@ jobs:
 
     - name: Run integration test suite (full run)
       run: |
-        TEST_BINARY=$(find target/release/deps -name 'integration-*' -type f -executable ! -name '*.d' | head -1)
+        TEST_BINARY=$(cargo test --test integration --no-run --release --message-format=json 2>/dev/null | jq -r 'select(.target.name == "integration" and .executable != null) | .executable' | tail -1)
         if [ -z "$TEST_BINARY" ]; then
           echo "ERROR: Integration test binary not found"
           exit 1
@@ -217,7 +217,7 @@ jobs:
         echo "Timestamp: $(date -u)" >> sustained-metrics.txt
         echo "Commit: ${{ github.sha }}" >> sustained-metrics.txt
         echo "" >> sustained-metrics.txt
-        grep -E "FINAL|matched|sent|buf_exhaust" /tmp/mcr*.log 2>/dev/null >> sustained-metrics.txt || echo "No metrics found"
+        grep -E "FINAL|matched|sent|capture=|egress_full=" /tmp/mcr*.log 2>/dev/null >> sustained-metrics.txt || echo "No metrics found"
         cat sustained-metrics.txt
 
     - name: Upload sustained performance results

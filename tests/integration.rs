@@ -18,8 +18,29 @@ mod cli; // 3 tests: CLI smoke tests for supervisor and worker modes
 #[path = "integration/log_level_control.rs"]
 mod log_level_control; // 2 tests: IPC communication for log level control (command logic in unit tests)
 
+#[path = "integration/worker_cpu.rs"]
+mod worker_cpu; // Only a pinning entry pins a worker to a core (requires root)
+
+#[path = "integration/subscribe.rs"]
+mod subscribe; // A subscription never blocks the control socket (requires root)
+
+#[path = "integration/partial_checksum.rs"]
+mod partial_checksum; // Relayed copies carry finished checksums when the sender offloads (requires root)
+
+#[path = "integration/malformed_ipv4.rs"]
+mod malformed_ipv4; // A malformed IPv4 total length leaves a live worker running (requires root)
+
+#[path = "integration/decap_paths.rs"]
+mod decap_paths; // Which wrapped datagrams a decap rule unwraps (requires root)
+
+#[path = "integration/sync_ack.rs"]
+mod sync_ack; // Every SyncRules reply is read, so the worker's reply socket never fills (requires root)
+
 #[path = "integration/rule_management.rs"]
 mod rule_management; // 1 test: E2E rule propagation from supervisor to data plane workers
+
+#[path = "integration/rule_lookup.rs"]
+mod rule_lookup; // (S,G) and (*,G) rules on one input: one rule per packet (requires root)
 
 #[path = "integration/test_basic.rs"]
 mod test_basic; // Network integration tests with veth pairs and namespaces (requires root)
@@ -33,11 +54,17 @@ mod test_topologies; // Multi-hop and fanout topology tests (requires root)
 #[path = "integration/multi_interface.rs"]
 mod multi_interface; // Multi-interface architecture tests (requires root)
 
+#[path = "integration/layerless_capture.rs"]
+mod layerless_capture; // ARPHRD_NONE (WireGuard-style) ingress capture/offset tests (requires root)
+
 #[path = "integration/cli_functional.rs"]
 mod cli_functional; // CLI functional tests: mcrctl commands against running supervisor (requires root)
 
 #[path = "integration/supervisor_resilience.rs"]
 mod supervisor_resilience; // 3 tests: Worker restart, rule persistence, multi-failure handling
+
+#[path = "integration/supervisor_death.rs"]
+mod supervisor_death; // 2 tests: workers exit on supervisor SIGKILL; no inherited sibling pipes
 
 #[path = "integration/control_socket_responsiveness.rs"]
 mod control_socket_responsiveness; // 2 tests: Control socket latency during worker restarts

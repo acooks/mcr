@@ -102,8 +102,22 @@ fn main() -> Result<()> {
             // Create oneshot channel for graceful shutdown
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-            // The supervisor runs in a standard tokio runtime.
-            let runtime = tokio::runtime::Runtime::new()?;
+            // The supervisor runs in a tuned tokio runtime: the
+            // blocking pool is capped (the 512-thread default x 2 MiB
+            // stacks reserves ~1 GiB of address space), and glibc is
+            // held to 2 malloc arenas: one arena per thread reserved
+            // hundreds of MiB for a working set of a few MiB.
+            // SAFETY: mallopt is not async-signal-safe; called once on
+            // the main thread before the runtime spawns any threads.
+            // glibc-only: bionic's allocator has no mallopt / M_ARENA_MAX.
+            #[cfg(target_env = "gnu")]
+            unsafe {
+                libc::mallopt(libc::M_ARENA_MAX, 2);
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .max_blocking_threads(32)
+                .build()?;
             runtime.block_on(async {
                 // Set up SIGTERM handler for graceful shutdown
                 let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -151,6 +165,7 @@ fn main() -> Result<()> {
         Command::Worker {
             data_plane,
             core_id,
+            pin_cpu,
             input_interface_name,
             input_group,
             input_port,
@@ -169,6 +184,7 @@ fn main() -> Result<()> {
             let config = multicast_relay::DataPlaneConfig {
                 supervisor_pid,
                 core_id,
+                pin_cpu,
                 input_interface_name,
                 input_group,
                 input_port,
@@ -179,20 +195,33 @@ fn main() -> Result<()> {
                 fanout_group_id,
             };
             // Worker uses single-threaded tokio runtime for FD receiving,
-            // then runs synchronous io_uring-based data plane loop.
+            // then runs the data plane loop (io_uring waits, plain socket I/O).
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("Failed to create tokio runtime");
             runtime.block_on(async {
-                if let Err(e) = worker::run_data_plane(config, worker::DefaultWorkerLifecycle).await
-                {
-                    log_error!(
-                        log_json,
-                        "DataPlane",
-                        "Data Plane worker process failed: {}",
-                        e
-                    );
+                let result = worker::run_data_plane(config, worker::DefaultWorkerLifecycle).await;
+                // The worker's lines reach stderr through a queue that never
+                // waits for stderr's reader; this one does not wait either,
+                // so a worker exiting to re-bind exits even when its stderr
+                // is not being read.
+                if let Err(e) = &result {
+                    let msg = format!("Data Plane worker process failed: {e}");
+                    multicast_relay::logging::stderr_line(if log_json {
+                        serde_json::json!({
+                            "timestamp": multicast_relay::logging::rfc3339_utc(),
+                            "level": "Error",
+                            "facility": "DataPlane",
+                            "message": msg,
+                        })
+                        .to_string()
+                    } else {
+                        msg
+                    });
+                }
+                multicast_relay::logging::flush_stderr_lines(std::time::Duration::from_millis(500));
+                if result.is_err() {
                     std::process::exit(1);
                 }
             });
@@ -246,6 +275,7 @@ mod tests {
             Command::Worker {
                 data_plane: true,
                 core_id: Some(0),
+                pin_cpu: false,
                 input_interface_name: Some("eth0".to_string()),
                 input_group: Some("224.0.0.1".parse().unwrap()),
                 input_port: Some(5000),
@@ -263,6 +293,7 @@ mod tests {
             Command::Worker {
                 data_plane: false,
                 core_id: None,
+                pin_cpu: false,
                 input_interface_name: None,
                 input_group: None,
                 input_port: None,

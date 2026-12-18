@@ -22,10 +22,8 @@ use protocol_state::unix_timestamp;
 use worker_manager::WorkerManager;
 
 use anyhow::Result;
-use bytes::Bytes;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::time::Duration;
 
@@ -37,27 +35,104 @@ use crate::{
 };
 use std::net::Ipv4Addr;
 use tokio::sync::mpsc;
-use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 const SHUTDOWN_TIMEOUT_SECS: u64 = 10; // Timeout for graceful worker shutdown
 const PERIODIC_SYNC_INTERVAL_SECS: u64 = 300; // 5 minutes - periodic full ruleset sync to all workers
 
-/// Send an item through a `Sink`, flushing afterward.
-async fn send_sink<S, I>(sink: &mut S, item: I) -> Result<(), S::Error>
-where
-    S: futures_sink::Sink<I> + Unpin,
-{
-    std::future::poll_fn(|cx| Pin::new(&mut *sink).poll_ready(cx)).await?;
-    Pin::new(&mut *sink).start_send(item)?;
-    std::future::poll_fn(|cx| Pin::new(&mut *sink).poll_flush(cx)).await
+/// Largest command frame, in bytes. It is the default of tokio-util's
+/// `LengthDelimitedCodec`, which the supervisor used before.
+const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
+
+/// Make one frame: `payload` after its length as a 4-byte big-endian number.
+/// The worker's command reader parses this format. The frame is shared, so a
+/// command sent to many workers is encoded once.
+pub(super) fn frame(payload: &[u8]) -> std::io::Result<Arc<[u8]>> {
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("frame of {} bytes is over {MAX_FRAME_LEN}", payload.len()),
+        ));
+    }
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out.into())
 }
 
-/// Get the next item from a `Stream`.
-async fn next_stream<S>(stream: &mut S) -> Option<S::Item>
+/// Write one frame made by [`frame`] and flush it.
+pub(super) async fn send_frame<W>(w: &mut W, frame: &[u8]) -> std::io::Result<()>
 where
-    S: futures_core::Stream + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+    use tokio::io::AsyncWriteExt;
+    w.write_all(frame).await?;
+    w.flush().await
+}
+
+/// Read one frame and return its payload. Returns `Ok(None)` if the stream
+/// ends before a frame starts.
+pub(super) async fn recv_frame<R>(r: &mut R) -> std::io::Result<Option<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+{
+    use tokio::io::AsyncReadExt;
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame of {len} bytes is over {MAX_FRAME_LEN}"),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await?;
+    Ok(Some(payload))
+}
+
+/// How long the supervisor waits for a worker to answer `SyncRules`.
+const SYNC_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Send `rules` to one worker as `SyncRules` and read its reply.
+///
+/// The worker answers every `SyncRules` with one frame. A reply nobody reads
+/// stays queued on the socket, and once the queue fills the worker's send
+/// buffer the worker cannot answer at all, so every `SyncRules` goes through
+/// here. An ack for an earlier sync whose wait timed out is read and skipped:
+/// each ack carries the hash of the rules it answers.
+///
+/// Returns the worker's rule count.
+async fn sync_worker(
+    stream: &worker_manager::CmdStream,
+    rules: Vec<ForwardingRule>,
+    reply_timeout: Duration,
+) -> Result<usize> {
+    let expected = crate::compute_ruleset_hash(rules.iter());
+    let cmd = frame(&serde_json::to_vec(&RelayCommand::SyncRules(rules))?)?;
+    let mut stream = stream.lock().await;
+    let exchange = async {
+        send_frame(&mut *stream, &cmd).await?;
+        loop {
+            let frame = recv_frame(&mut *stream)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("worker stream closed"))?;
+            match serde_json::from_slice::<WorkerResponse>(&frame)? {
+                WorkerResponse::SyncRulesAck {
+                    rule_count,
+                    ruleset_hash,
+                } if ruleset_hash == expected => return Ok(rule_count),
+                WorkerResponse::SyncRulesAck { .. } => continue,
+                WorkerResponse::Error { message } => anyhow::bail!(message),
+            }
+        }
+    };
+    tokio::time::timeout(reply_timeout, exchange)
+        .await
+        .map_err(|_| anyhow::anyhow!("no SyncRules reply within {:?}", reply_timeout))?
 }
 /// Protocol coordinator that manages the integration between
 /// protocol state machines and the supervisor's main loop
@@ -213,8 +288,8 @@ pub fn initialize_protocol_subsystem(
     state.event_tx = Some(event_tx.clone());
 
     // Get socket file descriptors for the receiver loop
-    let igmp_fd = state.igmp_socket_fd();
-    let pim_fd = state.pim_socket_fd();
+    let igmp_fd = state.igmp_socket_dup();
+    let pim_fd = state.pim_socket_dup();
 
     // Mark receiver loop as running if we have sockets
     let receiver_will_run = igmp_fd.is_some() || pim_fd.is_some();
@@ -265,13 +340,16 @@ pub fn initialize_protocol_subsystem(
 /// Sync forwarding rules to all data plane workers
 ///
 /// This function sends the compiled rules to all workers, filtering by interface.
+/// Returns whether the caller may clear its dirty flag. An empty ruleset has
+/// nothing to deliver, as a worker with no matching rules is skipped, so it
+/// returns true; otherwise it returns whether at least one worker took its rules.
 async fn sync_rules_to_workers(
     rules: &[ForwardingRule],
     worker_manager: &Arc<Mutex<WorkerManager>>,
     logger: &Logger,
 ) -> bool {
     if rules.is_empty() {
-        return false;
+        return true;
     }
 
     let stream_pairs_with_iface = {
@@ -279,7 +357,7 @@ async fn sync_rules_to_workers(
         manager.get_all_dp_cmd_streams_with_interface()
     };
 
-    log_info!(
+    log_debug!(
         logger,
         Facility::Supervisor,
         &format!(
@@ -323,82 +401,21 @@ async fn sync_rules_to_workers(
             continue;
         }
 
-        let sync_cmd = RelayCommand::SyncRules(interface_rules);
-        if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-            let worker_ack = {
-                let mut stream = ingress_stream.lock().await;
-                let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                if send_sink(&mut framed, cmd_bytes.into()).await.is_ok() {
-                    // Wait for ACK response with timeout
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        next_stream(&mut framed),
-                    )
-                    .await
-                    {
-                        Ok(Some(Ok(response_bytes))) => {
-                            match serde_json::from_slice::<WorkerResponse>(&response_bytes) {
-                                Ok(WorkerResponse::SyncRulesAck { rule_count, .. }) => {
-                                    log_debug!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!(
-                                            "Worker {} ACK: {} rules applied",
-                                            interface, rule_count
-                                        )
-                                    );
-                                    true
-                                }
-                                Ok(WorkerResponse::Error { message }) => {
-                                    log_warning!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Worker {} error: {}", interface, message)
-                                    );
-                                    false
-                                }
-                                Err(e) => {
-                                    log_warning!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Failed to parse worker response: {}", e)
-                                    );
-                                    false
-                                }
-                            }
-                        }
-                        Ok(Some(Err(e))) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("Worker {} read error: {}", interface, e)
-                            );
-                            false
-                        }
-                        Ok(None) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("Worker {} stream closed", interface)
-                            );
-                            false
-                        }
-                        Err(_) => {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("Worker {} ACK timeout", interface)
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
-            };
-
-            if worker_ack {
+        match sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await {
+            Ok(rule_count) => {
+                log_debug!(
+                    logger,
+                    Facility::Supervisor,
+                    &format!("Worker {} ACK: {} rules applied", interface, rule_count)
+                );
                 synced_to_any = true;
+            }
+            Err(e) => {
+                log_warning!(
+                    logger,
+                    Facility::Supervisor,
+                    &format!("Worker {} sync failed: {}", interface, e)
+                );
             }
         }
     }
@@ -633,10 +650,20 @@ async fn handle_client(
     use crate::{Response, SupervisorCommand};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // A request ends with its JSON value: a client may half-close after it,
+    // or keep its write side open (a subscriber). Clients are handled inline,
+    // so waiting for EOF from the latter would stop the supervisor.
     let mut buffer = Vec::new();
-    client_stream.read_to_end(&mut buffer).await?;
-
-    let command: SupervisorCommand = serde_json::from_slice(&buffer)?;
+    let mut chunk = [0u8; 4096];
+    let command: SupervisorCommand = loop {
+        let n = client_stream.read(&mut chunk).await?;
+        buffer.extend_from_slice(&chunk[..n]);
+        match serde_json::from_slice(&buffer) {
+            Ok(command) => break command,
+            Err(e) if e.is_eof() && n > 0 => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
 
     // Handle subscription requests specially (they need persistent connections)
     if let SupervisorCommand::Subscribe { events } = &command {
@@ -669,35 +696,39 @@ async fn handle_client(
             client_stream.write_all(&response_bytes).await?;
             client_stream.write_all(b"\n").await?; // Delimiter for streaming
 
-            // Stream events until connection is closed
+            // Stream events from a task of its own: clients are handled
+            // inline, and this runs until the subscriber goes away.
             let subscribed_set: std::collections::HashSet<_> =
                 subscribed_events.into_iter().collect();
-            loop {
-                match event_rx.recv().await {
-                    Ok(event) => {
-                        // Only send events that match subscription
-                        if subscribed_set.contains(&event.event_type()) {
-                            let event_response = Response::Event(event);
-                            let event_bytes = serde_json::to_vec(&event_response)?;
-                            if client_stream.write_all(&event_bytes).await.is_err() {
-                                break; // Client disconnected
-                            }
-                            if client_stream.write_all(b"\n").await.is_err() {
-                                break; // Client disconnected
+            tokio::spawn(async move {
+                loop {
+                    match event_rx.recv().await {
+                        Ok(event) => {
+                            // Only send events that match subscription
+                            if subscribed_set.contains(&event.event_type()) {
+                                let Ok(event_bytes) = serde_json::to_vec(&Response::Event(event))
+                                else {
+                                    continue;
+                                };
+                                if client_stream.write_all(&event_bytes).await.is_err()
+                                    || client_stream.write_all(b"\n").await.is_err()
+                                {
+                                    break; // Client disconnected
+                                }
                             }
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Log lag but continue - subscriber missed some events
-                        log_warning!(
-                            logger,
-                            Facility::Supervisor,
-                            &format!("Event subscriber lagged by {} events", n)
-                        );
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            // Log lag but continue - subscriber missed some events
+                            log_warning!(
+                                logger,
+                                Facility::Supervisor,
+                                &format!("Event subscriber lagged by {} events", n)
+                            );
+                        }
                     }
                 }
-            }
+            });
             return Ok(());
         } else {
             // Event subscriptions not available
@@ -1250,34 +1281,23 @@ async fn handle_client(
                         .cloned()
                         .collect();
 
-                    // Create interface-specific SyncRules command
-                    let interface_cmd = RelayCommand::SyncRules(interface_rules);
-                    let cmd_bytes: Bytes = match serde_json::to_vec(&interface_cmd) {
-                        Ok(bytes) => bytes.into(),
-                        Err(e) => {
-                            log_error!(
+                    let logger = logger.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
+                        {
+                            log_warning!(
                                 logger,
                                 Facility::Supervisor,
-                                &format!(
-                                    "Failed to serialize SyncRules for interface {}: {}",
-                                    interface, e
-                                )
+                                &format!("Worker {} sync failed: {}", interface, e)
                             );
-                            continue;
                         }
-                    };
-
-                    // Send to worker (Bytes::clone is cheap - Arc-based)
-                    tokio::spawn(async move {
-                        let mut stream = ingress_stream.lock().await;
-                        let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                        let _ = send_sink(&mut framed, cmd_bytes).await;
                     });
                 }
             } else {
                 // For non-SyncRules commands, broadcast same command to all workers
-                // Convert to Bytes upfront for cheap Arc-based cloning
-                let cmd_bytes: Bytes = serde_json::to_vec(&relay_cmd)?.into();
+                // Encode once; each task shares the frame
+                let cmd_bytes = frame(&serde_json::to_vec(&relay_cmd)?)?;
 
                 // Get cmd stream pairs from WorkerManager
                 let stream_pairs = {
@@ -1293,8 +1313,7 @@ async fn handle_client(
                         let cmd_bytes_clone = cmd_bytes.clone();
                         let task = tokio::spawn(async move {
                             let mut stream = ingress_stream.lock().await;
-                            let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                            send_sink(&mut framed, cmd_bytes_clone).await
+                            send_frame(&mut *stream, &cmd_bytes_clone).await
                         });
                         send_tasks.push(task);
                     }
@@ -1334,8 +1353,7 @@ async fn handle_client(
                         let cmd_bytes_clone = cmd_bytes.clone();
                         tokio::spawn(async move {
                             let mut stream = ingress_stream.lock().await;
-                            let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                            let _ = send_sink(&mut framed, cmd_bytes_clone).await;
+                            let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
                         });
                     }
                 }
@@ -1346,20 +1364,28 @@ async fn handle_client(
             is_pinned,
             command,
         } => {
-            // Check if workers need spawning (brief lock to plan, then spawn without lock)
+            // Check if workers need spawning (brief lock to plan, then spawn without lock).
+            // Workers bound to an ifindex the name no longer has (the
+            // interface was re-created or renamed away since they started)
+            // are stopped first; they stay registered until the health tick
+            // reaps and restarts them with the full rule set, so no second
+            // worker is planned here.
             let plan = {
                 let mut mgr = worker_manager.lock().unwrap();
+                mgr.stop_stale_workers(Some(&interface), None);
                 mgr.plan_workers_for_interface(&interface, is_pinned)
             };
 
             if let Some((core_ids, fanout_group_id)) = plan {
                 // Spawn workers synchronously — this is a one-time operation per interface
                 // (no backoff sleep) so brief blocking is acceptable for correctness.
+                let pin_cpu = worker_manager.lock().unwrap().pins_cpu(&interface);
                 for core_id in core_ids {
                     match worker_manager::spawn_data_plane_worker(
                         core_id,
                         interface.clone(),
                         fanout_group_id,
+                        pin_cpu,
                         &logger,
                     )
                     .await
@@ -1398,7 +1424,7 @@ async fn handle_client(
             }
 
             // Send the command to workers for the specified interface
-            let cmd_bytes: Bytes = serde_json::to_vec(&command)?.into();
+            let cmd_bytes = frame(&serde_json::to_vec(&command)?)?;
             let stream_pairs_with_iface = {
                 let manager = worker_manager.lock().unwrap();
                 manager.get_all_dp_cmd_streams_with_interface()
@@ -1412,8 +1438,7 @@ async fn handle_client(
                 let cmd_bytes_clone = cmd_bytes.clone();
                 tokio::spawn(async move {
                     let mut stream = ingress_stream.lock().await;
-                    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                    let _ = send_sink(&mut framed, cmd_bytes_clone).await;
+                    let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
                 });
             }
         }
@@ -1794,7 +1819,7 @@ pub async fn run(
     log_info!(
         supervisor_logger,
         Facility::Supervisor,
-        &format!("Control socket listening on {:?}", &control_socket_path)
+        &format!("Control socket listening on {:?}", control_socket_path)
     );
 
     // Generate a fanout group ID for all data plane workers
@@ -1897,33 +1922,14 @@ pub async fn run(
                     .cloned()
                     .collect();
 
-                let sync_cmd = RelayCommand::SyncRules(interface_rules);
-                if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-                    let cmd_bytes: Bytes = cmd_bytes.into();
-                    let mut stream = ingress_stream.lock().await;
-                    let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                    match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        send_sink(&mut framed, cmd_bytes),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            log_warning!(
-                                supervisor_logger,
-                                Facility::Supervisor,
-                                &format!("Initial sync send failed for {}: {}", interface, e)
-                            );
-                        }
-                        Err(_) => {
-                            log_warning!(
-                                supervisor_logger,
-                                Facility::Supervisor,
-                                &format!("Initial sync send timed out for {}", interface)
-                            );
-                        }
-                    }
+                if let Err(e) =
+                    sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
+                {
+                    log_warning!(
+                        supervisor_logger,
+                        Facility::Supervisor,
+                        &format!("Initial sync failed for {}: {}", interface, e)
+                    );
                 }
             }
         } else {
@@ -2106,6 +2112,9 @@ pub async fn run(
     let mut periodic_sync_interval = tokio::time::interval(Duration::from_secs(periodic_sync_secs));
     // Protocol event processing interval (100ms - fast enough for responsive routing)
     let mut protocol_event_interval = tokio::time::interval(Duration::from_millis(100));
+    // A sync that finds no worker is retried every protocol tick; it is
+    // reported once, not per tick, until a sync succeeds.
+    let mut unsynced_reported = false;
 
     // Main supervisor loop
     loop {
@@ -2163,10 +2172,12 @@ pub async fn run(
                             tokio::time::sleep(Duration::from_millis(info.backoff_ms)).await;
                         }
 
+                        let pin_cpu = wm.lock().unwrap().pins_cpu(&info.interface);
                         match worker_manager::spawn_data_plane_worker(
                             info.core_id,
                             info.interface.clone(),
                             info.fanout_group_id,
+                            pin_cpu,
                             &logger,
                         ).await {
                             Ok(spawned) => {
@@ -2197,12 +2208,12 @@ pub async fn run(
                                                 .filter(|r| r.input_interface == iface)
                                                 .cloned()
                                                 .collect();
-                                            let sync_cmd = RelayCommand::SyncRules(iface_rules);
-                                            if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-                                                let cmd_bytes: Bytes = cmd_bytes.into();
-                                                let mut stream = ingress_stream.lock().await;
-                                                let mut framed = Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                                                let _ = send_sink(&mut framed, cmd_bytes).await;
+                                            if let Err(e) = sync_worker(&ingress_stream, iface_rules, SYNC_REPLY_TIMEOUT).await {
+                                                log_warning!(
+                                                    logger,
+                                                    Facility::Supervisor,
+                                                    &format!("Worker {} sync after restart failed: {}", iface, e)
+                                                );
                                             }
                                         }
                                     }
@@ -2240,11 +2251,30 @@ pub async fn run(
             // instead of waiting for the next health check tick + backoff delay.
             Some(event) = netlink_rx.recv() => {
                 match event {
-                netlink_monitor::InterfaceEvent::Up(interface) => {
-                    // Check if we have pending spawns for this interface
-                    let pending_for_interface: Vec<worker_manager::ExitedWorkerInfo> = {
+                event @ (netlink_monitor::InterfaceEvent::Up(_)
+                | netlink_monitor::InterfaceEvent::Resync) => {
+                    // Pending spawns for the interface that came up. After lost
+                    // link events (Resync), removals among them, every worker
+                    // is first re-checked against the interfaces as they are
+                    // now, and the pending spawns of every present interface
+                    // are retried.
+                    let (interface, pending_for_interface) = {
                         let mut mgr = worker_manager.lock().unwrap();
-                        mgr.drain_pending_spawns_for_interface(&interface)
+                        match event {
+                            netlink_monitor::InterfaceEvent::Up(interface) => {
+                                let pending = mgr.drain_pending_spawns_for_interface(&interface);
+                                (interface, pending)
+                            }
+                            _ => {
+                                mgr.stop_stale_workers(None, None);
+                                let present = interface_names();
+                                let pending = present
+                                    .iter()
+                                    .flat_map(|name| mgr.drain_pending_spawns_for_interface(name))
+                                    .collect::<Vec<_>>();
+                                ("every present interface".to_string(), pending)
+                            }
+                        }
                     };
 
                     if !pending_for_interface.is_empty() {
@@ -2265,10 +2295,12 @@ pub async fn run(
                             let rules = Arc::clone(&master_rules);
                             tokio::spawn(async move {
                                 // No backoff sleep - info.graceful is true for immediate retry
+                                let pin_cpu = wm.lock().unwrap().pins_cpu(&info.interface);
                                 match worker_manager::spawn_data_plane_worker(
                                     info.core_id,
                                     info.interface.clone(),
                                     info.fanout_group_id,
+                                    pin_cpu,
                                     &logger,
                                 )
                                 .await
@@ -2302,19 +2334,21 @@ pub async fn run(
                                                             .filter(|r| r.input_interface == iface)
                                                             .cloned()
                                                             .collect();
-                                                    let sync_cmd =
-                                                        RelayCommand::SyncRules(iface_rules);
-                                                    if let Ok(cmd_bytes) =
-                                                        serde_json::to_vec(&sync_cmd)
+                                                    if let Err(e) = sync_worker(
+                                                        &ingress_stream,
+                                                        iface_rules,
+                                                        SYNC_REPLY_TIMEOUT,
+                                                    )
+                                                    .await
                                                     {
-                                                        let cmd_bytes: Bytes = cmd_bytes.into();
-                                                        let mut stream =
-                                                            ingress_stream.lock().await;
-                                                        let mut framed = Framed::new(
-                                                            &mut *stream,
-                                                            LengthDelimitedCodec::new(),
+                                                        log_warning!(
+                                                            logger,
+                                                            Facility::Supervisor,
+                                                            &format!(
+                                                                "Worker {} sync after spawn failed: {}",
+                                                                iface, e
+                                                            )
                                                         );
-                                                        let _ = send_sink(&mut framed, cmd_bytes).await;
                                                     }
                                                 }
                                             }
@@ -2352,13 +2386,23 @@ pub async fn run(
                         }
                     }
                 }
-                netlink_monitor::InterfaceEvent::Down(interface) => {
-                    // Log interface removal; workers will detect socket errors on their own
+                netlink_monitor::InterfaceEvent::Down { name, ifindex } => {
+                    // A worker usually exits on its own when its capture
+                    // device goes (ENETDOWN on the capture socket), but the
+                    // kernel raises that error only if the socket was live:
+                    // a device set admin-down before its removal gives the
+                    // worker nothing at the removal. Stop the workers still
+                    // bound to the removed ifindex; the health tick restarts
+                    // them once the name exists again.
                     log_debug!(
                         supervisor_logger,
                         Facility::Supervisor,
-                        &format!("Interface '{}' removed via netlink", interface)
+                        &format!("Interface '{}' (ifindex {}) removed via netlink", name, ifindex)
                     );
+                    worker_manager
+                        .lock()
+                        .unwrap()
+                        .stop_stale_workers(None, Some(ifindex));
                 }
                 }
             }
@@ -2413,17 +2457,20 @@ pub async fn run(
                             )
                         );
 
-                        let sync_cmd = RelayCommand::SyncRules(interface_rules);
-                        if let Ok(cmd_bytes) = serde_json::to_vec(&sync_cmd) {
-                            let cmd_bytes: Bytes = cmd_bytes.into();
-                            // Spawn send to avoid blocking the select! loop if a worker is slow
-                            tokio::spawn(async move {
-                                let mut stream = ingress_stream.lock().await;
-                                let mut framed =
-                                    Framed::new(&mut *stream, LengthDelimitedCodec::new());
-                                let _ = send_sink(&mut framed, cmd_bytes).await;
-                            });
-                        }
+                        // Spawned so a slow worker does not block the select! loop
+                        let logger = supervisor_logger.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT)
+                                    .await
+                            {
+                                log_warning!(
+                                    logger,
+                                    Facility::Supervisor,
+                                    &format!("Periodic sync of worker {} failed: {}", interface, e)
+                                );
+                            }
+                        });
                     }
                 } else {
                     log_info!(
@@ -2463,7 +2510,7 @@ pub async fn run(
                         // Compile rules from MRIB (merges static + protocol-learned)
                         let protocol_rules = coordinator.compile_rules();
 
-                        log_info!(
+                        log_debug!(
                             supervisor_logger,
                             Facility::Supervisor,
                             &format!(
@@ -2483,7 +2530,7 @@ pub async fn run(
                             all_rules.iter().map(|r| r.rule_id.clone()).collect();
                         for rule in protocol_rules {
                             if !static_rule_ids.contains(&rule.rule_id) {
-                                log_info!(
+                                log_debug!(
                                     supervisor_logger,
                                     Facility::Supervisor,
                                     &format!(
@@ -2538,9 +2585,10 @@ pub async fn run(
                                 let wm = Arc::clone(&worker_manager);
                                 let logger_clone = supervisor_logger.clone();
                                 tokio::spawn(async move {
+                                    let pin_cpu = wm.lock().unwrap().pins_cpu(&iface);
                                     for core_id in core_ids {
                                         match worker_manager::spawn_data_plane_worker(
-                                            core_id, iface.clone(), fanout_group_id, &logger_clone,
+                                            core_id, iface.clone(), fanout_group_id, pin_cpu, &logger_clone,
                                         ).await {
                                             Ok(spawned) => {
                                                 let mut mgr = wm.lock().unwrap();
@@ -2566,7 +2614,7 @@ pub async fn run(
                         }
 
                         // Sync merged rules to all workers
-                        log_info!(
+                        log_debug!(
                             supervisor_logger,
                             Facility::Supervisor,
                             &format!("Syncing {} rules to workers", all_rules.len())
@@ -2576,6 +2624,7 @@ pub async fn run(
                         // Only clear dirty flag if rules were actually synced to workers
                         // This ensures we retry on the next tick if no workers existed
                         if rules_synced {
+                            unsynced_reported = false;
                             let mut coordinator_guard = protocol_coordinator.lock().unwrap();
                             if let Some(ref mut coordinator) = *coordinator_guard {
                                 coordinator.clear_dirty();
@@ -2589,11 +2638,15 @@ pub async fn run(
                                     all_rules.len()
                                 )
                             );
-                        } else {
+                        } else if !unsynced_reported {
+                            unsynced_reported = true;
                             log_info!(
                                 supervisor_logger,
                                 Facility::Supervisor,
-                                "No workers available to sync rules, keeping dirty flag set"
+                                &format!(
+                                    "No workers available to sync {} rules; retrying every protocol tick",
+                                    all_rules.len()
+                                )
                             );
                         }
                     }
@@ -2605,8 +2658,43 @@ pub async fn run(
     Ok(())
 }
 
+/// The names of the interfaces in this network namespace, from
+/// if_nameindex(3); empty if the call fails. libc's binding, because nix
+/// offers no wrapper for it on Android.
+fn interface_names() -> Vec<String> {
+    // SAFETY: if_nameindex returns NULL or an array ending in an entry with
+    // index 0 and a NULL name; each name is a NUL-terminated string the
+    // array owns until if_freenameindex, which is called exactly once.
+    unsafe {
+        let head = libc::if_nameindex();
+        if head.is_null() {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        let mut entry = head;
+        while (*entry).if_index != 0 && !(*entry).if_name.is_null() {
+            names.push(
+                std::ffi::CStr::from_ptr((*entry).if_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            entry = entry.add(1);
+        }
+        libc::if_freenameindex(head);
+        names
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Every network namespace has a loopback device (net/core/dev.c
+    /// registers `lo` per namespace), so the list is never empty here and
+    /// names it.
+    #[test]
+    fn interface_names_lists_the_loopback() {
+        assert!(super::interface_names().iter().any(|n| n == "lo"));
+    }
+
     use super::*;
     use crate::logging::{MPSCRingBuffer, Severity};
     use crate::protocols::TimerType;
@@ -3294,15 +3382,14 @@ mod tests {
 
         let stream = Arc::new(tokio::sync::Mutex::new(write_half));
         let cmd = RelayCommand::SyncRules(vec![]);
-        let cmd_bytes: Bytes = serde_json::to_vec(&cmd).unwrap().into();
+        let cmd_bytes = frame(&serde_json::to_vec(&cmd).unwrap()).unwrap();
 
         let mut guard = stream.lock().await;
-        let mut framed = Framed::new(&mut *guard, LengthDelimitedCodec::new());
 
         // With the read half dropped, the send should either fail immediately
         // or be caught by our timeout — it must NOT block forever.
         let result =
-            tokio::time::timeout(Duration::from_secs(1), send_sink(&mut framed, cmd_bytes)).await;
+            tokio::time::timeout(Duration::from_secs(1), send_frame(&mut *guard, &cmd_bytes)).await;
 
         // Either the timeout fired (Err) or the send completed with an error (Ok(Err)).
         // Both are acceptable — the key property is we didn't block forever.
@@ -3317,27 +3404,116 @@ mod tests {
         }
     }
 
-    /// Verify send_sink + next_stream round-trip through a Framed codec.
+    /// A frame from `send_frame` reads back with `recv_frame`, and its first
+    /// 4 bytes are the payload length, big-endian, as the worker expects.
     #[tokio::test]
-    async fn test_send_sink_next_stream_round_trip() {
-        let (client, server) = tokio::io::duplex(4096);
+    async fn test_send_frame_recv_frame_round_trip() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let payload = b"hello world";
+        let f = frame(payload).unwrap();
+        assert_eq!(&f[..4], &(payload.len() as u32).to_be_bytes());
 
-        let payload: Bytes = b"hello world".to_vec().into();
-        let payload_clone = payload.clone();
+        send_frame(&mut client, &f).await.unwrap();
+        drop(client);
+        assert_eq!(
+            recv_frame(&mut server).await.unwrap().as_deref(),
+            Some(&payload[..])
+        );
+        assert_eq!(recv_frame(&mut server).await.unwrap(), None);
+    }
 
-        // Send side
-        let send_task = tokio::spawn(async move {
-            let mut framed = Framed::new(client, LengthDelimitedCodec::new());
-            send_sink(&mut framed, payload_clone).await.unwrap();
+    /// A length over the limit is refused before any payload is read.
+    #[tokio::test]
+    async fn test_recv_frame_refuses_an_oversized_length() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        send_frame(&mut client, &((MAX_FRAME_LEN as u32 + 1).to_be_bytes()))
+            .await
+            .unwrap();
+        assert!(recv_frame(&mut server).await.is_err());
+    }
+
+    fn sync_test_rule(rule_id: &str) -> ForwardingRule {
+        ForwardingRule {
+            rule_id: rule_id.to_string(),
+            name: None,
+            input_interface: "lo".to_string(),
+            input_group: "239.0.0.1".parse().unwrap(),
+            input_port: 5000,
+            input_protocol: 17,
+            input_source: None,
+            outputs: vec![],
+            egress: crate::EgressMode::Republish,
+            ttl_policy: crate::TtlPolicy::Decrement,
+            source: crate::RuleSource::Static,
+        }
+    }
+
+    /// Given an ack for an earlier sync still queued on the socket (its wait
+    /// timed out before the worker answered), `sync_worker` skips it and
+    /// returns the rule count from the ack for its own rules.
+    #[tokio::test]
+    async fn sync_worker_skips_an_ack_for_an_earlier_sync() {
+        let (supervisor_end, worker_end) = tokio::net::UnixStream::pair().unwrap();
+        let stream: worker_manager::CmdStream = Arc::new(tokio::sync::Mutex::new(supervisor_end));
+        let mut worker = worker_end;
+
+        let earlier = [sync_test_rule("earlier-a"), sync_test_rule("earlier-b")];
+        let late_ack = WorkerResponse::SyncRulesAck {
+            rule_count: earlier.len(),
+            ruleset_hash: crate::compute_ruleset_hash(earlier.iter()),
+        };
+        send_frame(
+            &mut worker,
+            &frame(&serde_json::to_vec(&late_ack).unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let fake_worker = tokio::spawn(async move {
+            let frame = recv_frame(&mut worker).await.unwrap().unwrap();
+            let RelayCommand::SyncRules(rules) = serde_json::from_slice(&frame).unwrap() else {
+                panic!("expected SyncRules");
+            };
+            let ack = WorkerResponse::SyncRulesAck {
+                rule_count: rules.len(),
+                ruleset_hash: crate::compute_ruleset_hash(rules.iter()),
+            };
+            send_frame(
+                &mut worker,
+                &super::frame(&serde_json::to_vec(&ack).unwrap()).unwrap(),
+            )
+            .await
+            .unwrap();
         });
 
-        // Receive side
-        let mut framed = Framed::new(server, LengthDelimitedCodec::new());
-        let received = next_stream(&mut framed).await;
+        let rule_count = sync_worker(
+            &stream,
+            vec![sync_test_rule("current")],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        fake_worker.await.unwrap();
+        assert_eq!(rule_count, 1);
+    }
 
-        send_task.await.unwrap();
-
-        let received = received.expect("should receive a frame").unwrap();
-        assert_eq!(&received[..], &payload[..]);
+    /// With no workers, an empty ruleset leaves nothing to deliver, so the
+    /// caller may clear its dirty flag; a non-empty one is still undelivered.
+    ///
+    /// Authority: the skip rule above: a worker whose interface has no rules
+    /// is skipped as having nothing to receive, so an empty ruleset has
+    /// nothing to receive anywhere. Returning false for it kept the flag set
+    /// and re-ran the sync every 100 ms protocol tick for as long as mcrd ran.
+    #[tokio::test]
+    async fn an_empty_ruleset_leaves_nothing_to_sync() {
+        let logger = create_test_logger();
+        let manager = Arc::new(Mutex::new(WorkerManager::new(
+            1,
+            logger.clone(),
+            1,
+            std::collections::HashMap::new(),
+        )));
+        assert!(sync_rules_to_workers(&[], &manager, &logger).await);
+        assert!(!sync_rules_to_workers(&[sync_test_rule("r")], &manager, &logger).await);
     }
 }

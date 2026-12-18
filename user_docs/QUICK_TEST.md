@@ -1,64 +1,98 @@
 # Quick Performance Test
 
-## Run a Performance Test
+This test sends a stream of packets through two MCR instances and checks how many packets each instance relays.
+
+## Run the Test
 
 ```bash
-# Setup kernel tuning (once per boot)
-sudo ./scripts/setup_kernel_tuning.sh
-
-# Run the veth pipeline test
-sudo ./tests/data_plane_pipeline_veth.sh
+just test-performance
 ```
 
-## Expected Results
+The recipe builds the release binaries and runs `tests/topologies/baseline_test.sh` with `sudo`.
 
-**Healthy system:**
+The script creates a network namespace and deletes it at the end.
+In the namespace, `mcrgen` sends packets to the first instance, MCR-1.
+MCR-1 relays them to MCR-2, and MCR-2 relays them to the loopback interface.
+Each instance runs one worker.
 
-- Egress throughput: 400k+ pps
-- Buffer exhaustion: 0%
-- No errors
+By default, `mcrgen` sends 100000 packets of 1400 bytes at 100000 packets per second.
+To change these values, set environment variables:
 
-## Interpreting Output
+```bash
+SEND_RATE=200000 PACKET_COUNT=400000 just test-performance
+```
 
-Look for these lines in the output:
+| Variable | Default | Meaning |
+| :------- | :------ | :------ |
+| `SEND_RATE` | `100000` | Packets per second |
+| `PACKET_COUNT` | `100000` | Number of packets |
+| `PACKET_SIZE` | `1400` | Packet size in bytes |
+
+You can also run the script directly with `sudo`.
+It then accepts `--rate`, `--packets`, and `--profiling`, which records the system with `perf` to `/tmp/mcr.perf.data`.
+
+The test needs no kernel tuning.
+It runs as root, and MCR then sets its capture queue size without regard to `net.core.rmem_max`.
+
+## Pass Conditions
+
+After the traffic, the script stops the two instances and reads their final statistics lines.
+
+| Value | Pass condition |
+| :---- | :------------- |
+| MCR-1 `matched` | At least 80% of the packets sent |
+| MCR-1 `sent` | Within 5% of MCR-1 `matched` |
+| MCR-2 `matched` | At least 80% of the packets sent |
+
+The 80% limit applies to rates up to 100000 packets per second.
+The limit is 70% for higher rates, and 60% when the environment variable `CI` is `true`.
+
+The script prints `=== BASELINE TEST PASSED ===` and exits with status 0 when all conditions pass.
+If a condition fails, it prints `=== BASELINE TEST FAILED ===` and exits with status 1.
+
+## Read the Output
+
+For each instance, the script prints the two final lines that the worker logs when it stops:
 
 ```text
-[STATS:Ingress FINAL] total: recv=X matched=X egr_sent=X ... buf_exhaust=X
+[STATS:Ingress FINAL] total: recv=X matched=X egr_sent=X filtered=X no_match=X oversize=X default_dropped=X ttl_dropped=X
 [STATS:Egress FINAL] total: sent=X submitted=X ch_recv=X errors=X bytes=X
 ```
 
-Key metrics:
+| Field | Meaning |
+| :---- | :------ |
+| `recv` | Frames that the worker read from its capture socket |
+| `matched` | Packets that matched a rule |
+| `egr_sent`, `sent` | Copies sent |
+| `filtered` | Frames that are not IPv4 UDP or ESP, or that do not parse |
+| `no_match` | Valid packets that matched no rule |
+| `oversize` | Frames longer than 2048 bytes. The worker drops them. |
+| `default_dropped` | Packets that matched a rule with no outputs |
+| `ttl_dropped` | Packets dropped in Forward mode because the TTL reached 0 |
+| `submitted`, `ch_recv` | Always equal to `sent` |
+| `errors` | Sends that failed for a reason other than a full egress socket |
+| `bytes` | Bytes sent |
 
-- `recv` - packets received
-- `matched` - packets matching rules
-- `sent` - packets successfully forwarded
-- `buf_exhaust` - should be 0 (indicates backpressure)
-- `errors` - should be 0
+In a good run, `oversize` and `errors` are 0, and `sent` equals `matched` on MCR-1.
+
+The complete logs are in `/tmp/mcr1.log` and `/tmp/mcr2.log`.
+Each log also contains a `[STATS:Drop FINAL]` line, which the script does not print:
+
+```text
+[STATS:Drop FINAL] total: fragments=X capture=X oversize=X egress_full=X
+```
+
+The [Operational Guide](./OPERATIONAL_GUIDE.md) explains these counters and the periodic `[STATS]` lines.
 
 ## Troubleshooting
 
-### Binary not found
+If `matched` is low, read the `[STATS:Drop FINAL]` line in each log:
 
 ```bash
-cargo build --release
+grep 'STATS:Drop FINAL' /tmp/mcr1.log /tmp/mcr2.log
 ```
 
-### Permission denied
+- `capture` counts frames that the kernel dropped because the capture socket's queue was full. The worker did not keep up with its input.
+- `egress_full` counts copies that the worker dropped because an egress socket was full. The output did not keep up.
 
-```bash
-sudo ./tests/data_plane_pipeline_veth.sh
-```
-
-### Cannot set SO_SNDBUF
-
-```bash
-sudo ./scripts/setup_kernel_tuning.sh
-```
-
-### Low performance
-
-Try increasing socket buffer:
-
-```bash
-MCR_SOCKET_SNDBUF=8388608 sudo ./tests/data_plane_pipeline_veth.sh
-```
+Stop other load on the host, or decrease the rate, and run the test again.
