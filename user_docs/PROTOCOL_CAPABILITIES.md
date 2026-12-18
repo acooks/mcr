@@ -202,7 +202,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 | DR election: highest priority, then highest address | Yes. MCR uses the result only to detect direct sources at the RP. | §4.3.2 |
 | Static RP | Partial. See [Static RP](#static-rp). | §4.7.1 |
 | BSR | No | RFC 5059 |
-| Receive (\*,G) and (S,G) Join/Prune | Yes. They change PIM state and rules. | §4.5.1, §4.5.2 |
+| Receive (\*,G) and (S,G) Join/Prune | Partial. They change PIM state and rules. Each Join expires at its Holdtime. A Prune takes effect at once, with no Prune-Pending state. | §4.5.1, §4.5.2 |
 | Receive (S,G,rpt) Join/Prune | No. MCR ignores the entry (WC bit clear, RPT bit set). | §4.5.3 |
 | Send (\*,G) Join | Partial. Only for groups with local IGMP members. | §4.5.4 |
 | Send (\*,G) Prune | No | §4.5.4 |
@@ -274,7 +274,16 @@ MCR sends the Join to 224.0.0.13 on the upstream interface with a Holdtime of 21
 
 A Join that MCR receives adds the receiving interface to the downstream interfaces of the route. MCR ignores a (\*,G) Join for a group that has no static RP. A route that gets no Join for the Holdtime in the last Join loses its rule.
 
-A Prune removes the receiving interface from the PIM state. If the interface has IGMP members of G, the Prune ends only the Join, and the interface stays a downstream interface. The rule changes when the Prune removes the last downstream interface, or at the next Join for the group.
+Each Join holds its interface for the Holdtime in the Join (the Expiry Timer, RFC 7761 §4.5.1 and §4.5.2). A new Join sets the Expiry Timer to the larger of its current value and the new Holdtime. When the Expiry Timer expires, the Join ends. A Holdtime of 0xffff is 65535 s; MCR does not keep that Join without limit.
+
+A Prune ends the Join at once. MCR does not wait the J/P_Override_Interval for another neighbor to override the Prune (the Prune-Pending state).
+
+When a Join ends, the interface stops being an output of the route, and MCR sends the changed rules to the workers. When a (\*,G) Join ends, the interface also stops being an output of the (S,G) routes for G that got it from the (\*,G) route. These interfaces stay outputs:
+
+- An interface with IGMP members of G.
+- An interface that another Join holds. A (\*,G) Join holds the interface in each (S,G) route for G too.
+
+MCR removes a (\*,G) route that has no output left. It removes an (S,G) route that has no output left only when an (S,G) Join for that route ends.
 
 MCR does not examine the upstream neighbor address in a Join/Prune that it receives.
 
@@ -290,7 +299,6 @@ The (S,G) route gets the downstream interfaces that the (\*,G) route has at that
 
 ### PIM Limits
 
-- When IGMP membership ends, MCR does not remove the interface from the (\*,G) route. The rule and the Join refresh stay until `mcrd` restarts or the interface is disabled for PIM.
 - MCR does not send a Prune.
 - Receivers must be on the RP or on an MCR that is a PIM neighbor of the RP.
 - A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP.

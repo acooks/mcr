@@ -70,6 +70,14 @@ pub enum TimerType {
     PimStarGExpiry { group: Ipv4Addr },
     /// PIM (S,G) state expiry
     PimSGExpiry { source: Ipv4Addr, group: Ipv4Addr },
+    /// PIM downstream Join expiry (RFC 7761 §4.5.1 and §4.5.2 Expiry
+    /// Timer): the (*,G) Join (no source) or (S,G) Join received on
+    /// `interface` ends
+    PimJoinExpiry {
+        interface: String,
+        source: Option<Ipv4Addr>,
+        group: Ipv4Addr,
+    },
     /// MSDP connect retry timer (attempt connection to peer)
     MsdpConnectRetry { peer: Ipv4Addr },
     /// MSDP keepalive timer (send keepalive to peer)

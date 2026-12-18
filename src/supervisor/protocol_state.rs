@@ -1069,43 +1069,13 @@ impl ProtocolState {
                                 )
                                 );
 
-                                // Track which routes exist before processing prunes
-                                // so we can detect removals
-                                let prune_targets: Vec<_> =
-                                    jp.prunes.iter().map(|(src, grp)| (*src, *grp)).collect();
-
-                                // A Prune ends the Join, but an interface with IGMP
-                                // members of the group stays a downstream.
-                                let (igmp_held, prunes): (Vec<_>, Vec<_>) =
-                                    jp.prunes.iter().copied().partition(|(_, group)| {
-                                        self.mrib
-                                            .get_igmp_interfaces_for_group(*group)
-                                            .contains(&reported_interface)
-                                    });
-                                for (source, group) in igmp_held {
-                                    let joined = match source {
-                                        None => self
-                                            .pim_state
-                                            .star_g
-                                            .get_mut(&group)
-                                            .map(|s| &mut s.pim_joined),
-                                        Some(src) => self
-                                            .pim_state
-                                            .sg
-                                            .get_mut(&(src, group))
-                                            .map(|s| &mut s.pim_joined),
-                                    };
-                                    if let Some(joined) = joined {
-                                        joined.remove(&reported_interface);
-                                    }
-                                }
-
-                                // Process joins and prunes, get timers
+                                // Process the joins, get timers. The prunes are
+                                // ended below, after the joins.
                                 let timers = self.pim_state.process_join_prune(
                                     &reported_interface,
                                     jp.upstream,
                                     &jp.joins,
-                                    &prunes,
+                                    &[],
                                     Duration::from_secs(jp.holdtime_secs as u64),
                                 );
                                 result.add_timers(timers);
@@ -1205,45 +1175,15 @@ impl ProtocolState {
                                     }
                                 }
 
-                                // Check for routes removed by prunes
-                                for (source, group) in prune_targets {
-                                    match source {
-                                        None => {
-                                            // (*,G) prune - check if route was removed
-                                            if !self.pim_state.star_g.contains_key(&group) {
-                                                result.add_action(MribAction::RemoveStarGRoute {
-                                                    group,
-                                                });
-                                                result.notify(
-                                                crate::ProtocolEventNotification::PimRouteChange {
-                                                    route_type: crate::PimTreeType::StarG,
-                                                    group,
-                                                    source: None,
-                                                    action: crate::RouteAction::Remove,
-                                                    timestamp: unix_timestamp(),
-                                                },
-                                            );
-                                            }
-                                        }
-                                        Some(src) => {
-                                            // (S,G) prune - check if route was removed
-                                            if !self.pim_state.sg.contains_key(&(src, group)) {
-                                                result.add_action(MribAction::RemoveSgRoute {
-                                                    source: src,
-                                                    group,
-                                                });
-                                                result.notify(
-                                                crate::ProtocolEventNotification::PimRouteChange {
-                                                    route_type: crate::PimTreeType::SG,
-                                                    group,
-                                                    source: Some(src),
-                                                    action: crate::RouteAction::Remove,
-                                                    timestamp: unix_timestamp(),
-                                                },
-                                            );
-                                            }
-                                        }
-                                    }
+                                // A Prune ends the Join at once: there is no
+                                // Prune-Pending wait for an override.
+                                for (source, group) in &jp.prunes {
+                                    self.end_pim_join(
+                                        &reported_interface,
+                                        *source,
+                                        *group,
+                                        &mut result,
+                                    );
                                 }
                             } // end else (not own message)
                         }
@@ -1401,7 +1341,7 @@ impl ProtocolState {
                         group,
                         upstream_interface: Some(interface.clone()), // Source is directly connected
                         downstream_interfaces: inherited_downstream.clone(),
-                        pim_joined: std::collections::HashSet::new(),
+                        pim_joined: std::collections::HashMap::new(),
                         spt_bit: true, // We're on the SPT since source is direct
                         created_at: now,
                         expires_at: Some(now + Duration::from_secs(210)), // PIM holdtime
@@ -2135,15 +2075,88 @@ impl ProtocolState {
             reporter: None,
             timestamp: unix_timestamp(),
         });
+        self.remove_unjoined_downstream(interface, group, result);
+    }
 
+    /// End the Join that a downstream neighbor on `interface` sent for
+    /// (*,G) (no `source`) or (S,G): after a Prune, or when the Join's
+    /// Expiry Timer runs out (RFC 7761 §4.5.1 and §4.5.2).
+    ///
+    /// The interface stops being a downstream of the group's routes, as in
+    /// `end_igmp_membership`, and the MRIB copies lose it. These stay: an
+    /// interface with IGMP members of the group, and an interface that
+    /// another Join holds. A (*,G) Join that ends also removes the interface
+    /// from each (S,G) of G that copied it, unless an (S,G) Join holds it.
+    /// An (S,G) entry with no downstream left is removed.
+    fn end_pim_join(
+        &mut self,
+        interface: &str,
+        source: Option<Ipv4Addr>,
+        group: Ipv4Addr,
+        result: &mut ProtocolHandlerResult,
+    ) {
+        let joined = match source {
+            None => self
+                .pim_state
+                .star_g
+                .get_mut(&group)
+                .map(|s| &mut s.pim_joined),
+            Some(src) => self
+                .pim_state
+                .sg
+                .get_mut(&(src, group))
+                .map(|s| &mut s.pim_joined),
+        };
+        if let Some(joined) = joined {
+            joined.remove(interface);
+        }
+        if self
+            .mrib
+            .get_igmp_interfaces_for_group(group)
+            .iter()
+            .any(|i| i == interface)
+        {
+            return;
+        }
+        self.remove_unjoined_downstream(interface, group, result);
+
+        let Some(src) = source else { return };
+        if self
+            .pim_state
+            .sg
+            .get(&(src, group))
+            .is_some_and(|sg| !sg.has_downstream())
+        {
+            self.pim_state.sg.remove(&(src, group));
+            result.add_action(MribAction::RemoveSgRoute { source: src, group });
+            result.notify(crate::ProtocolEventNotification::PimRouteChange {
+                route_type: crate::PimTreeType::SG,
+                group,
+                source: Some(src),
+                action: crate::RouteAction::Remove,
+                timestamp: unix_timestamp(),
+            });
+        }
+    }
+
+    /// Remove `interface` from the downstream interfaces of the routes of
+    /// `group`, in the PIM state and in the MRIB, where no received PIM Join
+    /// holds it. A (*,G) route with no downstream left is removed; an (S,G)
+    /// route stays.
+    fn remove_unjoined_downstream(
+        &mut self,
+        interface: &str,
+        group: Ipv4Addr,
+        result: &mut ProtocolHandlerResult,
+    ) {
         // A (*,G) Join on the interface also holds it in each (S,G) of G.
         let star_g_joined = self
             .pim_state
             .star_g
             .get(&group)
-            .is_some_and(|s| s.pim_joined.contains(interface));
+            .is_some_and(|s| s.pim_joined.contains_key(interface));
         let sg_joined = |sg: &crate::protocols::pim::SGState| {
-            star_g_joined || sg.pim_joined.contains(interface)
+            star_g_joined || sg.pim_joined.contains_key(interface)
         };
 
         if let Some(star_g) = self.pim_state.star_g.get_mut(&group) {
@@ -2249,6 +2262,38 @@ impl ProtocolState {
             }
             TimerType::PimSGExpiry { source, group } => {
                 result.add_action(MribAction::RemoveSgRoute { source, group });
+            }
+            TimerType::PimJoinExpiry {
+                interface,
+                source,
+                group,
+            } => {
+                // A later Join moves the expiry; then this timer is stale.
+                let expires_at = match source {
+                    None => self
+                        .pim_state
+                        .star_g
+                        .get(&group)
+                        .and_then(|s| s.pim_joined.get(&interface)),
+                    Some(src) => self
+                        .pim_state
+                        .sg
+                        .get(&(src, group))
+                        .and_then(|s| s.pim_joined.get(&interface)),
+                };
+                if expires_at.is_some_and(|t| *t <= now) {
+                    log_info!(
+                        self.logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "PIM Join ({},{}) on {} expired",
+                            source.map_or("*".to_string(), |s| s.to_string()),
+                            group,
+                            interface
+                        )
+                    );
+                    self.end_pim_join(&interface, source, group, &mut result);
+                }
             }
             // MSDP timer handling
             TimerType::MsdpConnectRetry { peer } => {
@@ -4128,7 +4173,7 @@ mod tests {
                 rp,
                 upstream_interface: Some("eth0".to_string()),
                 downstream_interfaces: std::collections::HashSet::new(), // Empty downstream
-                pim_joined: std::collections::HashSet::new(),
+                pim_joined: std::collections::HashMap::new(),
                 created_at: Instant::now(),
                 expires_at: Some(Instant::now() + Duration::from_secs(180)),
             },
@@ -4570,13 +4615,25 @@ mod tests {
     /// A (*,G) Join or Prune for LEAVE_GROUP from a PIM neighbor on
     /// `interface`, through the PIM packet path.
     fn star_g_join_prune(state: &mut ProtocolState, interface: &str, join: bool) {
+        pim_join_prune(state, interface, None, join);
+    }
+
+    /// A (*,G) (no `source`) or (S,G) Join or Prune for LEAVE_GROUP from a
+    /// PIM neighbor on `interface`, through the PIM packet path. Returns the
+    /// timer requests.
+    fn pim_join_prune(
+        state: &mut ProtocolState,
+        interface: &str,
+        source: Option<Ipv4Addr>,
+        join: bool,
+    ) -> Vec<TimerRequest> {
         use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
         use crate::protocols::PacketBuilder;
         let mut builder = PimJoinPruneBuilder::new(Ipv4Addr::new(10, 0, 1, 1), 210);
         builder.add_group(JoinPruneGroup {
             group: LEAVE_GROUP,
-            joins: if join { vec![None] } else { vec![] },
-            prunes: if join { vec![] } else { vec![None] },
+            joins: if join { vec![source] } else { vec![] },
+            prunes: if join { vec![] } else { vec![source] },
             rp: Some(Ipv4Addr::new(192, 0, 2, 100)),
         });
         state.process_event(ProtocolEvent::Pim(PimEvent::PacketReceived {
@@ -4584,6 +4641,35 @@ mod tests {
             src_ip: Ipv4Addr::new(10, 0, 1, 2),
             msg_type: 3,
             payload: builder.build()[4..].to_vec(),
+        }))
+    }
+
+    /// The Expiry Timer of the Join for LEAVE_GROUP on `interface` runs out
+    /// (the time passes at once).
+    fn join_timer_expires(state: &mut ProtocolState, interface: &str, source: Option<Ipv4Addr>) {
+        let joined = match source {
+            None => {
+                &mut state
+                    .pim_state
+                    .star_g
+                    .get_mut(&LEAVE_GROUP)
+                    .unwrap()
+                    .pim_joined
+            }
+            Some(src) => {
+                &mut state
+                    .pim_state
+                    .sg
+                    .get_mut(&(src, LEAVE_GROUP))
+                    .unwrap()
+                    .pim_joined
+            }
+        };
+        *joined.get_mut(interface).unwrap() = Instant::now();
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimJoinExpiry {
+            interface: interface.to_string(),
+            source,
+            group: LEAVE_GROUP,
         }));
     }
 
@@ -4629,12 +4715,151 @@ mod tests {
         star_g_join_prune(&mut state, "eth1", false);
         let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
         assert!(star_g.downstream_interfaces.contains("eth1"));
-        assert!(!star_g.pim_joined.contains("eth1"));
+        assert!(!star_g.pim_joined.contains_key("eth1"));
 
         group_timer_expires(&mut state, "eth1");
         assert_eq!(
             compiled_outputs(&state, "eth0"),
             Some(vec!["eth2".to_string()])
         );
+    }
+
+    /// RFC 7761 §4.5.1: a Join(*,G) starts an Expiry Timer for the
+    /// interface. When it runs out with no new Join and no Prune, the
+    /// interface stops being an output. A timer that a later Join made
+    /// stale changes nothing.
+    #[test]
+    fn a_star_g_join_expires_without_a_prune() {
+        let mut state = state_with_two_receivers();
+        let timers = pim_join_prune(&mut state, "eth3", None, true);
+        assert!(timers.iter().any(|t| t.timer_type
+            == TimerType::PimJoinExpiry {
+                interface: "eth3".to_string(),
+                source: None,
+                group: LEAVE_GROUP,
+            }
+            && t.fire_at > Instant::now() + Duration::from_secs(200)));
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec![
+                "eth1".to_string(),
+                "eth2".to_string(),
+                "eth3".to_string()
+            ])
+        );
+
+        // A stale timer: the Join still holds the interface.
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimJoinExpiry {
+            interface: "eth3".to_string(),
+            source: None,
+            group: LEAVE_GROUP,
+        }));
+        assert_eq!(compiled_outputs(&state, "eth0").unwrap().len(), 3);
+
+        join_timer_expires(&mut state, "eth3", None);
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(!star_g.downstream_interfaces.contains("eth3"));
+        assert!(!star_g.pim_joined.contains_key("eth3"));
+    }
+
+    /// When the Join on an interface with IGMP members expires, the
+    /// interface stays an output.
+    #[test]
+    fn a_join_expiry_keeps_an_interface_with_igmp_members() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth1", true);
+        join_timer_expires(&mut state, "eth1", None);
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(star_g.downstream_interfaces.contains("eth1"));
+        assert!(!star_g.pim_joined.contains_key("eth1"));
+    }
+
+    /// A Prune that leaves other outputs updates the MRIB, so the compiled
+    /// rule loses the pruned interface at once.
+    #[test]
+    fn a_prune_that_leaves_other_outputs_removes_the_output() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth3", true);
+        star_g_join_prune(&mut state, "eth3", false);
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+        assert!(!state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .contains("eth3"));
+    }
+
+    /// RFC 7761 §4.5.2: the same for a Join(S,G). When the last Join of an
+    /// (S,G) expires, the route goes, as after a Prune. When a (*,G) Join
+    /// expires, the (S,G) routes of G lose the interface they copied from
+    /// the (*,G) route, unless an (S,G) Join holds it.
+    #[test]
+    fn an_sg_join_expires_without_a_prune() {
+        let mut state = state_with_two_receivers();
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        let other = Ipv4Addr::new(10, 0, 3, 8);
+        for src in [source, other] {
+            pim_join_prune(&mut state, "eth3", Some(src), true);
+            // The upstream is set by hand; the RPF lookup reads the host's routes.
+            let upstream = Some("eth4".to_string());
+            state
+                .pim_state
+                .sg
+                .get_mut(&(src, LEAVE_GROUP))
+                .unwrap()
+                .upstream_interface = upstream.clone();
+            state
+                .mrib
+                .get_sg_route_mut(src, LEAVE_GROUP)
+                .unwrap()
+                .upstream_interface = upstream;
+        }
+        let sg_outputs = |state: &ProtocolState, src: Ipv4Addr| {
+            state
+                .mrib
+                .get_sg_route(src, LEAVE_GROUP)
+                .map(|r| r.downstream_interfaces.contains("eth5"))
+        };
+
+        // A (*,G) Join on eth5, copied into each (S,G) of G.
+        star_g_join_prune(&mut state, "eth5", true);
+        for src in [source, other] {
+            let mut route = state.mrib.get_sg_route(src, LEAVE_GROUP).unwrap().clone();
+            route.add_downstream("eth5");
+            state.apply_mrib_actions(vec![MribAction::AddSgRoute(route)]);
+            let sg = state.pim_state.sg.get_mut(&(src, LEAVE_GROUP)).unwrap();
+            sg.downstream_interfaces.insert("eth5".to_string());
+        }
+        // An (S,G) Join on eth5 for `other` only.
+        pim_join_prune(&mut state, "eth5", Some(other), true);
+
+        join_timer_expires(&mut state, "eth5", None);
+        assert_eq!(sg_outputs(&state, source), Some(false));
+        assert_eq!(sg_outputs(&state, other), Some(true));
+        assert!(!state.pim_state.sg[&(source, LEAVE_GROUP)]
+            .downstream_interfaces
+            .contains("eth5"));
+
+        join_timer_expires(&mut state, "eth3", Some(source));
+        assert!(!state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+        assert!(state.mrib.get_sg_route(source, LEAVE_GROUP).is_none());
+
+        join_timer_expires(&mut state, "eth3", Some(other));
+        assert_eq!(sg_outputs(&state, other), Some(true));
+        assert!(!state
+            .mrib
+            .get_sg_route(other, LEAVE_GROUP)
+            .unwrap()
+            .downstream_interfaces
+            .contains("eth3"));
     }
 }

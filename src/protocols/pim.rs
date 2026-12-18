@@ -430,13 +430,30 @@ pub struct StarGState {
     /// Downstream interfaces: those a received PIM Join holds, and those
     /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
-    /// The downstream interfaces that a received PIM Join holds. An IGMP
-    /// membership end does not remove these.
-    pub pim_joined: HashSet<String>,
+    /// The downstream interfaces that a received PIM Join holds, each with
+    /// the time its Join expires (the RFC 7761 §4.5.1 Expiry Timer). An
+    /// IGMP membership end does not remove these.
+    pub pim_joined: HashMap<String, Instant>,
     /// When this entry was created
     pub created_at: Instant,
     /// When this entry expires
     pub expires_at: Option<Instant>,
+}
+
+/// Hold `interface` in `pim_joined` for `holdtime` from now. A Join sets
+/// the Expiry Timer to the larger of its current value and the Holdtime
+/// (RFC 7761 §4.5.1 and §4.5.2). Returns the new expiry time.
+fn hold_join(
+    pim_joined: &mut HashMap<String, Instant>,
+    interface: &str,
+    holdtime: Duration,
+) -> Instant {
+    let new_expiry = Instant::now() + holdtime;
+    let expiry = pim_joined
+        .entry(interface.to_string())
+        .or_insert(new_expiry);
+    *expiry = (*expiry).max(new_expiry);
+    *expiry
 }
 
 impl StarGState {
@@ -447,7 +464,7 @@ impl StarGState {
             rp,
             upstream_interface: None,
             downstream_interfaces: HashSet::new(),
-            pim_joined: HashSet::new(),
+            pim_joined: HashMap::new(),
             created_at: Instant::now(),
             expires_at: None,
         }
@@ -482,9 +499,10 @@ pub struct SGState {
     /// Downstream interfaces: those a received PIM Join holds, and those
     /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
-    /// The downstream interfaces that a received PIM Join holds. An IGMP
-    /// membership end does not remove these.
-    pub pim_joined: HashSet<String>,
+    /// The downstream interfaces that a received PIM Join holds, each with
+    /// the time its Join expires (the RFC 7761 §4.5.2 Expiry Timer). An
+    /// IGMP membership end does not remove these.
+    pub pim_joined: HashMap<String, Instant>,
     /// Whether SPT bit is set
     pub spt_bit: bool,
     /// When this entry was created
@@ -501,7 +519,7 @@ impl SGState {
             group,
             upstream_interface: None,
             downstream_interfaces: HashSet::new(),
-            pim_joined: HashSet::new(),
+            pim_joined: HashMap::new(),
             spt_bit: false,
             created_at: Instant::now(),
             expires_at: None,
@@ -637,11 +655,20 @@ impl PimState {
                             .entry(*group)
                             .or_insert_with(|| StarGState::new(*group, rp));
                         state.add_downstream(interface, holdtime);
-                        state.pim_joined.insert(interface.to_string());
+                        let join_expiry = hold_join(&mut state.pim_joined, interface, holdtime);
 
                         timers.push(TimerRequest {
                             timer_type: TimerType::PimStarGExpiry { group: *group },
                             fire_at: Instant::now() + holdtime,
+                            replace_existing: true,
+                        });
+                        timers.push(TimerRequest {
+                            timer_type: TimerType::PimJoinExpiry {
+                                interface: interface.to_string(),
+                                source: None,
+                                group: *group,
+                            },
+                            fire_at: join_expiry,
                             replace_existing: true,
                         });
                     }
@@ -653,7 +680,7 @@ impl PimState {
                         .entry((*src, *group))
                         .or_insert_with(|| SGState::new(*src, *group));
                     state.add_downstream(interface, holdtime);
-                    state.pim_joined.insert(interface.to_string());
+                    let join_expiry = hold_join(&mut state.pim_joined, interface, holdtime);
 
                     timers.push(TimerRequest {
                         timer_type: TimerType::PimSGExpiry {
@@ -661,6 +688,15 @@ impl PimState {
                             group: *group,
                         },
                         fire_at: Instant::now() + holdtime,
+                        replace_existing: true,
+                    });
+                    timers.push(TimerRequest {
+                        timer_type: TimerType::PimJoinExpiry {
+                            interface: interface.to_string(),
+                            source: Some(*src),
+                            group: *group,
+                        },
+                        fire_at: join_expiry,
                         replace_existing: true,
                     });
                 }
