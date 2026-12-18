@@ -808,24 +808,8 @@ impl ProtocolState {
                     self.end_igmp_membership(&interface, group, &mut result);
                 }
             }
-            IgmpEvent::GroupQueryExpired { interface, group } => {
-                if let Some(igmp_state) = self.igmp_state.get_mut(&interface) {
-                    let (timers, expired) = igmp_state.group_query_expired(group, now);
-                    result.add_timers(timers);
-                    if expired {
-                        result.add_action(MribAction::RemoveIgmpMembership {
-                            interface: interface.clone(),
-                            group,
-                        });
-                        result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
-                            interface: interface.clone(),
-                            group,
-                            action: crate::MembershipAction::Leave,
-                            reporter: None,
-                            timestamp: unix_timestamp(),
-                        });
-                    }
-                }
+            IgmpEvent::SendGroupQuery { interface, group } => {
+                self.handle_igmp_group_query_timer(&interface, group, now, &mut result);
             }
         }
         result
@@ -2260,6 +2244,7 @@ impl ProtocolState {
                 self.handle_pim_join_prune_timer(&interface, group, now, &mut result);
             }
             TimerType::PimStarGExpiry { group } => {
+                self.pim_state.star_g.remove(&group);
                 result.add_action(MribAction::RemoveStarGRoute { group });
             }
             TimerType::PimSGExpiry { source, group } => {
@@ -4390,6 +4375,47 @@ mod tests {
 
         register[2] ^= 0x01;
         assert!(!pim_parses(&register), "bad checksum");
+    }
+
+    /// When the (*,G) expiry timer fires, the (*,G) entry leaves the PIM
+    /// state as well as the MRIB.
+    #[test]
+    fn star_g_expiry_removes_the_pim_state_entry() {
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        state
+            .pim_state
+            .config
+            .static_rp
+            .insert(LEAVE_GROUP, Ipv4Addr::new(192, 0, 2, 100));
+        star_g_join_prune(&mut state, "eth1", true);
+        assert!(state.pim_state.star_g.contains_key(&LEAVE_GROUP));
+
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimStarGExpiry {
+            group: LEAVE_GROUP,
+        }));
+        assert!(!state.pim_state.star_g.contains_key(&LEAVE_GROUP));
+        assert!(state.mrib.get_star_g_route(LEAVE_GROUP).is_none());
+    }
+
+    /// RFC 3376 6.6.3.1: after a Leave, the querier sends Group-Specific
+    /// Queries. SendGroupQuery sends one and keeps the membership; only
+    /// the group timer ends it.
+    #[test]
+    fn send_group_query_sends_a_query_and_keeps_the_membership() {
+        use crate::protocols::igmp::IgmpEvent;
+        let mut state = state_with_two_receivers();
+        igmp_packet(&mut state, "eth1", 0x17);
+
+        let result = state.handle_igmp_event(IgmpEvent::SendGroupQuery {
+            interface: "eth1".to_string(),
+            group: LEAVE_GROUP,
+        });
+        assert_eq!(result.packets.len(), 1);
+        assert_eq!(result.packets[0].destination, LEAVE_GROUP);
+        assert!(result.mrib_actions.is_empty());
+        assert!(result.notifications.is_empty());
+        assert!(state.igmp_state["eth1"].groups.contains_key(&LEAVE_GROUP));
     }
 
     // ===========================================

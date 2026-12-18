@@ -168,8 +168,9 @@ pub enum IgmpEvent {
     OtherQuerierExpired { interface: String },
     /// Group membership expired
     GroupExpired { interface: String, group: Ipv4Addr },
-    /// Group-specific query timer expired
-    GroupQueryExpired { interface: String, group: Ipv4Addr },
+    /// Time to send the next Group-Specific Query after a Leave
+    /// (RFC 3376 6.6.3.1). It does not mean that the group expired.
+    SendGroupQuery { interface: String, group: Ipv4Addr },
 }
 
 /// Group membership state on an interface
