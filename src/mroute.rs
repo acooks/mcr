@@ -652,7 +652,7 @@ impl MulticastRib {
     /// Clean up expired entries (IGMP memberships, PIM routes)
     pub fn cleanup_expired(&mut self, now: Instant) {
         // Clean up expired IGMP memberships
-        for (_, groups) in self.igmp_membership.iter_mut() {
+        for groups in self.igmp_membership.values_mut() {
             groups.retain(|_, membership| membership.expires_at > now);
         }
         // Remove interfaces with no memberships

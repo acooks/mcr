@@ -3,5 +3,5 @@
 # See https://rust-lang.github.io/rustup/overrides.html for more details.
 
 [toolchain]
-channel = "1.94.0"
+channel = "1.97.1"
 components = ["rustfmt", "clippy"]

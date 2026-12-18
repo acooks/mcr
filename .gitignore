@@ -23,3 +23,6 @@ test_results/
 
 # Local cargo config (vendor paths, cross-compilation toolchains)
 .cargo/config.toml
+
+# Local assistant state
+.claude/

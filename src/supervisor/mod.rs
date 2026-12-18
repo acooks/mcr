@@ -1794,7 +1794,7 @@ pub async fn run(
     log_info!(
         supervisor_logger,
         Facility::Supervisor,
-        &format!("Control socket listening on {:?}", &control_socket_path)
+        &format!("Control socket listening on {:?}", control_socket_path)
     );
 
     // Generate a fanout group ID for all data plane workers
