@@ -2,8 +2,9 @@
 //! MSDP TCP Connection Management
 //!
 //! This module handles TCP connections for MSDP (port 639).
-//! It implements the active/passive connection model where the router
-//! with the higher IP address initiates the connection.
+//! It implements the active/passive connection model of RFC 3618 §11:
+//! the peer with the lower IP address makes the active TCP open, and the
+//! peer with the higher IP address listens.
 
 use std::collections::HashMap;
 use std::io;
@@ -24,6 +25,15 @@ const MAX_MESSAGE_SIZE: usize = 65535;
 
 /// Buffer size for reading from TCP socket
 const READ_BUFFER_SIZE: usize = 8192;
+
+/// Return true if the local router makes the active TCP open to `peer`.
+///
+/// RFC 3618 §11: "The peer with the higher IP address will listen." Thus
+/// the peer with the lower address connects. With equal addresses, neither
+/// side connects.
+pub fn is_active_side(local: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    local < peer
+}
 
 /// Read half of an MSDP connection (used by reader task)
 pub struct MsdpConnectionReader {
@@ -301,9 +311,9 @@ impl MsdpConnectionManager {
 
     /// Determine if we should initiate (active) connection to a peer
     ///
-    /// RFC 3618: The speaker with the higher IP address initiates the connection
+    /// RFC 3618 §11: the peer with the lower IP address initiates the connection
     pub fn should_initiate_connection(&self, peer_addr: Ipv4Addr) -> bool {
-        self.local_address > peer_addr
+        is_active_side(self.local_address, peer_addr)
     }
 
     /// Attempt to connect to a peer (active connection)
@@ -313,7 +323,7 @@ impl MsdpConnectionManager {
             return Ok(());
         }
 
-        // Only initiate if we have the higher IP
+        // Only initiate if we have the lower IP
         if !self.should_initiate_connection(peer_addr) {
             // We should wait for the peer to connect to us
             return Ok(());
@@ -374,26 +384,20 @@ impl MsdpConnectionManager {
             }
         };
 
-        // Check for connection collision
-        if let Some(existing) = self.connections.get(&peer_addr) {
-            let existing_conn = existing.lock().await;
-
-            // Connection collision resolution:
-            // The connection initiated by the higher IP wins
-            if self.should_initiate_connection(peer_addr) {
-                // We have higher IP, so our active connection wins
-                // Reject this incoming connection
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "connection collision - keeping active connection",
-                ));
-            } else {
-                // Peer has higher IP, so this incoming connection wins
-                // Close our existing connection
-                drop(existing_conn);
-                self.connections.remove(&peer_addr);
-            }
+        // RFC 3618 §11: the peer with the higher address listens. If the
+        // peer has the higher address, it must not connect to us. Close its
+        // connection; we make the active open. RFC 3618 has no call
+        // collision procedure.
+        if self.should_initiate_connection(peer_addr) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "MSDP peer with higher address must listen, not connect",
+            ));
         }
+
+        // We are the passive side. A new connection from the peer replaces
+        // the old one: the peer opened it again.
+        self.connections.remove(&peer_addr);
 
         // Accept the incoming connection
         let conn = MsdpConnection::new(peer_addr, stream, false);
@@ -629,9 +633,9 @@ impl MsdpTcpRunner {
         }
     }
 
-    /// Determine if we should initiate connection to a peer
+    /// Determine if we should initiate connection to a peer (RFC 3618 §11)
     fn should_initiate_connection(&self, peer_addr: Ipv4Addr) -> bool {
-        self.local_address > peer_addr
+        is_active_side(self.local_address, peer_addr)
     }
 
     /// Run the MSDP TCP runner
@@ -685,7 +689,7 @@ impl MsdpTcpRunner {
             return;
         }
 
-        // Only initiate if we have the higher IP
+        // Only initiate if we have the lower IP
         if !self.should_initiate_connection(peer) {
             return;
         }
@@ -767,20 +771,20 @@ impl MsdpTcpRunner {
             SocketAddr::V6(_) => return, // MSDP doesn't support IPv6
         };
 
-        // Check for connection collision
-        if self.writers.contains_key(&peer) {
-            // Connection collision resolution: higher IP initiates
-            if self.should_initiate_connection(peer) {
-                // We have higher IP, our active connection wins - reject incoming
-                return;
-            } else {
-                // Peer has higher IP, incoming connection wins - close existing
-                if let Some(handle) = self.reader_tasks.remove(&peer) {
-                    handle.abort();
-                }
-                self.writers.remove(&peer);
-            }
+        // RFC 3618 §11: the peer with the higher address listens. If the
+        // peer has the higher address, it must not connect to us. Drop the
+        // stream to close its connection; we make the active open. RFC 3618
+        // has no call collision procedure.
+        if self.should_initiate_connection(peer) {
+            return;
         }
+
+        // We are the passive side. A new connection from the peer replaces
+        // the old one: the peer opened it again.
+        if let Some(handle) = self.reader_tasks.remove(&peer) {
+            handle.abort();
+        }
+        self.writers.remove(&peer);
 
         // Accept the connection
         // Split the connection into reader and writer
@@ -948,7 +952,7 @@ pub async fn start_msdp_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::msdp::{MSDP_KEEPALIVE, MSDP_SA};
+    use crate::protocols::msdp::{MsdpEvent, MSDP_KEEPALIVE, MSDP_SA};
 
     #[test]
     fn test_should_initiate_connection() {
@@ -957,14 +961,134 @@ mod tests {
 
         let manager = MsdpConnectionManager::new("10.0.0.2".parse().unwrap(), event_tx, timer_tx);
 
-        // We have higher IP, should initiate
-        assert!(manager.should_initiate_connection("10.0.0.1".parse().unwrap()));
+        // RFC 3618 §11: the peer with the higher address listens.
+        // Peer has higher IP: we connect
+        assert!(manager.should_initiate_connection("10.0.0.3".parse().unwrap()));
 
-        // Peer has higher IP, should not initiate
-        assert!(!manager.should_initiate_connection("10.0.0.3".parse().unwrap()));
+        // We have higher IP: we listen
+        assert!(!manager.should_initiate_connection("10.0.0.1".parse().unwrap()));
 
         // Equal IPs (edge case) - should not initiate
         assert!(!manager.should_initiate_connection("10.0.0.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_active_side_uses_numeric_address_order() {
+        // The lower address connects. The order is numeric, not textual.
+        let a: Ipv4Addr = "10.0.0.9".parse().unwrap();
+        let b: Ipv4Addr = "10.0.0.10".parse().unwrap();
+        assert!(is_active_side(a, b));
+        assert!(!is_active_side(b, a));
+        assert!(is_active_side(
+            "9.255.255.255".parse().unwrap(),
+            "10.0.0.0".parse().unwrap()
+        ));
+        assert!(!is_active_side(a, a));
+    }
+
+    /// Make a connected loopback TCP pair. Return (server side, client side).
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    fn test_runner(
+        local: &str,
+    ) -> (
+        MsdpTcpRunner,
+        mpsc::Receiver<ProtocolEvent>,
+        mpsc::Sender<MsdpTcpCommand>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let runner = MsdpTcpRunner::new(local.parse().unwrap(), cmd_rx, event_tx);
+        (runner, event_rx, cmd_tx)
+    }
+
+    #[tokio::test]
+    async fn runner_closes_incoming_connection_from_higher_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2");
+        let (server, mut client) = loopback_pair().await;
+
+        // The peer has the higher address. It must listen, not connect.
+        runner
+            .handle_incoming_connection(server, "192.0.2.3:40000".parse().unwrap())
+            .await;
+
+        assert!(runner.writers.is_empty());
+        assert!(runner.reader_tasks.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no event expected");
+
+        // The connection is closed: the peer reads end of stream.
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("peer connection was not closed")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn runner_accepts_incoming_connection_from_lower_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2");
+        let peer: Ipv4Addr = "192.0.2.1".parse().unwrap();
+        // Keep the peer ends open, so that no reader sees end of stream.
+        let mut clients = Vec::new();
+
+        for _ in 0..2 {
+            // A second connection from the same peer replaces the first.
+            let (server, client) = loopback_pair().await;
+            clients.push(client);
+            runner
+                .handle_incoming_connection(server, SocketAddr::V4(SocketAddrV4::new(peer, 40000)))
+                .await;
+
+            assert_eq!(runner.writers.len(), 1);
+            assert!(!runner.writers[&peer].is_active);
+            match event_rx.try_recv() {
+                Ok(ProtocolEvent::Msdp(MsdpEvent::TcpConnectionEstablished {
+                    peer: p,
+                    is_active,
+                })) => {
+                    assert_eq!(p, peer);
+                    assert!(!is_active);
+                }
+                other => panic!("unexpected event: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_does_not_connect_to_lower_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.3");
+
+        // We have the higher address, so we listen and make no attempt.
+        runner.handle_connect("127.0.0.2".parse().unwrap()).await;
+
+        assert!(runner.writers.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no connect attempt expected");
+    }
+
+    #[tokio::test]
+    async fn runner_connects_to_higher_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.2");
+        let peer: Ipv4Addr = "127.0.0.3".parse().unwrap();
+
+        // We have the lower address, so we make the active open. Nothing
+        // listens on 127.0.0.3:639, so the attempt fails. The failure event
+        // shows that an attempt was made.
+        runner.handle_connect(peer).await;
+
+        match event_rx.try_recv() {
+            Ok(ProtocolEvent::Msdp(
+                MsdpEvent::TcpConnectionFailed { peer: p, .. }
+                | MsdpEvent::TcpConnectionEstablished { peer: p, .. },
+            )) => assert_eq!(p, peer),
+            other => panic!("expected a connect attempt, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]

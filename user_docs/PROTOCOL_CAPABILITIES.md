@@ -331,11 +331,11 @@ mcrctl msdp clear-sa-cache
 
 ### MSDP Sessions
 
-Each MCR listens on TCP port 639. The peer with the higher address connects. RFC 3618 specifies that the peer with the lower address connects. Thus a session between two MCR routers starts, but a session with a different MSDP router can fail to start.
+Each MCR listens on TCP port 639. As RFC 3618 §11 specifies, the peer with the lower address connects and the peer with the higher address listens. MCR closes each incoming connection from an address that is higher than its own MSDP address, because that peer must listen.
 
-MCR tries to connect again each 30 s. It sends a KeepAlive each `keepalive_interval`. It closes the session when it receives nothing for `hold_time`.
+The side with the lower address tries to connect again each 30 s. Thus, if that side starts first, the session can start up to 30 s after the other side starts. MCR sends a KeepAlive each `keepalive_interval`. It closes the session when it receives nothing for `hold_time`.
 
-MCR accepts a TCP connection on port 639 from an address that is not a configured peer, and it accepts SA messages on that connection. Use a packet filter to permit only your peers.
+MCR accepts a TCP connection on port 639 from a lower address that is not a configured peer, and it accepts SA messages on that connection. Use a packet filter to permit only your peers.
 
 ### SA Messages
 
