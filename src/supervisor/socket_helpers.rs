@@ -1295,7 +1295,7 @@ mod tests {
     /// socket(7): SO_RCVBUFFORCE lets a CAP_NET_ADMIN caller go past
     /// net.core.rmem_max, and the kernel doubles the value it stores.
     #[test]
-    #[ignore = "requires CAP_NET_ADMIN (run with: cargo test -- --ignored)"]
+    #[ignore = "requires CAP_NET_ADMIN in the initial user namespace (run as root)"]
     fn a_privileged_recv_buffer_is_sized_past_rmem_max() {
         let rmem_max: i32 = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
             .unwrap()

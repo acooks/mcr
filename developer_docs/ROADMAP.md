@@ -51,7 +51,6 @@ Open work:
 ## Testing and CI
 
 - **Integration tests need real root.** `require_root!` skips without root. The tests call `unshare(CLONE_NEWNET)` themselves, so a user namespace (`unshare --map-auto --map-root-user`) is a possible way to run them without sudo. A trial run (December 2026): 32 tests passed, `test_cli_config_save_to_startup_path` and `test_cli_ping_worker_count_accuracy` failed, and `test_control_socket_responsive_during_repeated_failures` did not stop. Find the causes before this becomes a supported way to run them.
-- **Three namespace tests need root.** `a_privileged_recv_buffer_is_sized_past_rmem_max`, `an_idle_wait_is_not_counted_as_blocked_on_io` and `test_set_multicast_if_by_addr` fail under `unshare -Urn`. CI runs them as root.
 
 ## Documentation
 

@@ -3385,7 +3385,7 @@ mod tests {
     /// marking such a wait as iowait, and on Linux 7.2 a wait without it
     /// is delay-accounted as blkio for its whole length.
     #[test]
-    #[ignore = "requires root to turn on delay accounting (run with: cargo test -- --ignored)"]
+    #[ignore = "requires root in the initial user namespace to turn on delay accounting"]
     fn an_idle_wait_is_not_counted_as_blocked_on_io() {
         let _accounting = DelayAccounting::on();
         // The kernel keeps delays only for threads started while delay
