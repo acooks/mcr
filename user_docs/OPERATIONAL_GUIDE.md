@@ -136,8 +136,10 @@ flow:
 `mcrctl stats` returns the same flow counters, added across all workers.
 
 For ESP packets to Forward outputs, each report has one `[FWD_ESP]` line for
-each SPI, source and destination. `pkts` is the count for the last interval,
-not a total:
+each SPI, source and destination. `pkts` is the count of ESP packets that
+Forward sent in the last interval, not a total. A copy that Forward drops
+(for example, because the TTL decreased to 0, or because the send failed) is
+not in `pkts`:
 
 ```text
 [FWD_ESP] SPI=0000beef src=10.0.0.1 dst=239.1.1.1 pkts=50000

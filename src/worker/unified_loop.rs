@@ -2642,21 +2642,6 @@ impl UnifiedDataPlane {
             }
         };
 
-        // Track Forward ESP per (SPI, src, dst) — dumped in maybe_push_stats.
-        // Only an ESP packet has an SPI after the IP header.
-        if self.config.track_stats && ip.len() >= 24 && ip[9] == crate::IP_PROTO_ESP {
-            let ihl = ((ip[0] & 0x0f) as usize) * 4;
-            if ihl >= 20 && ip.len() >= ihl + 4 {
-                let spi = u32::from_be_bytes([ip[ihl], ip[ihl + 1], ip[ihl + 2], ip[ihl + 3]]);
-                let src_ip = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
-                let dst_ip = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
-                *self
-                    .forward_esp_counts
-                    .entry((spi, src_ip, dst_ip))
-                    .or_insert(0) += 1;
-            }
-        }
-
         let (header, header_len) = match forward_header(&dst_mac, &src_mac, ip, target.ttl_policy) {
             Ok(h) => h,
             Err(ForwardDrop::TtlExpired) => {
@@ -2691,6 +2676,24 @@ impl UnifiedDataPlane {
         };
         let ihl = header_len - ETHERNET_HEADER_LEN;
         let sent = send_from(forward_fd, &header[..header_len], &ip[ihl..], 0);
+
+        // Track Forward ESP per (SPI, src, dst) — dumped in maybe_push_stats.
+        // Count only a packet that left: a copy dropped above (TTL, socket)
+        // or by a failed send is not in the count. Only an ESP packet has an
+        // SPI after the IP header.
+        if sent.is_ok()
+            && self.config.track_stats
+            && ip[9] == crate::IP_PROTO_ESP
+            && ip.len() >= ihl + 4
+        {
+            let spi = u32::from_be_bytes([ip[ihl], ip[ihl + 1], ip[ihl + 2], ip[ihl + 3]]);
+            let src_ip = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
+            let dst_ip = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
+            *self
+                .forward_esp_counts
+                .entry((spi, src_ip, dst_ip))
+                .or_insert(0) += 1;
+        }
         self.count_send(sent, target.iface, out_ifindex)
     }
 
@@ -4942,29 +4945,62 @@ mod tests {
         assert_eq!(dp.stats.packets_sent, 0);
     }
 
-    /// Forward records a `[FWD_ESP]` count only for an ESP packet, keyed by
-    /// its real SPI. A UDP packet adds nothing.
+    /// A Forward copy of an ESP packet that does not leave is not in the
+    /// `[FWD_ESP]` count: not one that the TTL policy drops, and not one
+    /// whose AF_PACKET socket cannot be made or bound. The socket fails
+    /// without root (no CAP_NET_RAW) and with root (bind to an ifindex that
+    /// does not exist).
     #[test]
-    fn forward_esp_counts_hold_only_esp_packets() {
+    fn forward_esp_counts_skip_dropped_copies() {
         let (mut dp, _sup) = create_test_data_plane();
         let out = dp.intern(&Arc::from("fwdtest0"));
         dp.ifaces[out as usize].info = Some((i32::MAX, [0x02, 0, 0, 0, 0, 1]));
-        let target = forward_target(out, "239.1.1.1:0");
+        let mut target = forward_target(out, "239.1.1.1:0");
 
-        let udp = make_udp_packet([239, 1, 1, 1], 5000, [10, 0, 0, 1]);
-        dp.send_forward(&udp[ETHERNET_HEADER_LEN..], &target)
-            .unwrap();
-        assert!(
-            dp.forward_esp_counts.is_empty(),
-            "UDP must not count as ESP"
-        );
-
-        let esp = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 1]);
+        let mut esp = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 1]);
+        esp[ETHERNET_HEADER_LEN + 8] = 1; // TTL 1: Decrement drops it
+        target.ttl_policy = crate::TtlPolicy::Decrement;
         dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
             .unwrap();
+        assert_eq!(dp.stats.ttl_expired_dropped, 1);
+        assert!(dp.forward_esp_counts.is_empty(), "TTL drop counted");
+
+        target.ttl_policy = crate::TtlPolicy::Preserve;
+        dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
+            .unwrap();
+        assert_eq!(dp.stats.send_errors, 1);
+        assert!(dp.forward_esp_counts.is_empty(), "socket failure counted");
+    }
+
+    /// Forward records a `[FWD_ESP]` count for each ESP packet it sends,
+    /// keyed by its real SPI. A UDP packet adds nothing.
+    ///
+    /// Needs CAP_NET_ADMIN and CAP_NET_RAW for a private network
+    /// namespace: `unshare -Urn <test binary> --ignored <name>`, or root.
+    #[test]
+    #[ignore]
+    fn forward_esp_counts_hold_only_sent_esp_packets() {
+        let (stats, counts) = in_netns(
+            &["ip link add fwdesp0 type dummy", "ip link set fwdesp0 up"],
+            || {
+                let (mut dp, _sup) = create_test_data_plane();
+                let out = dp.intern(&Arc::from("fwdesp0"));
+                let target = forward_target(out, "239.1.1.1:0");
+                let udp = make_udp_packet([239, 1, 1, 1], 5000, [10, 0, 0, 1]);
+                dp.send_forward(&udp[ETHERNET_HEADER_LEN..], &target)
+                    .unwrap();
+                let esp = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 1]);
+                for _ in 0..2 {
+                    dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
+                        .unwrap();
+                }
+                (dp.stats, dp.forward_esp_counts)
+            },
+        );
+        assert_eq!(stats.packets_sent, 3, "{stats:?}");
         let key = (256, 0x0a00_0001, 0xef01_0101);
-        assert_eq!(dp.forward_esp_counts.len(), 1);
-        assert_eq!(dp.forward_esp_counts.get(&key), Some(&1));
+        assert_eq!(counts.len(), 1, "{counts:?}");
+        assert_eq!(counts.get(&key), Some(&2));
     }
 
     /// The packet-keyed maps' hasher keeps the contract `HashMap` relies on
