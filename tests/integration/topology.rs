@@ -14,6 +14,11 @@
 
 use anyhow::Result;
 
+/// How long a test waits for an MSDP session. The node with the lower
+/// address starts first and connects (RFC 3618 §11) before the other node
+/// listens. It tries again after the 30 s ConnectRetry time.
+const MSDP_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[allow(dead_code)]
 mod common_topology {
     use crate::common::{
@@ -750,7 +755,7 @@ mod phase1 {
 
         // Wait for session establishment
         topology
-            .wait_for_msdp_established(Duration::from_secs(30))
+            .wait_for_msdp_established(MSDP_SESSION_WAIT)
             .await?;
         println!("✓ MSDP session established");
 
@@ -766,9 +771,10 @@ mod phase1 {
         println!("✓ RP1 peer state: {:?}", peer_at_rp1);
         println!("✓ RP2 peer state: {:?}", peer_at_rp2);
 
-        // Verify active/passive roles (higher IP initiates)
-        assert!(!peer_at_rp1.is_active, "RP1 (lower IP) should be passive");
-        assert!(peer_at_rp2.is_active, "RP2 (higher IP) should be active");
+        // RFC 3618 §11: the peer with the lower address connects, and the
+        // peer with the higher address listens.
+        assert!(peer_at_rp1.is_active, "RP1 (lower IP) should be active");
+        assert!(!peer_at_rp2.is_active, "RP2 (higher IP) should be passive");
         println!("✓ Active/passive roles correct");
 
         println!("\n=== Test 5.1 PASSED ===\n");
@@ -1461,7 +1467,7 @@ mod phase2 {
 
         // Wait for session establishment
         topology
-            .wait_for_msdp_established(Duration::from_secs(30))
+            .wait_for_msdp_established(MSDP_SESSION_WAIT)
             .await?;
         println!("✓ Session established");
 
