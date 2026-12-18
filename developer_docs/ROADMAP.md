@@ -12,9 +12,8 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 
 ## Protocols
 
-- **Defect: received (S,G,rpt) entries are read as (S,G).** `parse_pim_join_prune` (`src/supervisor/mod.rs`) decides on the WC bit only. An (S,G,rpt) Prune (W=0, R=1) can remove (S,G) state, and an (S,G,rpt) Join can make it. Ignore entries with W=0 and R=1 until MCR supports (S,G,rpt).
-- **Defect: a PIM Join on one interface does not expire.** Only a Prune removes an interface from `pim_joined` (`src/protocols/pim.rs`). A neighbor that stops without a Prune keeps the interface an output until the whole route expires. Also, a Prune that leaves other outputs makes no MRIB update, so the compiled rule keeps the pruned interface until the next Join for the group.
-- **PIM state cleanup.** `PimStarGExpiry` leaves the entry in `pim_state`. `IgmpEvent::GroupQueryExpired` means "send a query", not "expired", and nothing sends it.
+- **PIM downstream state is partial.** A Prune takes effect at once: there is no Prune-Pending state (RFC 7761 §4.5.1), so a downstream router cannot override a Prune. A Holdtime of 0xFFFF expires after 65535 s; RFC 7761 §4.9.5 says to hold the state until a Prune cancels it. `disable_interface` does not clear the interface from `pim_joined`. `process_join_prune` in `src/protocols/pim.rs` still has prune code that the supervisor no longer calls.
+- **Unused MSDP code.** `start_msdp_listener` in `src/protocols/msdp_tcp.rs` has no caller.
 - **Mixed MCR versions cannot peer with MSDP.** MCR now connects from the lower address (RFC 3618 §11). Earlier MCR connected from the higher address. Upgrade both peers together.
 - **PIM Register is not complete.** A first-hop DR does not send Register. At the RP, a Register makes (S,G) state and informs MSDP (`protocol_state.rs:995`, `pim.rs:684`). The RP does not relay the packet in the Register, does not send Register-Stop, and does not join toward the source.
 - **PIM does not propagate Joins.** A received Join changes local state and rules (`protocol_state.rs:1104`) but MCR sends no Join upstream. MCR sends a (\*,G) Join only for groups with local IGMP members. It sends no Prunes and no (S,G) Join/Prune. Thus MCR can be an RP or a last-hop router, but not a transit router.
