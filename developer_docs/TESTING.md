@@ -14,7 +14,7 @@ The file `justfile` is the source of each recipe. Run `just --list` to see the r
 | Type | Location | Command | Root | CI |
 | ---- | -------- | ------- | ---- | -- |
 | Unit tests | `#[cfg(test)]` modules in `src/` | `just test-unit` | No | Yes |
-| Ignored unit tests | `#[ignore]` tests in `src/` | [Section 3](#3-unit-tests) | Yes, or a namespace | No |
+| Ignored unit tests | `#[ignore]` tests in `src/` | [Section 3](#3-unit-tests) | Yes, or a namespace | Yes |
 | Property tests | `tests/proptests/packet_parser.rs` | `cargo test --test proptests` | No | No |
 | Integration tests | `tests/integration.rs`, `tests/integration/` | `just test-integration` | Yes | Yes |
 | Topology tests | `tests/topologies/*.sh` | `just test-topologies` | Yes | Yes |
@@ -29,21 +29,27 @@ just test-unit
 
 The recipe runs `cargo test --lib --bins --features integration_test`. It does not need root.
 
-Some unit tests need root, `CAP_NET_RAW` or `CAP_NET_ADMIN`. They have the `#[ignore]` attribute.
-No recipe and no CI job runs them. Build the test binary as your user. Cargo prints its path.
+Some unit tests need a network namespace, root, `CAP_NET_RAW` or `CAP_NET_ADMIN`. They have the `#[ignore]` attribute.
+No recipe runs them. Build the test binary as your user, and ask Cargo for its path.
 
 ```bash
-cargo test --lib --features integration_test --no-run
+TEST_BINARY=$(cargo test --lib --no-run --message-format=json 2>/dev/null \
+    | jq -r 'select(.target.kind[0] == "lib" and .executable != null) | .executable')
 ```
 
-Some ignored tests make their own network namespace, for example the tests in `src/worker/rx_ring.rs`.
-Run these in a new user and network namespace. They do not need root.
+Most ignored tests need only a network namespace. Run them in a new user and network namespace. They do not need root.
 
 ```bash
-unshare -Urn target/debug/deps/multicast_relay-<hash> --ignored <name>
+unshare -Urn sh -c 'ip link set lo up && exec "$0" --ignored' "$TEST_BINARY"
 ```
 
-Run the other ignored tests as root: `sudo target/debug/deps/multicast_relay-<hash> --ignored <name>`.
+Two tests need root in the initial user namespace, and fail in this command:
+`a_privileged_recv_buffer_is_sized_past_rmem_max` (`SO_RCVBUFFORCE`) and `an_idle_wait_is_not_counted_as_blocked_on_io` (it writes the `kernel.task_delayacct` sysctl).
+To run all the ignored tests, run them as root in a new network namespace. The CI `test` job does this.
+
+```bash
+sudo unshare --net sh -c 'ip link set lo up && exec "$0" --ignored --test-threads=1' "$TEST_BINARY"
+```
 
 ## 4. Property tests
 
@@ -123,7 +129,7 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 
 | Workflow and job | Trigger | Runs |
 | ---------------- | ------- | ---- |
-| `rust.yml`, `test` | Push and pull request to `main` | `just test`, then uploads the coverage to Codecov |
+| `rust.yml`, `test` | Push and pull request to `main` | The ignored unit tests as root in a new network namespace, then `just test`, then uploads the coverage to Codecov |
 | `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets --features integration_test -- -D warnings`, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
