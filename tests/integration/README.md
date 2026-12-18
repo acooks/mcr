@@ -5,7 +5,7 @@ Cargo builds one test binary, `integration`, from `tests/integration.rs` and the
 
 ## Requirements
 
-- Root. Each test calls `require_root!()`, which panics without root, so the test fails.
+- Root. Each test calls `require_root!()`. Without root, the macro writes a `SKIPPED <test>` line to stderr and the test passes without running. The harness does not capture this line.
 - The release binaries in `target/release/`. Build them as your own user.
 - One test thread (`--test-threads=1`).
 

@@ -67,7 +67,7 @@ just test-integration
 
 The recipe runs `just build-release`, builds the `integration` test binary, and runs it with `sudo -E`, `--test-threads=1` and `--nocapture`.
 The tests start the binaries in `target/release/`. Many tests make a network namespace and veth interfaces.
-Each test calls the `require_root!()` macro. Without root, the test fails. It does not skip.
+Each test calls the `require_root!()` macro. Without root, the test writes a `SKIPPED <test>` line to stderr and passes without running.
 
 To run some tests, give a filter to the test binary.
 
