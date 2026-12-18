@@ -64,7 +64,7 @@ These values are constants. No option changes them.
 | Item | Value | When the limit is reached |
 | :--- | :---- | :------------------------ |
 | Packets in one read | 64 | The worker reads again. |
-| Receive buffer | 2048 bytes | A longer frame is dropped and counted in `oversize_dropped`. |
+| Receive ring slot | 2048 bytes | A frame longer than 1972 bytes (1982 without a virtio-net header) does not fit. It is dropped and counted in `oversize_dropped`. |
 | Egress send buffer | 416 KB on a 64-bit kernel | The copy is dropped and counted in `egress_full_dropped`. |
 | Rules in one worker | 10000 | The rule is refused and counted in `rules_rejected`. |
 | Flows with statistics in one worker | 100000 | The flow with the fewest packets is removed and counted in `flow_counters_evicted`. |

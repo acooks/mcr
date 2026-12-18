@@ -220,12 +220,9 @@ pub enum Command {
         #[clap(long, default_value = "/tmp/mcrd_control.sock")]
         control_socket_path: PathBuf,
 
-        /// Network interface for data plane workers to listen on.
-        /// This is required for PACKET_FANOUT_CPU: all workers must bind to the same interface
-        /// with a shared fanout_group_id, allowing the kernel to distribute packets to the
-        /// worker running on the CPU that received the packet (for optimal cache locality).
-        /// Note: ForwardingRule.input_interface serves a different purpose - it will be used
-        /// for rule filtering in multi-interface scenarios. See MULTI_INTERFACE_ARCHITECTURE.md.
+        /// Not used. Workers capture on the interfaces that the configuration
+        /// names: rule inputs and outputs, and `pinning` keys. See
+        /// developer_docs/WORKERS_AND_CPUS.md.
         #[clap(long, default_value = "lo")]
         interface: String,
 

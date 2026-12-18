@@ -12,8 +12,7 @@ This directory holds the documents for developers of MCR.
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md): how the code works.
 - [PERFORMANCE.md](./PERFORMANCE.md): measured performance, method and raw data.
-- [MULTI_INTERFACE_ARCHITECTURE.md](./MULTI_INTERFACE_ARCHITECTURE.md): interfaces, workers and scaling.
-- [RSS_CONFIGURATION.md](./RSS_CONFIGURATION.md): RSS and RPS configuration for worker placement.
+- [WORKERS_AND_CPUS.md](./WORKERS_AND_CPUS.md): workers, fanout groups, CPUs, and RSS and RPS setup.
 - [NAMESPACE_DEPLOYMENT.md](./NAMESPACE_DEPLOYMENT.md): MCR in Linux network namespaces.
 - [decisions/001_buffer_management_strategy.md](./decisions/001_buffer_management_strategy.md): decision record for data plane buffer management.
 - [design/](../design/): design specifications, and older research in `design/archive/`.

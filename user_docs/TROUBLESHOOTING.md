@@ -228,7 +228,7 @@ the queue of the capture socket is full.
   interfaces in the configuration file. A `pinning` entry sets the number for
   one interface. An interface from `mcrctl add` gets one worker. Workers on
   one interface share the packets by receiving CPU. See
-  [RSS_CONFIGURATION.md](../developer_docs/RSS_CONFIGURATION.md).
+  [WORKERS_AND_CPUS.md](../developer_docs/WORKERS_AND_CPUS.md).
 - Pin the workers to CPU cores with a `pinning` entry in the configuration
   file. Without an entry, the scheduler places the workers. See
   [REFERENCE.md](./REFERENCE.md).
