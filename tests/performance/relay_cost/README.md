@@ -26,6 +26,15 @@ Options, all off by default:
 - `RULE=forward|encap` (mcrd only): the Forward or encap egress instead of
   Republish.
 - `PROF=<file>`: also record a call graph (`PROF_EVENT` picks the event).
+- `DROPS=1` (mcrd only): stats every 500 ms, and the worker's `capture=`
+  (kernel drops at the capture socket) and `egress_full=` counts from its
+  last report.
+- `LAT=1`: the relay's delay. `tcpdump` (on `LAT_CPU`, default 9) records
+  both interfaces with kernel timestamps, the generator writes a number
+  into each packet (`BENCH_SEQ`), and `latency.py` matches each packet to
+  its last copy and prints percentiles in microseconds (`n` matched of the
+  packets tcpdump saw). The capture adds work to the relay's sends, so do
+  not combine it with `INSNS` or `PROF`.
 
 ## The arrival shape matters
 
@@ -58,8 +67,10 @@ python3 compare_summary.py <outdir>
 
 `compare.sh` builds both commits, then measures cost per packet with
 hardware counters, records a profile of each build, measures delivery at
-100k to 500k packets/s and at saturation, and runs each build's own
-`tests/topologies/baseline_test.sh`. It takes about one hour. Each `run.sh`
+100k to 500k packets/s and at saturation with mcrd's drop counts, measures
+the delay through each relay (`LAT=1`), and runs each build's own
+`tests/topologies/baseline_test.sh`. It takes about 75 minutes. Each build
+uses the toolchain its commit pins. Each `run.sh`
 line also records `gen_pps`, the rate the generator achieved. The results of
 2026-12-18 are in `results/2026-12-18/` and are discussed in
 [developer_docs/PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md).

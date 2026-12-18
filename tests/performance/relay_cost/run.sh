@@ -5,7 +5,8 @@
 # INSNS=1 adds the instructions and cycles it
 # spends per input packet in user space and in the kernel, from hardware
 # counters, which add nothing to its system calls and move little with host
-# load. COUNTS=1 adds its system calls, io_uring poll
+# load. DROPS=1 (mcrd) adds the worker's capture and egress drop counts.
+# COUNTS=1 adds its system calls, io_uring poll
 # arms and context switches per input packet, counted by perf. Counting
 # traces every system call and adds its own cost to each, so the CPU of a
 # counted trial is not comparable with an uncounted one.
@@ -53,7 +54,8 @@ case $RELAY in
 { pinning: { "m0": [$RCPU] }, rules: [ { name: "r",
   input: { interface: "m0", group: "239.1.2.3", port: 0, protocol: "esp" }, outputs: [ $OUT ]$EGRESS } ] }
 J
-    MCR_STATS_INTERVAL_MS=60000 "$RELAY" supervisor --config "$T/c.json5" --interface m0 \
+    SI=60000; [ -n "$DROPS" ] && SI=500
+    MCR_STATS_INTERVAL_MS=$SI "$RELAY" supervisor --config "$T/c.json5" --interface m0 \
       --num-workers 1 --control-socket-path "$T/s.sock" > "$T/log" 2>&1 &
     R=$! EXE=$(readlink -f "$RELAY")
     sleep 1.5
@@ -79,12 +81,33 @@ ut() { read -r -a f < /proc/$W/stat; echo "${f[13]} ${f[14]}"; }
 [ -n "$COUNTS" ] && { perf stat -x, -e "$EVENTS" -e io_uring:io_uring_submit_req --filter 'opcode == 6' -p "$W" -o "$T/pstat" > /dev/null 2>&1 & PERF=$!; }
 [ -n "$PROF" ] && { perf record -q -g ${PROF_EVENT:+-e "$PROF_EVENT"} -p "$W" -o "$PROF" > /dev/null 2>&1 & REC=$!; }
 [ -n "$COUNTS$INSNS$PROF" ] && sleep 0.5
+# LAT=1: record both interfaces with kernel timestamps (on CPU LAT_CPU,
+# default 9) and print the relay's delay; see latency.py.
+if [ -n "$LAT" ]; then
+  taskset -c "${LAT_CPU:-9}" tcpdump -Z root -i any -nn -q -B 65536 --time-stamp-precision=nano \
+    -s 96 -w "$T/lat.pcap" 'ip proto 50' 2> "$T/td.err" & TD=$!
+  sleep 1
+fi
 read -r u0 s0 < <(ut); t0=$(tx); g0=$(date +%s%N)
-BENCH_DEV=g0 BENCH_SRC=10.88.0.1 BENCH_DST=239.1.2.3:0 BENCH_RATE=$RATE \
+BENCH_SEQ=$LAT BENCH_DEV=g0 BENCH_SRC=10.88.0.1 BENCH_DST=239.1.2.3:0 BENCH_RATE=$RATE \
   taskset -c "$GCPU" "$BIN/generator" esp send pool 0 "$COUNT" 1300 > "$T/gen"
 g1=$(date +%s%N)
 GEN_ERRS=$(grep -oE 'errs=[0-9]+' "$T/gen" | cut -d= -f2)
 sleep 0.5
+LATENCY=""
+if [ -n "$LAT" ]; then
+  kill -INT "$TD"; wait "$TD" 2>/dev/null
+  grep -qE '(^| )0 packets dropped by kernel' "$T/td.err" || LATENCY="tcpdump_dropped "
+  idx() { ip -o link show "$1" | cut -d: -f1; }
+  LATENCY+=$(python3 "$D/latency.py" "$T/lat.pcap" "$(idx g0)" "$(idx bench0)")
+fi
+# DROPS=1 (mcrd only): stats every 500 ms, and the worker's drop counters
+# from its last report after the run.
+DROPCOUNTS=""
+if [ -n "$DROPS" ] && [ -f "$T/log" ]; then
+  sleep 0.6
+  DROPCOUNTS=$(grep -a 'STATS:DROP' "$T/log" | tail -1 | grep -oE '(capture|egress_full)=[0-9]+' | tr '\n' ' ')
+fi
 read -r u1 s1 < <(ut); t1=$(tx)
 [ -n "$PERF" ] && { kill -INT $PERF; wait $PERF 2>/dev/null || true; PERF=""; }
 [ -n "$REC" ] && { kill -INT $REC; wait $REC 2>/dev/null || true; }
@@ -112,5 +135,5 @@ for line in open(sys.argv[1]):
 per = ' '.join(f'{k}={v / inputs:.2f}' for k, v in sorted(counts.items()))
 # A send the generator saw fail never reached the relay.
 print(f'relay=$(basename "$RELAY") fanout=$FAN batch=${BENCH_BATCH:-1} rate=$RATE sent=$((COUNT - ${GEN_ERRS:-0})) '
-      f'relayed={copies} cpu_ns_per_pkt={cpu:.0f} gen_pps={$COUNT * 1e9 / max($g1 - $g0, 1):.0f} per_pkt: {per}')
+      f'relayed={copies} cpu_ns_per_pkt={cpu:.0f} gen_pps={$COUNT * 1e9 / max($g1 - $g0, 1):.0f} $DROPCOUNTS $LATENCY per_pkt: {per}')
 PY

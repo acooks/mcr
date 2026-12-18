@@ -139,6 +139,11 @@ fn main() {
     let start = Instant::now();
     let mut payload = vec![0x5au8; size];
     payload[..8].copy_from_slice(&[0, 0, 1, 0, 0, 0, 0, 1]);
+    // BENCH_SEQ=1: each packet carries its number (u64, big-endian) in
+    // payload bytes 8..16, so latency.py can match it to its copies. A
+    // batch completes before the next starts, so a buffer per slot is safe.
+    let seq = env("BENCH_SEQ").is_some_and(|v| v != "0");
+    let mut payloads: Vec<Vec<u8>> = (0..batch).map(|_| payload.clone()).collect();
     let mut ring = IoUring::new(1024).unwrap();
     let mut pool: Vec<Msg> = (0..batch).map(|_| unsafe { std::mem::zeroed() }).collect();
     let mut boxes: Vec<Box<Msg>> = Vec::with_capacity(batch);
@@ -156,6 +161,10 @@ fn main() {
         }
         boxes.clear();
         for i in 0..n {
+            if seq {
+                payloads[i][8..16].copy_from_slice(&((sent + i) as u64).to_be_bytes());
+            }
+            let payload = &payloads[i];
             let sqe = match op {
                 Op::Send => opcode::Send::new(types::Fd(fd), payload.as_ptr(), payload.len() as u32).build(),
                 _ => {

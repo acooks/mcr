@@ -9,7 +9,7 @@ import sys
 from collections import defaultdict
 
 LINE = re.compile(r'relay=(\S+) fanout=(\d+) batch=(\d+) rate=(\d+) sent=(\d+) relayed=(\d+) '
-                  r'cpu_ns_per_pkt=(\d+)(?: gen_pps=(\d+))?(?: per_pkt: (.*))?')
+                  r'cpu_ns_per_pkt=(\d+)(?: gen_pps=(\d+))?(?:.*? per_pkt: (.*))?')
 
 
 def parse(path):
@@ -28,6 +28,14 @@ def parse(path):
         r['cpu'].append(int(cpu))
         if gen:
             r['gen'].append(int(gen))
+        lat = re.search(r'lat_us p50=([\d.]+) p90=([\d.]+) p99=([\d.]+)', line)
+        if lat:
+            r['p50'].append(float(lat.group(1)))
+            r['p90'].append(float(lat.group(2)))
+            r['p99'].append(float(lat.group(3)))
+        drops = re.search(r'capture=(\d+)', line)
+        if drops:
+            r['capture'].append(100 * int(drops.group(1)) / max(sent, 1))
         c = dict(kv.split('=') for kv in (rest or '').split() if '=' in kv)
         if 'instructions:u' in c:
             r['insn'].append(float(c['instructions:u']) + float(c.get('instructions:k', 0)))
@@ -61,7 +69,12 @@ table(cost, 'cpu', 'CPU ns per input packet (median; moves with host load)', '{:
 table(cost, 'delivered', '% of copies delivered (median; moves with host load)', '{:>10.1f}%')
 rate = parse(os.path.join(out, 'rate.txt'))
 table(rate, 'delivered', '% of copies delivered, counted on the output device (median)', '{:>10.1f}%')
+table(rate, 'capture', 'Capture drops counted by mcrd, % of packets sent (median)', '{:>10.2f}%')
 table(rate, 'gen', 'Rate the generator achieved, packets/s (median)', '{:>11.0f}')
+delay = parse(os.path.join(out, 'delay.txt'))
+table(delay, 'p50', 'Delay through the relay, median, microseconds (median of trials)', '{:>11.1f}')
+table(delay, 'p90', 'Delay, 90th percentile, microseconds (median of trials)', '{:>11.1f}')
+table(delay, 'p99', 'Delay, 99th percentile, microseconds (median of trials; host noise)', '{:>11.1f}')
 base = os.path.join(out, 'baseline.txt')
 if os.path.exists(base):
     print('\nbaseline_test.sh: packets matched by the first relay, per trial')

@@ -13,11 +13,16 @@
 # 3. Rate: run.sh for both builds and pollrelay at 100k-500k packets/s and at
 #    saturation, fan-out 1 and 3, both arrival shapes. Copies are counted on
 #    the output device. RATE_TRIALS rounds (default 3).
-# 4. Topology: each build's own tests/topologies/baseline_test.sh (two relays
+# 4. Delay: run.sh with LAT=1 for both builds and pollrelay, fan-out 1, at
+#    1k, 10k and 100k evenly spaced packets/s and 100k in bursts.
+#    RATE_TRIALS rounds.
+# 5. Topology: each build's own tests/topologies/baseline_test.sh (two relays
 #    on veths, 1400-byte packets) at 100k, 300k and 500k packets/s.
 #
-# Both builds are built from `git archive` of their commit with the same
-# compiler and line tables, so perf can name functions. The harness itself
+# Each build is built from `git archive` of its commit, with the toolchain
+# its rust-toolchain.toml names (through `rustup run`: a cargo earlier in
+# PATH than rustup's would ignore the file), and line tables, so perf can
+# name functions. The harness itself
 # (this directory) is used for both. Summarise with compare_summary.py.
 set -uo pipefail
 OLD=$1; NEW=$2; OUT=$(mkdir -p "$3" && cd "$3" && pwd)
@@ -31,10 +36,12 @@ export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=
 build() { # name rev
   local src="$OUT/src-$1"; rm -rf "$src"; mkdir -p "$src"
   git -C "$REPO" archive "$2" | tar -x -C "$src"
-  ( cd "$src" && cargo build --locked --release --bins ) > "$OUT/build-$1.log" 2>&1 \
+  local tc; tc=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$src/rust-toolchain.toml" 2>/dev/null)
+  ( cd "$src" && if [ -n "$tc" ]; then rustup run "$tc" cargo build --locked --release --bins
+                 else cargo build --locked --release --bins; fi ) > "$OUT/build-$1.log" 2>&1 \
     || { note "build failed: $1 ($2), see build-$1.log"; exit 1; }
   cp "$src/target/release/mcrd" "$OUT/bin/mcrd-$1"
-  note "mcrd-$1: $2 = $(git -C "$REPO" rev-parse --short "$2"), $(cd "$src" && rustc --version)"
+  note "mcrd-$1: $2 = $(git -C "$REPO" rev-parse --short "$2"), $(strings "$OUT/bin/mcrd-$1" | grep -om1 'rustc/[0-9a-f]*'), toolchain ${tc:-PATH}"
 }
 build old "$OLD"
 build new "$NEW"
@@ -74,13 +81,25 @@ for t in $(seq "${RATE_TRIALS:-3}"); do
   for fan in 1 3; do for b in 1 64; do for r in 100000 200000 300000 400000 500000 0; do
     [ "$b" = 1 ] && [ "$r" = 0 ] && continue
     for relay in "$OUT/bin/mcrd-old" "$OUT/bin/mcrd-new" pollrelay; do
-      trial rate.txt $fan $b $r $(( r == 0 ? 1000000 : r * 3 )) "$relay"
+      trial rate.txt $fan $b $r $(( r == 0 ? 1000000 : r * 3 )) "$relay" DROPS=1
     done
   done; done; done
   note "rate trial $t done"
 done
 
-note "4: topology"
+note "4: delay"
+: > "$OUT/delay.txt"
+for t in $(seq "${RATE_TRIALS:-3}"); do
+  for c in "1 1000 3000" "1 10000 30000" "1 100000 200000" "64 100000 200000"; do
+    set -- $c
+    for relay in "$OUT/bin/mcrd-old" "$OUT/bin/mcrd-new" pollrelay; do
+      trial delay.txt 1 $1 $2 $3 "$relay" LAT=1
+    done
+  done
+  note "delay trial $t done"
+done
+
+note "5: topology"
 : > "$OUT/baseline.txt"
 for t in $(seq "${RATE_TRIALS:-3}"); do for r in 100000 300000 500000; do for v in old new; do
   l="$OUT/baseline-$v-$r-$t.log"
