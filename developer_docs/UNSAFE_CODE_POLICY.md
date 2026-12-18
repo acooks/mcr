@@ -28,7 +28,7 @@ The block limit is the current block count. Thus a new unsafe block makes the ch
 
 | Limit | Value |
 | ----- | ----- |
-| Maximum unsafe blocks in `src/` | 156 |
+| Maximum unsafe blocks in `src/` | 157 |
 | Maximum fraction of lines in `src/` that contain `unsafe` | 0.5% |
 
 ## Checks
@@ -86,7 +86,7 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 | `worker/unified_loop/encap.rs` | 4 | `ioctl(SIOCGIFMTU)`. |
 | `worker/rx_ring.rs` | 14 | The capture receive ring: `setsockopt`, `mmap` and `munmap`, reads and writes of the slot headers the kernel shares, `unsafe impl Send`. The test module holds 5 of the blocks. |
 | `supervisor/socket_helpers.rs` | 22 | Socket creation, `setsockopt` and `getsockopt` (including `PACKET_FANOUT`), file descriptor ownership. One of the lines is a documentation comment. |
-| `supervisor/protocol_state.rs` | 16 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. |
+| `supervisor/protocol_state.rs` | 17 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. The test module holds 1 of the blocks (`unshare`). |
 | `logging/ringbuffer.rs` | 6 | Access to ring buffer slots through `UnsafeCell`. The file also has one `unsafe impl Sync`. |
 | `supervisor/netlink_monitor.rs` | 7 | Netlink socket: `socket`, `bind`, `recv`, `close`, `AsyncFd::register`. |
 | `worker/mod.rs` | 9 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. The test module holds 4 of the blocks (`fork`, `prctl`, `_exit`). |
@@ -100,9 +100,9 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
 | Measure | Value |
 | ------- | ----- |
-| Unsafe blocks | 156 |
-| Unsafe lines | 163 |
-| All lines in `src/` | 43508 |
+| Unsafe blocks | 157 |
+| Unsafe lines | 164 |
+| All lines in `src/` | 44077 |
 | Unsafe percentage | 0.37% |
 
 The block count is equal to the limit.
