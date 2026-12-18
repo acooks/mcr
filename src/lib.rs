@@ -1073,6 +1073,12 @@ pub enum RelayCommand {
     },
     /// Synchronize the complete ruleset - used when workers start to ensure they have all existing rules
     SyncRules(Vec<ForwardingRule>),
+    /// The decap listener for UDP `port` on the worker's interface. The
+    /// supervisor binds it and sends the socket with this frame as
+    /// SCM_RIGHTS, before the rules that name the port.
+    DecapListener {
+        port: u16,
+    },
     Shutdown,
     /// Ping command for readiness check - workers should respond when fully initialized
     Ping,
@@ -1104,6 +1110,7 @@ impl RelayCommand {
             RelayCommand::AddRule(rule) => Some(rule.rule_id.clone()),
             RelayCommand::RemoveRule { rule_id } => Some(rule_id.clone()),
             RelayCommand::SyncRules(_) => None,
+            RelayCommand::DecapListener { .. } => None,
             RelayCommand::Shutdown => None,
             RelayCommand::Ping => None,
             RelayCommand::SetLogLevel { .. } => None,

@@ -24,7 +24,6 @@ pub fn run_unified_data_plane(
     // Extract FDs from channel sets
     let cmd_stream_fd = ingress_channels.cmd_stream_fd;
     let af_packet_fd = ingress_channels.af_packet_fd;
-    let decap_listener = ingress_channels.decap_listener;
 
     // Get interface name (still needed for IP lookups)
     let interface_name = config
@@ -44,7 +43,6 @@ pub fn run_unified_data_plane(
         af_packet_fd,
         logger.clone(),
     )?;
-    unified.set_decap_listener(decap_listener);
 
     logger.debug(Facility::DataPlane, "Event loop starting");
 

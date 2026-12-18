@@ -23,14 +23,18 @@ full privileges.
    interface. This needs `CAP_NET_RAW`.
 2. The supervisor starts the worker process. The worker gets a socket pair as
    file descriptor 3, a pipe for its log and a pipe for its statistics.
-3. The worker creates the UDP socket that it uses for decap rules.
-4. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
+3. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
    `CAP_SETUID` and `CAP_SETGID`.
-5. The worker keeps `CAP_NET_RAW` and drops all other capabilities. It does
+4. The worker keeps `CAP_NET_RAW` and drops all other capabilities. It does
    this before it starts other threads, because a thread keeps the
    capabilities that it had when it started.
-6. The worker receives the command socket and the capture socket from the
+5. The worker receives the command socket and the capture socket from the
    supervisor with `SCM_RIGHTS`.
+
+The supervisor also opens the UDP listener of each decap rule. It binds the
+listener to the input interface and the port, and sends it to the workers of
+the interface on the command socket with `SCM_RIGHTS`. Thus a decap rule can
+use a port below 1024, which needs `CAP_NET_BIND_SERVICE`.
 
 The channels between the supervisor and a worker are socket pairs and pipes.
 They have no path in the filesystem, thus other processes cannot open them.
@@ -51,8 +55,7 @@ can do these things:
 - Read all files that the user `nobody` can read.
 
 The worker does not have `CAP_SETUID`, `CAP_SETGID`, `CAP_NET_ADMIN` or
-`CAP_NET_BIND_SERVICE`. Thus the UDP port of a decap rule must be 1024 or
-higher.
+`CAP_NET_BIND_SERVICE`.
 
 ## Capabilities
 
@@ -60,7 +63,7 @@ higher.
 | --- | --- | --- |
 | `CAP_NET_RAW` | Yes | The supervisor creates capture sockets, and the raw sockets for IGMP and PIM-SM. The worker creates Forward and ESP egress sockets. |
 | `CAP_SETUID`, `CAP_SETGID` | Yes | The worker changes to the user `nobody`. |
-| `CAP_NET_BIND_SERVICE` | No | The supervisor needs it for MSDP, which listens on TCP port 639. |
+| `CAP_NET_BIND_SERVICE` | No | The supervisor needs it for MSDP, which listens on TCP port 639, and for a decap rule on a UDP port below 1024. |
 | `CAP_NET_ADMIN` | No | The supervisor sets the queue of a capture socket above `net.core.rmem_max`. The IGMP querier sets its interface to receive all multicast. |
 
 A worker can keep only a capability that the supervisor has. If the

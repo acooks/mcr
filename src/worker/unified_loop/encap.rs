@@ -6,14 +6,13 @@
 //! again.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 
 use anyhow::Result;
 use socket2::Socket;
 
 use super::{ForwardingTarget, Iface, RuleKey, UnifiedDataPlane, RECV_BATCH};
 use crate::logging::Facility;
-use crate::supervisor::socket_helpers;
 use crate::ForwardingRule;
 
 /// Cached interface-MTU lookup for the encap oversize guard.
@@ -58,101 +57,99 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
 }
 
 impl UnifiedDataPlane {
-    /// Open (or keep) the decap UDP listener on `port`, the one path that
-    /// unwraps: it receives the wrappers addressed to this host, including
-    /// those the kernel delivers after decrypting an IPsec packet, which a
-    /// capture socket never sees. A bind failure is logged, not fatal (D26),
-    /// and leaves the rule unwrapping nothing until a later rule change
-    /// binds it.
+    /// Use the decap UDP listener on `port`, the one path that unwraps: it
+    /// receives the wrappers addressed to this host, including those the
+    /// kernel delivers after decrypting an IPsec packet, which a capture
+    /// socket never sees. The supervisor binds the listener and sends it
+    /// before the rule; a listener it sent again replaces the one in use.
+    /// Without one, the failure is logged, not fatal (D26), and the rule
+    /// unwraps nothing until a later rule change brings one.
     pub(super) fn ensure_decap_socket(&mut self, port: u16) {
-        if let Some((p, _)) = &self.decap_socket {
-            if *p == port {
-                return;
+        if let Some(i) = self.decap_received.iter().position(|(p, _)| *p == port) {
+            let (_, fd) = self.decap_received.swap_remove(i);
+            self.logger.info(
+                Facility::DataPlane,
+                &format!(
+                    "decap listener in use: if={} port={}",
+                    self.interface_name, port
+                ),
+            );
+            self.retire_decap_poll();
+            // A listener of another port is kept for when a rule needs it
+            // again; `reconcile_decap_socket` closes it once none does.
+            if let Some((old, sock)) = self.decap_socket.replace((port, Socket::from(fd))) {
+                if old != port {
+                    self.decap_received.push((old, sock.into()));
+                }
             }
+            return;
         }
-        let (sock, from_spare) = match self.decap_spare.take() {
-            Some(fd) => (Socket::from(fd), true),
-            None => {
-                self.logger.warning(
-                    Facility::DataPlane,
-                    &format!(
-                        "decap listener: if={} port={}: no pre-sized listener left; \
-                         its receive queue is clamped to net.core.rmem_max",
-                        self.interface_name, port
-                    ),
-                );
-                match socket_helpers::decap_listener_socket() {
-                    Ok(fd) => (Socket::from(fd), false),
-                    Err(e) => {
-                        self.logger.error(
-                            Facility::DataPlane,
-                            &format!(
-                                "decap listener: if={} port={}: {e}; nothing unwraps",
-                                self.interface_name, port
-                            ),
-                        );
-                        return;
-                    }
-                }
+        if self.decap_socket.as_ref().is_some_and(|(p, _)| *p == port) {
+            return;
+        }
+        self.logger.error(
+            Facility::DataPlane,
+            &format!(
+                "decap listener: if={} port={}: the supervisor sent none; nothing unwraps",
+                self.interface_name, port
+            ),
+        );
+    }
+
+    /// Keep the decap listener for `port` that came with the command just
+    /// read; the next rule that names the port uses it.
+    pub(super) fn receive_decap_listener(&mut self, port: u16) {
+        match self.cmd_fds.pop_front() {
+            Some(fd) => {
+                self.decap_received.retain(|(p, _)| *p != port);
+                self.decap_received.push((port, fd));
             }
-        };
-        // Scoped to this worker's interface, so a wrapper is unwrapped by
-        // the worker of the interface it arrived on.
-        let bound = sock
-            .bind_device(Some(self.interface_name.as_bytes()))
-            .and_then(|()| sock.bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port).into()));
-        let sock = match bound {
-            Ok(()) => Ok(sock),
-            Err(e) => {
-                // Keep the sized listener for the next attempt.
-                if from_spare {
-                    self.decap_spare = Some(sock.into());
-                }
-                Err(e)
-            }
-        };
-        match sock {
-            Ok(sock) => {
-                self.logger.info(
-                    Facility::DataPlane,
-                    &format!(
-                        "decap listener bound: if={} port={}",
-                        self.interface_name, port
-                    ),
-                );
-                self.retire_decap_poll();
-                self.decap_socket = Some((port, sock));
-            }
-            Err(e) => {
-                self.logger.error(
-                    Facility::DataPlane,
-                    &format!(
-                        "decap listener bind failed: if={} port={}: {e}; nothing unwraps",
-                        self.interface_name, port
-                    ),
-                );
-            }
+            None => self.logger.error(
+                Facility::DataPlane,
+                &format!(
+                    "decap listener: if={} port={}: no socket came with the command",
+                    self.interface_name, port
+                ),
+            ),
         }
     }
 
-    /// Hand the data plane its pre-sized decap listener.
-    pub fn set_decap_listener(&mut self, fd: Option<OwnedFd>) {
-        self.decap_spare = fd;
-    }
-
-    /// Bind the decap listener when a Decap rule names a port.
+    /// Use the decap listener of the port that a Decap rule names, and
+    /// close the one no rule names. The supervisor holds its own copy until
+    /// no rule names the port.
     pub(super) fn reconcile_decap_socket(&mut self) {
-        let port = self
-            .rules
-            .values()
-            .find(|r| matches!(r.rule.egress, crate::EgressMode::Decap))
-            .map(|r| r.rule.input_port);
-        // The listener stays bound with no rule left: it cannot be sized
-        // again once the worker has dropped privileges. Scoped to this
-        // interface, it takes no wrapper meant for another worker, and
-        // `handle_decap_datagram` drops what arrives without a rule.
-        if let Some(p) = port {
-            self.ensure_decap_socket(p);
+        let named = |dp: &Self, port: u16| {
+            dp.rules.values().any(|r| {
+                matches!(r.rule.egress, crate::EgressMode::Decap) && r.rule.input_port == port
+            })
+        };
+        let current = self.decap_socket.as_ref().map(|(p, _)| *p);
+        let port = current.filter(|&p| named(self, p)).or_else(|| {
+            self.rules
+                .values()
+                .find(|r| matches!(r.rule.egress, crate::EgressMode::Decap))
+                .map(|r| r.rule.input_port)
+        });
+        let received = std::mem::take(&mut self.decap_received);
+        self.decap_received = received
+            .into_iter()
+            .filter(|(p, _)| named(self, *p))
+            .collect();
+        match port {
+            Some(p) => self.ensure_decap_socket(p),
+            None => {
+                if let Some(p) = current {
+                    self.retire_decap_poll();
+                    self.decap_socket = None;
+                    self.logger.info(
+                        Facility::DataPlane,
+                        &format!(
+                            "decap listener closed: if={} port={}",
+                            self.interface_name, p
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -479,6 +476,7 @@ mod tests {
         // body (shim + inner IP frame) through the decap recv completion and
         // expect the inner frame re-emitted at L2.
         let (mut dp, _sup) = create_test_data_plane();
+        give_decap_listener(&mut dp, 45999);
         dp.add_rule(create_decap_rule("dec-sock", 45999)).unwrap();
         assert!(
             dp.decap_socket.is_some(),
@@ -513,6 +511,7 @@ mod tests {
         // (the local-delivery fallback) must NOT be used when a rule matches.
         let (mut dp, _sup) = create_test_data_plane();
         dp.l2_header_len = 0; // layerless interface ingress (ARPHRD_NONE)
+        give_decap_listener(&mut dp, 45997);
         dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
 
         // Relay rule for the inner flow: (src 10.0.0.1, 239.0.0.42, ESP).
@@ -586,6 +585,7 @@ mod tests {
         // delivering it locally.
         let (mut dp, _sup) = create_test_data_plane();
         dp.l2_header_len = 14; // Ethernet-framed ingress
+        give_decap_listener(&mut dp, 45997);
         dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
 
         // Relay rule for the inner flow: (src 10.0.0.1, 239.0.0.42, ESP).
@@ -654,6 +654,7 @@ mod tests {
     #[test]
     fn decap_udp_listener_bad_shim_dropped() {
         let (mut dp, _sup) = create_test_data_plane();
+        give_decap_listener(&mut dp, 45998);
         dp.add_rule(create_decap_rule("dec-sock2", 45998)).unwrap();
         let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
         let mut dgram = vec![0xDE, 0xAD, crate::ENCAP_SHIM_VERSION, 0];
@@ -671,6 +672,7 @@ mod tests {
     #[test]
     fn the_capture_tap_leaves_a_wrapper_to_the_decap_listener() {
         let (mut dp, _sup) = create_test_data_plane();
+        give_decap_listener(&mut dp, 45000);
         dp.add_rule(create_decap_rule("dec-1", 45000)).unwrap();
 
         let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
@@ -689,11 +691,96 @@ mod tests {
         assert_eq!(dp.stats.decap_bad_shim, 0);
     }
 
+    /// The worker binds no listener of its own: a decap rule without one
+    /// from the supervisor unwraps nothing.
+    #[test]
+    fn a_decap_rule_without_a_listener_from_the_supervisor_binds_none() {
+        let (mut dp, _sup) = create_test_data_plane();
+        dp.add_rule(create_decap_rule("dec-none", 47331)).unwrap();
+        assert!(dp.decap_socket.is_none());
+    }
+
+    /// The worker closes its listener when no rule names the port, and
+    /// drops a listener that no rule used.
+    #[test]
+    fn the_last_decap_rule_gone_closes_the_listener() {
+        let (mut dp, _sup) = create_test_data_plane();
+        give_decap_listener(&mut dp, 47332);
+        dp.add_rule(create_decap_rule("dec-1", 47332)).unwrap();
+        give_decap_listener(&mut dp, 47333);
+        assert!(dp.remove_rule("dec-1").unwrap());
+        assert!(dp.decap_socket.is_none());
+        assert!(dp.decap_received.is_empty());
+    }
+
+    /// Given a decap listener on `port` that the supervisor bound and sent
+    /// on the command stream, then a decap rule for the port, the worker
+    /// unwraps a wrapper sent to the port. With `as_worker`, this thread
+    /// first gives up CAP_NET_BIND_SERVICE, as a worker has not got it.
+    fn a_sent_listener_unwraps(port: u16, as_worker: bool) {
+        use std::io::Write;
+        let (mut dp, mut sup) = create_test_data_plane();
+        let (listener, _) =
+            crate::supervisor::socket_helpers::open_decap_listener("lo", port).unwrap();
+        if as_worker {
+            caps::drop(
+                None,
+                caps::CapSet::Effective,
+                caps::Capability::CAP_NET_BIND_SERVICE,
+            )
+            .unwrap();
+            let own = std::net::UdpSocket::bind(("127.0.0.1", port));
+            assert!(own.is_err(), "the worker cannot bind port {port} itself");
+        }
+        send_decap_listener(&sup, port, listener.as_raw_fd());
+        drop(listener);
+        sup.write_all(&frame_command(&crate::RelayCommand::AddRule(
+            create_decap_rule("dec-sent", port),
+        )))
+        .unwrap();
+        for _ in 0..4 {
+            if dp.decap_socket.is_some() {
+                break;
+            }
+            let (user_data, result, _) = next_completion(&mut dp).expect("a command");
+            dp.handle_completion(user_data, result).unwrap();
+        }
+        assert_eq!(dp.decap_socket.as_ref().map(|(p, _)| *p), Some(port));
+
+        let mut dgram = crate::ENCAP_SHIM_MAGIC.to_be_bytes().to_vec();
+        dgram.push(crate::ENCAP_SHIM_VERSION);
+        dgram.push(0);
+        dgram.extend_from_slice(&42u32.to_be_bytes());
+        dgram.extend_from_slice(&make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..]);
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&dgram, ("127.0.0.1", port)).unwrap();
+        dp.drain_decap().unwrap();
+        assert_eq!(dp.stats.decap_packets, 1);
+    }
+
+    #[test]
+    fn a_decap_listener_sent_on_the_command_stream_unwraps() {
+        a_sent_listener_unwraps(47334, false);
+    }
+
+    /// A decap rule on a port below 1024 unwraps, though the worker cannot
+    /// bind the port: the supervisor binds it. Needs CAP_NET_ADMIN in a
+    /// network namespace of its own: `unshare -Urn <test binary> --ignored
+    /// <name>`, or root.
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN and CAP_NET_BIND_SERVICE in a network namespace"]
+    fn a_decap_rule_below_port_1024_unwraps() {
+        in_netns(&["ip link set lo up"], || {
+            a_sent_listener_unwraps(639, true)
+        });
+    }
+
     /// A shim with room for no inner IP header is dropped and counted, not
     /// parsed.
     #[test]
     fn decap_udp_listener_truncated_shim_dropped() {
         let (mut dp, _sup) = create_test_data_plane();
+        give_decap_listener(&mut dp, 45996);
         dp.add_rule(create_decap_rule("dec-short", 45996)).unwrap();
         let mut dgram = crate::ENCAP_SHIM_MAGIC.to_be_bytes().to_vec();
         dgram.push(crate::ENCAP_SHIM_VERSION);

@@ -700,16 +700,54 @@ pub(crate) async fn send_fd(sock: &UnixStream, fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-/// An unbound UDP socket whose receive queue is [`RECV_BUFFER_SIZE`],
-/// forced past `net.core.rmem_max`: the worker's decap listener, made while
-/// the worker still holds CAP_NET_ADMIN (before it drops privileges).
-pub(crate) fn decap_listener_socket() -> Result<std::os::fd::OwnedFd> {
+/// Write one command frame to a worker, with `fd` sent beside it as
+/// SCM_RIGHTS. The socket arrives with the first bytes of the frame, so the
+/// worker has it when it reads the command.
+pub(crate) async fn send_frame_with_fd(
+    sock: &mut UnixStream,
+    frame: &[u8],
+    fd: RawFd,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let fds = [fd];
+    let sent = loop {
+        sock.writable().await?;
+        let iov = [std::io::IoSlice::new(frame)];
+        let cmsg = [ControlMessage::ScmRights(&fds)];
+        match sock.try_io(tokio::io::Interest::WRITABLE, || {
+            sendmsg::<()>(sock.as_raw_fd(), &iov, &cmsg, MsgFlags::MSG_NOSIGNAL, None)
+                .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
+        }) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    sock.write_all(&frame[sent..]).await?;
+    sock.flush().await
+}
+
+/// Open the decap listener of `interface` on UDP `port`: a socket bound to
+/// the interface and to the port on every local address, with a receive
+/// queue of [`RECV_BUFFER_SIZE`] forced past `net.core.rmem_max`. The
+/// supervisor opens it, because a port below 1024 needs
+/// CAP_NET_BIND_SERVICE and the queue size needs CAP_NET_ADMIN, which a
+/// worker does not keep. Returns the socket and the ifindex it is bound to.
+pub(crate) fn open_decap_listener(
+    interface: &str,
+    port: u16,
+) -> Result<(std::os::fd::OwnedFd, i32)> {
     use socket2::{Domain, Protocol, Socket, Type};
+    let ifindex = get_interface_index(interface)?;
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     set_recv_buffer_size(sock.as_raw_fd(), RECV_BUFFER_SIZE, None);
-    Ok(sock.into())
+    // Scoped to the interface, so a wrapper is unwrapped by a worker of the
+    // interface it arrived on.
+    sock.bind_device(Some(interface.as_bytes()))?;
+    sock.bind(&std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok((sock.into(), ifindex))
 }
 
 /// Create a socketpair and send one end to the worker, returning the supervisor's end

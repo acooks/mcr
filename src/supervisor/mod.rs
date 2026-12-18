@@ -23,6 +23,7 @@ use worker_manager::WorkerManager;
 
 use anyhow::Result;
 use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::time::Duration;
@@ -94,6 +95,31 @@ where
     Ok(Some(payload))
 }
 
+/// Send each of `listeners` to a worker as a `DecapListener` frame that
+/// carries the socket.
+async fn send_decap_listeners(
+    stream: &mut tokio::net::UnixStream,
+    listeners: Vec<(u16, OwnedFd)>,
+) -> Result<()> {
+    for (port, fd) in listeners {
+        let cmd = frame(&serde_json::to_vec(&RelayCommand::DecapListener { port })?)?;
+        socket_helpers::send_frame_with_fd(stream, &cmd, fd.as_raw_fd()).await?;
+    }
+    Ok(())
+}
+
+/// Copies of the decap listeners that `rules` need on `interface`.
+fn decap_listeners(
+    worker_manager: &Mutex<WorkerManager>,
+    interface: &str,
+    rules: &[ForwardingRule],
+) -> Vec<(u16, OwnedFd)> {
+    worker_manager
+        .lock()
+        .unwrap()
+        .decap_listeners_for(interface, rules)
+}
+
 /// How long the supervisor waits for a worker to answer `SyncRules`.
 const SYNC_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -105,9 +131,13 @@ const SYNC_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// here. An ack for an earlier sync whose wait timed out is read and skipped:
 /// each ack carries the hash of the rules it answers.
 ///
+/// The decap listeners in `listeners` go first, so the worker has each
+/// socket when a rule names its port.
+///
 /// Returns the worker's rule count.
 async fn sync_worker(
     stream: &worker_manager::CmdStream,
+    listeners: Vec<(u16, OwnedFd)>,
     rules: Vec<ForwardingRule>,
     reply_timeout: Duration,
 ) -> Result<usize> {
@@ -115,6 +145,7 @@ async fn sync_worker(
     let cmd = frame(&serde_json::to_vec(&RelayCommand::SyncRules(rules))?)?;
     let mut stream = stream.lock().await;
     let exchange = async {
+        send_decap_listeners(&mut stream, listeners).await?;
         send_frame(&mut *stream, &cmd).await?;
         loop {
             let frame = recv_frame(&mut *stream)
@@ -393,7 +424,15 @@ async fn sync_interface_workers(
         if iface != interface {
             continue;
         }
-        if let Err(e) = sync_worker(&ingress_stream, rules.clone(), SYNC_REPLY_TIMEOUT).await {
+        let listeners = decap_listeners(worker_manager, interface, &rules);
+        if let Err(e) = sync_worker(
+            &ingress_stream,
+            listeners,
+            rules.clone(),
+            SYNC_REPLY_TIMEOUT,
+        )
+        .await
+        {
             log_warning!(
                 logger,
                 Facility::Supervisor,
@@ -410,19 +449,27 @@ fn spawn_sync_all_workers(
     worker_manager: &Mutex<WorkerManager>,
     logger: &Logger,
 ) {
-    let stream_pairs_with_iface = worker_manager
-        .lock()
-        .unwrap()
-        .get_all_dp_cmd_streams_with_interface();
+    let stream_pairs_with_iface = {
+        let mut manager = worker_manager.lock().unwrap();
+        manager.prune_decap_listeners(&rules);
+        manager.get_all_dp_cmd_streams_with_interface()
+    };
     for (interface, ingress_stream) in stream_pairs_with_iface {
         let interface_rules: Vec<ForwardingRule> = rules
             .iter()
             .filter(|r| r.input_interface == interface)
             .cloned()
             .collect();
+        let listeners = decap_listeners(worker_manager, &interface, &interface_rules);
         let logger = logger.clone();
         tokio::spawn(async move {
-            if let Err(e) = sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
+            if let Err(e) = sync_worker(
+                &ingress_stream,
+                listeners,
+                interface_rules,
+                SYNC_REPLY_TIMEOUT,
+            )
+            .await
             {
                 log_warning!(
                     logger,
@@ -514,7 +561,8 @@ async fn sync_rules_to_workers(
     logger: &Logger,
 ) -> bool {
     let stream_pairs_with_iface = {
-        let manager = worker_manager.lock().unwrap();
+        let mut manager = worker_manager.lock().unwrap();
+        manager.prune_decap_listeners(rules);
         manager.get_all_dp_cmd_streams_with_interface()
     };
     if stream_pairs_with_iface.is_empty() {
@@ -552,7 +600,15 @@ async fn sync_rules_to_workers(
             )
         );
 
-        match sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await {
+        let listeners = decap_listeners(worker_manager, &interface, &interface_rules);
+        match sync_worker(
+            &ingress_stream,
+            listeners,
+            interface_rules,
+            SYNC_REPLY_TIMEOUT,
+        )
+        .await
+        {
             Ok(rule_count) => {
                 log_debug!(
                     logger,
@@ -1489,6 +1545,10 @@ async fn handle_client(
                         ));
                     }
                 } else {
+                    if matches!(relay_cmd, RelayCommand::RemoveRule { .. }) {
+                        let rules = full_rule_set(&master_rules, &protocol_coordinator);
+                        worker_manager.lock().unwrap().prune_decap_listeners(&rules);
+                    }
                     // For non-ping, non-SyncRules commands, fire and forget
                     for ingress_stream in stream_pairs {
                         let cmd_bytes_clone = cmd_bytes.clone();
@@ -1533,10 +1593,18 @@ async fn handle_client(
                     continue;
                 }
 
+                let listeners = match &command {
+                    RelayCommand::AddRule(rule) => {
+                        decap_listeners(&worker_manager, &interface, std::slice::from_ref(rule))
+                    }
+                    _ => Vec::new(),
+                };
                 let cmd_bytes_clone = cmd_bytes.clone();
                 tokio::spawn(async move {
                     let mut stream = ingress_stream.lock().await;
-                    let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
+                    if send_decap_listeners(&mut stream, listeners).await.is_ok() {
+                        let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
+                    }
                 });
             }
         }
@@ -2010,8 +2078,14 @@ pub async fn run(
                     .cloned()
                     .collect();
 
-                if let Err(e) =
-                    sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
+                let listeners = manager.decap_listeners_for(&interface, &interface_rules);
+                if let Err(e) = sync_worker(
+                    &ingress_stream,
+                    listeners,
+                    interface_rules,
+                    SYNC_REPLY_TIMEOUT,
+                )
+                .await
                 {
                     log_warning!(
                         supervisor_logger,
@@ -2457,7 +2531,8 @@ pub async fn run(
 
                     // Send per-interface filtered rules to all data plane workers
                     let stream_pairs_with_iface = {
-                        let manager = worker_manager.lock().unwrap();
+                        let mut manager = worker_manager.lock().unwrap();
+                        manager.prune_decap_listeners(&rules_snapshot);
                         manager.get_all_dp_cmd_streams_with_interface()
                     };
 
@@ -2486,11 +2561,17 @@ pub async fn run(
                         );
 
                         // Spawned so a slow worker does not block the select! loop
+                        let listeners =
+                            decap_listeners(&worker_manager, &interface, &interface_rules);
                         let logger = supervisor_logger.clone();
                         tokio::spawn(async move {
-                            if let Err(e) =
-                                sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT)
-                                    .await
+                            if let Err(e) = sync_worker(
+                                &ingress_stream,
+                                listeners,
+                                interface_rules,
+                                SYNC_REPLY_TIMEOUT,
+                            )
+                            .await
                             {
                                 log_warning!(
                                     logger,
@@ -3545,6 +3626,7 @@ mod tests {
 
         let rule_count = sync_worker(
             &stream,
+            Vec::new(),
             vec![sync_test_rule("current")],
             Duration::from_secs(5),
         )

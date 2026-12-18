@@ -15,7 +15,7 @@ use tokio::process::{Child, Command};
 use tokio::time::Duration;
 
 use crate::logging::{Facility, Logger};
-use crate::{log_debug, log_info, log_warning, RelayCommand};
+use crate::{log_debug, log_error, log_info, log_warning, RelayCommand};
 
 use super::socket_helpers;
 
@@ -133,6 +133,19 @@ pub(super) struct WorkerManager {
 
     /// Tracks failed initial spawns pending retry (interface, core_id) -> backoff_ms
     pub(super) pending_spawns: HashMap<(String, u32), u64>,
+
+    /// The decap listeners, one for each (interface, port) that a Decap
+    /// rule names. The supervisor binds each and sends a copy to each
+    /// worker of the interface with the rules.
+    pub(super) decap_listeners: HashMap<(String, u16), DecapListener>,
+}
+
+/// A decap listener that the supervisor opened, and the ifindex of the
+/// device it is bound to. A re-created interface has another ifindex, so
+/// its listener is opened again.
+pub(super) struct DecapListener {
+    fd: std::os::fd::OwnedFd,
+    ifindex: i32,
 }
 
 /// Information about a worker that has exited, for async restart handling
@@ -355,7 +368,83 @@ impl WorkerManager {
             worker_stats: Arc::new(Mutex::new(HashMap::new())),
             restarting: HashMap::new(),
             pending_spawns: HashMap::new(),
+            decap_listeners: HashMap::new(),
         }
+    }
+
+    /// Copies of the decap listeners that the Decap rules in `rules` need
+    /// on `interface`, by port. A listener is opened and bound when a rule
+    /// first needs it. A port that does not bind is logged and left out: no
+    /// worker unwraps on it until a later rule change binds it.
+    pub(super) fn decap_listeners_for(
+        &mut self,
+        interface: &str,
+        rules: &[crate::ForwardingRule],
+    ) -> Vec<(u16, std::os::fd::OwnedFd)> {
+        let ports: std::collections::BTreeSet<u16> = rules
+            .iter()
+            .filter(|r| {
+                r.input_interface == interface && matches!(r.egress, crate::EgressMode::Decap)
+            })
+            .map(|r| r.input_port)
+            .collect();
+        let mut listeners = Vec::new();
+        for port in ports {
+            let key = (interface.to_string(), port);
+            if self
+                .decap_listeners
+                .get(&key)
+                .is_some_and(|l| !socket_helpers::ifindex_names(interface, l.ifindex))
+            {
+                self.decap_listeners.remove(&key);
+            }
+            if !self.decap_listeners.contains_key(&key) {
+                match socket_helpers::open_decap_listener(interface, port) {
+                    Ok((fd, ifindex)) => {
+                        log_info!(
+                            self.logger,
+                            Facility::Supervisor,
+                            &format!("decap listener bound: if={interface} port={port}")
+                        );
+                        self.decap_listeners
+                            .insert(key.clone(), DecapListener { fd, ifindex });
+                    }
+                    Err(e) => {
+                        log_error!(
+                            self.logger,
+                            Facility::Supervisor,
+                            &format!(
+                                "decap listener bind failed: if={interface} port={port}: {e}; \
+                                 nothing unwraps"
+                            )
+                        );
+                        continue;
+                    }
+                }
+            }
+            match self.decap_listeners[&key].fd.try_clone() {
+                Ok(fd) => listeners.push((port, fd)),
+                Err(e) => log_error!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!("decap listener: if={interface} port={port}: {e}")
+                ),
+            }
+        }
+        listeners
+    }
+
+    /// Close the decap listeners that no Decap rule in `rules`, the
+    /// complete rule set, names. A worker closes its copy when its last
+    /// rule on the port goes, so the port is then free.
+    pub(super) fn prune_decap_listeners(&mut self, rules: &[crate::ForwardingRule]) {
+        self.decap_listeners.retain(|(interface, port), _| {
+            rules.iter().any(|r| {
+                matches!(r.egress, crate::EgressMode::Decap)
+                    && r.input_interface == *interface
+                    && r.input_port == *port
+            })
+        });
     }
 
     /// Whether `interface`'s workers are pinned to their cores: only a
@@ -1128,6 +1217,82 @@ mod tests {
 
     fn create_test_manager() -> WorkerManager {
         WorkerManager::new(1, create_test_logger(), HashMap::new())
+    }
+
+    /// A Decap rule on `interface` and UDP `port`.
+    fn decap_rule(id: &str, interface: &str, port: u16) -> crate::ForwardingRule {
+        crate::ForwardingRule {
+            rule_id: id.to_string(),
+            name: None,
+            input_interface: interface.to_string(),
+            input_group: std::net::Ipv4Addr::UNSPECIFIED,
+            input_port: port,
+            input_protocol: 17,
+            input_source: None,
+            outputs: vec![],
+            egress: crate::EgressMode::Decap,
+            ttl_policy: crate::TtlPolicy::Preserve,
+            source: crate::RuleSource::Dynamic,
+        }
+    }
+
+    /// The local UDP port of a socket.
+    fn local_port(fd: &std::os::fd::OwnedFd) -> u16 {
+        let addr = socket2::SockRef::from(fd).local_addr().unwrap();
+        addr.as_socket().unwrap().port()
+    }
+
+    /// The supervisor binds one decap listener for each (interface, port)
+    /// that a Decap rule names, gives each worker a copy, and closes it
+    /// when no rule names it.
+    #[test]
+    fn decap_listeners_are_one_per_interface_and_port() {
+        let mut mgr = create_test_manager();
+        let mut rules = vec![
+            decap_rule("a", "lo", 47321),
+            decap_rule("b", "lo", 47321),
+            decap_rule("c", "lo", 47322),
+            decap_rule("other-if", "mcr-no-such0", 47323),
+        ];
+        rules[1].input_source = Some("10.0.0.1".parse().unwrap());
+
+        let first = mgr.decap_listeners_for("lo", &rules);
+        let ports: Vec<u16> = first.iter().map(|(p, _)| *p).collect();
+        assert_eq!(ports, vec![47321, 47322]);
+        for (port, fd) in &first {
+            assert_eq!(local_port(fd), *port, "bound to the rule's port");
+        }
+        assert_eq!(mgr.decap_listeners.len(), 2);
+        let held = |mgr: &WorkerManager, port| {
+            mgr.decap_listeners[&("lo".to_string(), port)]
+                .fd
+                .as_raw_fd()
+        };
+        let before = held(&mgr, 47321);
+
+        // A second worker of the interface gets copies of the same sockets.
+        let second = mgr.decap_listeners_for("lo", &rules);
+        assert_eq!(second.len(), 2);
+        assert_eq!(held(&mgr, 47321), before, "not opened again");
+
+        rules.retain(|r| r.input_port != 47322);
+        mgr.prune_decap_listeners(&rules);
+        assert_eq!(
+            mgr.decap_listeners.keys().collect::<Vec<_>>(),
+            vec![&("lo".to_string(), 47321)]
+        );
+        mgr.prune_decap_listeners(&[]);
+        assert!(mgr.decap_listeners.is_empty());
+    }
+
+    /// A port that does not bind gives the worker no listener, and is tried
+    /// again at the next rule change.
+    #[test]
+    fn a_decap_listener_that_does_not_bind_is_left_out() {
+        let mut mgr = create_test_manager();
+        let rules = [decap_rule("x", "mcr-no-such0", 47324)];
+        assert!(mgr.decap_listeners_for("mcr-no-such0", &rules).is_empty());
+        assert!(mgr.decap_listeners.is_empty());
     }
 
     #[test]

@@ -74,7 +74,7 @@ A worker that is not pinned uses its core number only as an identity. The schedu
 
 ### Event Loop
 
-The io_uring of a worker holds only these requests: a single-shot poll on the capture socket and on the decap listener, a `Read` on the command socket, and two `Timeout` requests. One timeout starts the statistics report. The other starts the capture check (see section 8).
+The io_uring of a worker holds only these requests: a single-shot poll on the capture socket, on the decap listener and on the command socket, and two `Timeout` requests. When the poll on the command socket completes, the worker reads it with `recvmsg`, because a `Read` drops the sockets that the supervisor sends with a command. One timeout starts the statistics report. The other starts the capture check (see section 8).
 
 Each pass of the loop does these steps:
 
@@ -183,7 +183,7 @@ A client adds Encap and Decap rules with the `AddEncapRule` and `AddDecapRule` c
 
 **Encap:** An Encap rule matches ESP packets. The worker looks it up separately from the relay rules, so both can apply to one packet. For each output, the worker sends the captured IP packet as the payload of a unicast UDP datagram. An 8-byte shim goes in front of the packet: magic, version, a reserved byte and a 32-bit `vni`. The worker drops a copy that is larger than the MTU of the output interface and counts it in `encap_mtu_dropped`.
 
-**Decap:** A Decap rule names a UDP port. The worker binds a UDP listener to that port on its interface. The listener receives only datagrams addressed to this host. These include datagrams that the kernel delivers after IPsec decryption, which the capture socket does not see. The worker removes the shim and matches the inner packet against its own rules. If no rule matches, it sends the inner packet as a Forward copy on each output of the Decap rule. A datagram with an incorrect shim or inner header counts in `decap_bad_shim`. A listener that fails to bind is logged and does not stop the worker.
+**Decap:** A Decap rule names a UDP port. The supervisor binds a UDP listener to that port on the input interface, one for each interface and port. Before the rules that name the port, it sends the listener to each worker of the interface as a `DecapListener` command, with the socket attached as `SCM_RIGHTS`. It sends the listener again with each `SyncRules`, so a restarted worker gets it. When no rule names the port, the worker and the supervisor close their copies. The listener receives only datagrams addressed to this host. These include datagrams that the kernel delivers after IPsec decryption, which the capture socket does not see. The worker removes the shim and matches the inner packet against its own rules. If no rule matches, it sends the inner packet as a Forward copy on each output of the Decap rule. A datagram with an incorrect shim or inner header counts in `decap_bad_shim`. A listener that fails to bind is logged by the supervisor and does not stop the worker. The next rule change tries again.
 
 ## 5. The Control Interface
 
@@ -304,10 +304,9 @@ The supervisor runs with privileges. It needs `CAP_NET_RAW` to open capture sock
 A worker starts in this sequence:
 
 1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, binds it, adds it to the fanout group and attaches the first BPF filter.
-2. **The worker opens its decap listener.** A receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, so the worker opens the listener before it drops privileges.
-3. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps only `CAP_NET_RAW`, to open Forward and ESP egress sockets. It reduces its Effective set before its Permitted set: when the supervisor does not run as root, the UID change does not clear the Effective set. It drops privileges before it makes its logger, because `capset` changes only the calling thread, and the logger starts a thread.
-4. **The worker receives file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
-5. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them.
+2. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps only `CAP_NET_RAW`, to open Forward and ESP egress sockets. It reduces its Effective set before its Permitted set: when the supervisor does not run as root, the UID change does not clear the Effective set. It drops privileges before it makes its logger, because `capset` changes only the calling thread, and the logger starts a thread.
+3. **The worker receives file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
+4. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them. The supervisor sends the decap listeners on the command socket (see Encapsulation and Decapsulation): a port below 1024 needs `CAP_NET_BIND_SERVICE`, and a receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, which the worker does not keep.
 
 The worker parses packets from the network, which are not trusted. A fault in that code gives an attacker the rights of `nobody` with `CAP_NET_RAW`, not root.
 

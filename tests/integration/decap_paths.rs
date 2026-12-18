@@ -8,8 +8,8 @@
 //! transit to another host, and none for one the kernel would not deliver.
 //! With two inputs, each wrapper is unwrapped by its own input's rule. The
 //! listener's receive queue holds a burst that arrives while the worker is
-//! stopped (counted as the namespace's `RcvbufErrors`), and the listener
-//! survives its rule being removed and added again.
+//! stopped (counted as the namespace's `RcvbufErrors`). The listener
+//! closes with its rule, and a rule on a port below 1024 unwraps.
 
 use anyhow::{Context, Result};
 use multicast_relay::{Response, SupervisorCommand, ENCAP_SHIM_MAGIC, ENCAP_SHIM_VERSION};
@@ -22,6 +22,8 @@ use crate::common::packet::{inject_ipv4_frame, ipv4_dst, udp_datagram, Capture};
 use crate::common::{ControlClient, McrInstance, NetworkNamespace, VethPair};
 
 const PORT: u16 = 45000;
+/// A port that only a process with CAP_NET_BIND_SERVICE can bind.
+const LOW_PORT: u16 = 639;
 const INNER_GROUP: Ipv4Addr = Ipv4Addr::new(239, 5, 5, 5);
 const MARK: &[u8] = b"decap-paths-inner";
 
@@ -89,18 +91,35 @@ async fn setup_with(
 /// A wrapper from `src` to `dst:PORT` whose inner datagram to the group
 /// carries `payload`.
 fn wrapper(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    wrapper_to(PORT, src, dst, payload)
+}
+
+/// A wrapper from `src` to `dst:port` whose inner datagram to the group
+/// carries `payload`.
+fn wrapper_to(port: u16, src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     let inner = udp_datagram(Ipv4Addr::new(10, 9, 0, 1), INNER_GROUP, 6000, payload);
     let mut shim = ENCAP_SHIM_MAGIC.to_be_bytes().to_vec();
     shim.extend_from_slice(&[ENCAP_SHIM_VERSION, 0]);
     shim.extend_from_slice(&42u32.to_be_bytes());
     shim.extend_from_slice(&inner);
-    udp_datagram(src, dst, PORT, &shim)
+    udp_datagram(src, dst, port, &shim)
 }
 
 /// Send `n` wrappers from `src` to `dst:PORT` into in0p, addressed at L2 to
 /// in0p, and count the inner datagrams that come out of out0p.
 fn wrapped_through(capture: &Capture, src: Ipv4Addr, dst: Ipv4Addr, n: usize) -> Result<usize> {
-    let wrapper = wrapper(src, dst, MARK);
+    wrapped_through_to(PORT, capture, src, dst, n)
+}
+
+/// As [`wrapped_through`], with the wrappers sent to `port`.
+fn wrapped_through_to(
+    port: u16,
+    capture: &Capture,
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    n: usize,
+) -> Result<usize> {
+    let wrapper = wrapper_to(port, src, dst, MARK);
     let mac = mac_of("in0p")?;
     for _ in 0..n {
         inject_ipv4_frame("in0", mac, &wrapper)?;
@@ -200,8 +219,8 @@ fn udp_rcvbuf_errors() -> Result<u64> {
 /// Where `net.core.rmem_max` is below the queue size (212992 before Linux
 /// 6.18), only a forced size holds the burst, and forcing needs the
 /// privileges the worker drops. This host's `rmem_max` may hide an unforced
-/// size, so the listener's creating uid stands in: 0 means it was created
-/// before the drop.
+/// size, so the listener's creating uid stands in: 0 means the supervisor
+/// created it, not the worker, which runs as `nobody`.
 #[tokio::test]
 async fn the_decap_listener_holds_a_burst_that_arrives_while_the_worker_is_stopped() -> Result<()> {
     require_root!();
@@ -210,7 +229,7 @@ async fn the_decap_listener_holds_a_burst_that_arrives_while_the_worker_is_stopp
     assert_eq!(
         listener_column(PORT, 7)?,
         0,
-        "the listener was created before the worker dropped privileges"
+        "the supervisor created the listener"
     );
     let client = ControlClient::new(mcr.control_socket());
     let pid = client
@@ -379,15 +398,15 @@ fn logged_decap_count(mcr: &McrInstance, interface: &str) -> Result<u64> {
         .context("decap count")
 }
 
-/// Given a decap rule removed and added again, the worker unwraps through
-/// the same listener: the receive queue it was sized with before dropping
-/// privileges cannot be given to a new one.
+/// Given a decap rule removed, its listener closes with it and frees the
+/// port. Given a rule on a port below 1024 added next, it unwraps: the
+/// supervisor binds the port, which the worker cannot.
 #[tokio::test]
-async fn the_decap_listener_outlives_its_rule() -> Result<()> {
+async fn a_decap_listener_closes_with_its_rule_and_a_port_below_1024_unwraps() -> Result<()> {
     require_root!();
     let (_ns, _i, _o, mcr, capture) = setup().await?;
     let client = ControlClient::new(mcr.control_socket());
-    let first = listener_inode(PORT)?;
+    listener_inode(PORT)?;
     let rule = client
         .list_rules()
         .await?
@@ -396,12 +415,17 @@ async fn the_decap_listener_outlives_its_rule() -> Result<()> {
         .context("decap rule")?;
     client.remove_rule(&rule.rule_id).await?;
     thread::sleep(Duration::from_millis(300));
+    assert!(
+        listener_inode(PORT).is_err(),
+        "the listener closed with its rule"
+    );
+
     let resp = client
         .send_command(SupervisorCommand::AddDecapRule {
             rule_id: String::new(),
             name: None,
             input_interface: "in0p".into(),
-            port: PORT,
+            port: LOW_PORT,
             outputs: vec!["out0p".into()],
         })
         .await?;
@@ -411,17 +435,13 @@ async fn the_decap_listener_outlives_its_rule() -> Result<()> {
     );
     thread::sleep(Duration::from_millis(500));
 
-    assert_eq!(
-        listener_inode(PORT)?,
-        first,
-        "the same listener after the re-add"
-    );
-    let copies = wrapped_through(
+    let copies = wrapped_through_to(
+        LOW_PORT,
         &capture,
         Ipv4Addr::new(10, 0, 0, 7),
         Ipv4Addr::new(10, 0, 0, 2),
         5,
     )?;
-    assert_eq!(copies, 5, "positive control: the re-added rule unwraps");
+    assert_eq!(copies, 5, "the rule on port {LOW_PORT} unwraps");
     Ok(())
 }

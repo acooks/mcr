@@ -33,8 +33,6 @@ pub struct IngressChannelSet {
     /// This socket is created and configured (bound, fanout set) by the supervisor
     /// with CAP_NET_RAW privileges, allowing the worker to drop all privileges.
     pub af_packet_fd: OwnedFd,
-    /// The decap listener, sized before the worker dropped privileges.
-    pub decap_listener: Option<OwnedFd>,
 }
 
 // ... other code ...
@@ -236,11 +234,6 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     const NOBODY_UID: u32 = 65534;
     const NOBODY_GID: u32 = 65534;
 
-    // The decap listener's queue must be forced past rmem_max, which needs
-    // CAP_NET_ADMIN, so it is made now; the worker binds it when a decap
-    // rule names a port.
-    let decap_listener = crate::supervisor::socket_helpers::decap_listener_socket();
-
     // Drop privileges but retain CAP_NET_RAW — needed for ESP egress sockets
     // (create_raw_esp_socket creates SOCK_RAW for protocol 50 on demand).
     // The pre-configured AF_PACKET ingress socket doesn't need capabilities,
@@ -276,22 +269,6 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
         &format!("Worker started on core {}", core_id),
     );
 
-    let decap_listener = decap_listener
-        .map_err(|e| {
-            logger.error(Facility::DataPlane, &format!("decap listener: {e}"));
-        })
-        .ok();
-    if let Some(fd) = &decap_listener {
-        let queue = socket2::SockRef::from(fd).recv_buffer_size().unwrap_or(0);
-        let wanted = 2 * crate::supervisor::socket_helpers::RECV_BUFFER_SIZE as usize;
-        let msg = format!("decap listener queue: {queue} bytes (wanted {wanted})");
-        if queue < wanted {
-            logger.warning(Facility::DataPlane, &msg);
-        } else {
-            logger.info(Facility::DataPlane, &msg);
-        }
-    }
-
     logger.debug(Facility::DataPlane, "Privileges dropped");
 
     // Get FD 3 from supervisor and set it to non-blocking before wrapping in tokio UnixStream
@@ -313,7 +290,6 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     let ingress_channels = IngressChannelSet {
         cmd_stream_fd: ingress_cmd_owned,
         af_packet_fd: af_packet_owned,
-        decap_listener,
     };
 
     // Call run_data_plane_task directly - synchronous and blocking (io_uring-based design)

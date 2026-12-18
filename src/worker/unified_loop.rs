@@ -433,9 +433,10 @@ pub struct UnifiedDataPlane {
     // UDP through the socket layer, ABOVE the AF_PACKET tap — a packet socket
     // never sees it. (port, socket).
     decap_socket: Option<(u16, Socket)>,
-    /// The sized, unbound listener made before the worker dropped
-    /// privileges; the first decap port binds it.
-    decap_spare: Option<OwnedFd>,
+    /// Decap listeners the supervisor sent and no rule has used yet, by
+    /// port. The supervisor binds them: the worker cannot bind a port
+    /// below 1024.
+    decap_received: Vec<(u16, OwnedFd)>,
 
     // Forwarding rules keyed by (input_source, input_group, input_protocol, input_port).
     // input_source=None for source-agnostic rules; Some(ip) for per-source rules.
@@ -481,6 +482,9 @@ pub struct UnifiedDataPlane {
     cmd_stream_fd: OwnedFd,
     cmd_buffer: Vec<u8>,
     cmd_reader: crate::worker::command_reader::CommandReader,
+    // Sockets received on the command stream (SCM_RIGHTS), in order; each
+    // `DecapListener` command takes the first.
+    cmd_fds: std::collections::VecDeque<OwnedFd>,
 
     // Pre-allocated scratch buffers for hot-path loops (avoid per-iteration heap alloc)
     completions: Vec<(u64, i32)>,
@@ -684,7 +688,7 @@ impl UnifiedDataPlane {
             l2_header_len,
             recv_socket,
             decap_socket: None,
-            decap_spare: None,
+            decap_received: Vec::new(),
             rules: FastMap::default(),
             encap_rules: FastMap::default(),
             ifaces: Vec::new(),
@@ -697,6 +701,7 @@ impl UnifiedDataPlane {
             cmd_stream_fd,
             cmd_buffer: vec![0u8; 4096],
             cmd_reader: crate::worker::command_reader::CommandReader::new(),
+            cmd_fds: Default::default(),
             completions: Vec::new(),
             targets: Vec::new(),
             config,
@@ -1091,7 +1096,16 @@ impl UnifiedDataPlane {
 
     fn handle_completion(&mut self, user_data: u64, result: i32) -> Result<()> {
         match user_data {
-            COMMAND_USER_DATA => self.handle_command_completion(result)?,
+            COMMAND_USER_DATA => {
+                // A poll: the command bytes, and any socket sent with them,
+                // are read here.
+                let read = if result < 0 {
+                    result
+                } else {
+                    self.recv_command()
+                };
+                self.handle_command_completion(read)?
+            }
             CAPTURE_CHECK_USER_DATA => self.handle_capture_check_completion()?,
             SHUTDOWN_USER_DATA => self.handle_shutdown_completion(result)?,
             CAPTURE_POLL_USER_DATA => {
@@ -1280,6 +1294,9 @@ impl UnifiedDataPlane {
                                 }
                             }
                         }
+                    }
+                    crate::RelayCommand::DecapListener { port } => {
+                        self.receive_decap_listener(port)
                     }
                     crate::RelayCommand::Ping => {
                         self.logger
@@ -1798,19 +1815,54 @@ impl UnifiedDataPlane {
         Ok(())
     }
 
+    /// Poll the command stream. A `Read` would drop the sockets that the
+    /// supervisor sends on it, so the bytes are read with `recvmsg` when the
+    /// poll completes.
     fn submit_command_read(&mut self) -> Result<()> {
-        let read_op = opcode::Read::new(
+        let poll = opcode::PollAdd::new(
             types::Fd(self.cmd_stream_fd.as_raw_fd()),
-            self.cmd_buffer.as_mut_ptr(),
-            self.cmd_buffer.len() as u32,
+            libc::POLLIN as u32,
         )
         .build()
         .user_data(COMMAND_USER_DATA);
 
+        // SAFETY: a poll names no memory.
         unsafe {
-            self.ring.submission().push(&read_op)?;
+            self.ring.submission().push(&poll)?;
         }
         Ok(())
+    }
+
+    /// Read what is queued on the command stream into `cmd_buffer`, without
+    /// waiting, and keep any socket sent with it. Returns the byte count, or
+    /// the negated errno, as the completion of a `Read` would.
+    fn recv_command(&mut self) -> i32 {
+        use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
+        let fd = self.cmd_stream_fd.as_raw_fd();
+        let mut cmsg = nix::cmsg_space!([RawFd; 4]);
+        let mut iov = [std::io::IoSliceMut::new(&mut self.cmd_buffer)];
+        let flags = MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_CMSG_CLOEXEC;
+        let msg = match recvmsg::<()>(fd, &mut iov, Some(&mut cmsg), flags) {
+            Ok(msg) => msg,
+            Err(e) => return -(e as i32),
+        };
+        match msg.cmsgs() {
+            Ok(cmsgs) => {
+                for c in cmsgs {
+                    if let ControlMessageOwned::ScmRights(fds) = c {
+                        // SAFETY: the kernel gave this process these new
+                        // descriptors; nothing else owns them.
+                        self.cmd_fds
+                            .extend(fds.into_iter().map(|f| unsafe { OwnedFd::from_raw_fd(f) }));
+                    }
+                }
+            }
+            Err(e) => self.logger.error(
+                Facility::DataPlane,
+                &format!("command stream: sockets lost: {e}"),
+            ),
+        }
+        msg.bytes as i32
     }
 
     /// Send a response back to the supervisor using length-delimited framing.
@@ -3338,7 +3390,7 @@ mod tests {
 
     /// Submit what is queued and take the next completion, or None after
     /// a second.
-    fn next_completion(dp: &mut UnifiedDataPlane) -> Option<(u64, i32, u32)> {
+    pub(super) fn next_completion(dp: &mut UnifiedDataPlane) -> Option<(u64, i32, u32)> {
         let ts = types::Timespec::from(std::time::Duration::from_secs(1));
         let args = types::SubmitArgs::new().timespec(&ts);
         let _ = dp.ring.submitter().submit_with_args(1, &args);
@@ -3446,6 +3498,26 @@ mod tests {
         framed
     }
 
+    /// Send the decap listener `fd` for `port` on the command stream, as
+    /// the supervisor does: a `DecapListener` frame with the socket beside
+    /// it.
+    pub(super) fn send_decap_listener(sup: &std::os::unix::net::UnixStream, port: u16, fd: RawFd) {
+        use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags};
+        let bytes = frame_command(&crate::RelayCommand::DecapListener { port });
+        let iov = [std::io::IoSlice::new(&bytes)];
+        let cmsg = [ControlMessage::ScmRights(&[fd])];
+        let n = sendmsg::<()>(sup.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None).unwrap();
+        assert_eq!(n, bytes.len());
+    }
+
+    /// Give `dp` a decap listener for `port` on lo, as the supervisor does
+    /// before a rule that names the port.
+    pub(super) fn give_decap_listener(dp: &mut UnifiedDataPlane, port: u16) {
+        let (fd, _) = socket_helpers::open_decap_listener("lo", port).unwrap();
+        dp.cmd_fds.push_back(fd);
+        dp.receive_decap_listener(port);
+    }
+
     /// A poll completes once and ends (no IORING_CQE_F_MORE), marking the
     /// socket readable. While it is readable no poll is armed: the worker
     /// reads it in batches until one comes back short, and only then arms
@@ -3523,12 +3595,14 @@ mod tests {
     #[test]
     fn a_replaced_decap_listener_is_no_longer_polled() {
         let (mut dp, _sup) = create_test_data_plane();
+        give_decap_listener(&mut dp, 47311);
         dp.add_rule(create_decap_rule("dec-1", 47311)).unwrap();
         dp.arm_polls();
         dp.ring.submit().unwrap(); // the main loop submits in the same pass
         assert!(dp.decap_poll_armed);
         let old = DECAP_POLL_BASE + u64::from(dp.decap_generation);
 
+        give_decap_listener(&mut dp, 47312);
         dp.sync_rules(vec![create_decap_rule("dec-2", 47312)])
             .unwrap();
         assert!(!dp.decap_poll_armed, "the old poll is not the new one's");
@@ -3663,6 +3737,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
 
             use std::io::{Read, Write};
+            let (listener, _) = socket_helpers::open_decap_listener("lo", PORT).unwrap();
+            send_decap_listener(sup, PORT, listener.as_raw_fd());
+            drop(listener);
             let sync = crate::RelayCommand::SyncRules(vec![create_decap_rule("dec", PORT)]);
             let asked = Instant::now();
             sup.write_all(&frame_command(&sync)).unwrap();
@@ -3822,6 +3899,7 @@ mod tests {
     fn decap_refork_keeps_the_inner_tos_byte() {
         let (mut dp, _sup) = create_test_data_plane();
         dp.l2_header_len = 0; // layerless ingress (ARPHRD_NONE)
+        give_decap_listener(&mut dp, 45997);
         dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
         let mut relay = create_esp_rule("relay-1", "239.0.0.42");
         relay.input_source = Some("10.0.0.1".parse().unwrap());
