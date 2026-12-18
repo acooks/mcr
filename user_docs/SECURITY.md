@@ -10,7 +10,7 @@ MCR needs. To report a vulnerability, see the
 | Process | Privileges | Function |
 | --- | --- | --- |
 | Supervisor (`mcrd supervisor`) | Root, or the capabilities below | Creates the capture sockets, starts the workers, holds the rules, serves the control socket. |
-| Worker (`mcrd worker`) | User `nobody` with `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` | Relays packets. |
+| Worker (`mcrd worker`) | User `nobody` with `CAP_NET_RAW` | Relays packets. |
 | `mcrctl` | Access to the control socket | Sends commands to the supervisor. |
 
 The supervisor does not relay packets. But with IGMP, PIM-SM or MSDP
@@ -28,8 +28,7 @@ full privileges.
 4. The worker creates the UDP socket that it uses for decap rules.
 5. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
    `CAP_SETUID` and `CAP_SETGID`.
-6. The worker keeps `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` and drops all
-   other capabilities.
+6. The worker keeps `CAP_NET_RAW` and drops all other capabilities.
 
 The channels between the supervisor and a worker are socket pairs and pipes.
 They have no path in the filesystem, thus other processes cannot open them.
@@ -49,7 +48,9 @@ can do these things:
   not only on the interfaces in its rules.
 - Read all files that the user `nobody` can read.
 
-The worker does not have `CAP_SETUID`, `CAP_SETGID` or `CAP_NET_ADMIN`.
+The worker does not have `CAP_SETUID`, `CAP_SETGID`, `CAP_NET_ADMIN` or
+`CAP_NET_BIND_SERVICE`. Thus the UDP port of a decap rule must be 1024 or
+higher.
 
 ## Capabilities
 
@@ -57,12 +58,12 @@ The worker does not have `CAP_SETUID`, `CAP_SETGID` or `CAP_NET_ADMIN`.
 | --- | --- | --- |
 | `CAP_NET_RAW` | Yes | The supervisor creates capture sockets, and the raw sockets for IGMP and PIM-SM. The worker creates Forward and ESP egress sockets. |
 | `CAP_SETUID`, `CAP_SETGID` | Yes | The worker changes to the user `nobody`. |
-| `CAP_NET_BIND_SERVICE` | Yes | The worker keeps it. The supervisor also needs it for MSDP, which listens on TCP port 639. |
+| `CAP_NET_BIND_SERVICE` | No | The supervisor needs it for MSDP, which listens on TCP port 639. |
 | `CAP_NET_ADMIN` | No | The supervisor sets the queue of a capture socket above `net.core.rmem_max`. The IGMP querier sets its interface to receive all multicast. |
 
 A worker can keep only a capability that the supervisor has. If the
-supervisor does not have `CAP_NET_BIND_SERVICE`, the worker stops with
-`capset failure`.
+supervisor does not have `CAP_NET_RAW`, `CAP_SETUID` and `CAP_SETGID`, the
+worker stops when it drops its privileges.
 
 Without `CAP_NET_ADMIN`, the kernel limits the queue of a capture socket to
 `net.core.rmem_max`. See [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
@@ -80,8 +81,10 @@ There are three methods:
 - Set file capabilities on `mcrd` with `setcap`, or with `just set-caps` in
   the source tree.
 
-The unit file and `just set-caps` give `CAP_NET_RAW`, `CAP_SETUID` and
-`CAP_SETGID`. Add the other capabilities from the table.
+The unit file and `just set-caps` give the necessary capabilities:
+`CAP_NET_RAW`, `CAP_SETUID` and `CAP_SETGID`. Add the other capabilities
+from the table if you use their functions. `just test-caps` starts the
+supervisor without root and examines the workers.
 
 In a container, give the container the same capabilities.
 

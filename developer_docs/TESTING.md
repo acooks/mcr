@@ -51,6 +51,12 @@ To run all the ignored tests, run them as root in a new network namespace. The C
 sudo unshare --net sh -c 'ip link set lo up && exec "$0" --ignored --test-threads=1' "$TEST_BINARY"
 ```
 
+The test `worker_drops_privileges_as_the_unit_user` changes to UID 65534. That UID must exist in the namespace, so map the subordinate UIDs too:
+
+```bash
+unshare --map-auto --map-root-user "$TEST_BINARY" --ignored worker_drops_privileges_as_the_unit_user
+```
+
 ## 4. Property tests
 
 ```bash
@@ -174,7 +180,7 @@ The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so
 | `just set-caps` / `just clear-caps` | Sets or removes `cap_net_raw,cap_setuid,cap_setgid=eip` on `target/release/mcrd`. | Yes |
 | `just build-with-caps` | `build-release`, then `set-caps`. | Yes |
 | `just run-caps ARGS` | `target/release/mcrd supervisor ARGS`, without `sudo`. | No |
-| `just test-caps` | `tests/capabilities_test.sh`. Run `set-caps` first. | No |
+| `just test-caps` | `tests/capabilities_test.sh`: starts the supervisor without root and checks that each worker runs as `nobody` with `CAP_NET_RAW` only. Run `set-caps` first. | No |
 
 Each recipe from `test-integration` to `test-performance` and `set-caps` runs `build-release` first.
 
