@@ -203,7 +203,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 | Static RP | Partial. See [Static RP](#static-rp). | §4.7.1 |
 | BSR | No | RFC 5059 |
 | Receive (\*,G) and (S,G) Join/Prune | Yes. They change PIM state and rules. | §4.5.1, §4.5.2 |
-| Receive (S,G,rpt) Join/Prune | No. MCR reads the entry as (S,G). | §4.5.3 |
+| Receive (S,G,rpt) Join/Prune | No. MCR ignores the entry (WC bit clear, RPT bit set). | §4.5.3 |
 | Send (\*,G) Join | Partial. Only for groups with local IGMP members. | §4.5.4 |
 | Send (\*,G) Prune | No | §4.5.4 |
 | Send (S,G) Join/Prune | No | §4.5.5 |

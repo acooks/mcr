@@ -679,6 +679,26 @@ pub(super) struct PimJoinPrune {
     pub holdtime_secs: u16,
 }
 
+/// Classify one Join/Prune source list entry by its WC and RPT bits
+/// (RFC 7761 4.9.5.1). WC=1 is (*,G). WC=0, RPT=0 is (S,G).
+/// WC=0, RPT=1 is (S,G,rpt): MCR does not support it, so it returns None
+/// and the caller ignores the entry.
+fn classify_source_entry(
+    flags: u8,
+    source: Ipv4Addr,
+    group: Ipv4Addr,
+) -> Option<(Option<Ipv4Addr>, Ipv4Addr)> {
+    const WC_BIT: u8 = 0x02;
+    const RPT_BIT: u8 = 0x01;
+    if flags & WC_BIT != 0 {
+        Some((None, group))
+    } else if flags & RPT_BIT != 0 {
+        None
+    } else {
+        Some((Some(source), group))
+    }
+}
+
 /// Parse a PIM Join/Prune message payload
 pub(super) fn parse_pim_join_prune(payload: &[u8]) -> Option<PimJoinPrune> {
     // Minimum length: 8 bytes for header (upstream neighbor encoded + reserved + num_groups + holdtime)
@@ -741,11 +761,8 @@ pub(super) fn parse_pim_join_prune(payload: &[u8]) -> Option<PimJoinPrune> {
             );
             offset += 8;
 
-            // WC bit (0x02) indicates (*,G), otherwise (S,G)
-            if (flags & 0x02) != 0 {
-                joins.push((None, group));
-            } else {
-                joins.push((Some(source), group));
+            if let Some(entry) = classify_source_entry(flags, source, group) {
+                joins.push(entry);
             }
         }
 
@@ -763,10 +780,8 @@ pub(super) fn parse_pim_join_prune(payload: &[u8]) -> Option<PimJoinPrune> {
             );
             offset += 8;
 
-            if (flags & 0x02) != 0 {
-                prunes.push((None, group));
-            } else {
-                prunes.push((Some(source), group));
+            if let Some(entry) = classify_source_entry(flags, source, group) {
+                prunes.push(entry);
             }
         }
     }
@@ -2707,6 +2722,29 @@ mod tests {
         }
         let jp = parse_pim_join_prune(&join_payload(group, src, 0x04)).unwrap();
         assert_eq!(jp.joins, vec![(Some(src), group)]);
+    }
+
+    /// RFC 7761 4.9.5.1: an (S,G,rpt) entry has WC=0 and RPT=1 (0x05 with
+    /// the S bit). MCR does not support (S,G,rpt), so the decoder must
+    /// ignore it in both lists and must not read it as (S,G).
+    #[test]
+    fn parse_join_prune_ignores_sg_rpt_entries() {
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let src: Ipv4Addr = "192.168.1.100".parse().unwrap();
+
+        for flags in [0x05, 0x01] {
+            let jp = parse_pim_join_prune(&join_payload(group, src, flags)).unwrap();
+            assert!(jp.joins.is_empty(), "join flags {flags:#04x}");
+
+            // Same entry in the pruned list: 0 joins, 1 prune.
+            let mut p = join_payload(group, src, flags);
+            p[18..22].copy_from_slice(&[0, 0, 0, 1]);
+            let jp = parse_pim_join_prune(&p).unwrap();
+            assert!(
+                jp.joins.is_empty() && jp.prunes.is_empty(),
+                "prune flags {flags:#04x}"
+            );
+        }
     }
 
     /// What MCR sends, MCR reads back with the same meaning.
