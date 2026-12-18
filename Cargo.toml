@@ -24,7 +24,6 @@ tempfile = "3.27.0"
 regex = "1.13"
 mcr-test-macros = { path = "mcr-test-macros" }
 [features]
-integration_test = []
 testing = []
 
 [[bin]]
