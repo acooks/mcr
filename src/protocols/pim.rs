@@ -1199,6 +1199,9 @@ impl PimJoinPruneBuilder {
     /// Encode a source address (IPv4)
     /// Format: addr_family(1) + encoding_type(1) + flags(1) + mask_len(1) + source(4)
     /// Flags: S=Sparse(0x04), W=WildCard(0x02), R=RPT(0x01)
+    ///
+    /// RFC 7761 4.9.1 and 4.9.5.1: S is always 1 for PIM-SM. A (*,G) entry
+    /// (Join or Prune) has W=1 and R=1. An (S,G) entry has W=0 and R=0.
     fn encode_source(source: Option<Ipv4Addr>, rp: Option<Ipv4Addr>) -> [u8; 8] {
         let (addr, flags) = match source {
             Some(s) => {
@@ -1206,9 +1209,9 @@ impl PimJoinPruneBuilder {
                 (s, 0x04) // S=1, W=0, R=0
             }
             None => {
-                // (*,G) entry: use RP address, W and R bits set
+                // (*,G) entry: use RP address, S, W and R bits set
                 let rp_addr = rp.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                (rp_addr, 0x06) // S=0, W=1, R=1 (0x04 | 0x02)
+                (rp_addr, 0x07) // S=1, W=1, R=1 (0x04 | 0x02 | 0x01)
             }
         };
         let octets = addr.octets();
@@ -1478,8 +1481,36 @@ mod tests {
         assert_eq!(num_joined, 1);
         assert_eq!(num_pruned, 0);
 
-        // Check joined source flags (WC=1, RPT=1 means flags=0x06)
-        assert_eq!(packet[28], 0x06); // W=1, R=1
+        // RFC 7761 4.9.5.1: a (*,G) entry has the WC and RPT bits set.
+        // A (*,G) entry has S (PIM-SM, 4.9.1), W and R (4.9.5.1) set: 0x07.
+        assert_eq!(packet[28], 0x07);
+        assert_eq!(packet[29], 32); // Mask length
+        assert_eq!(&packet[30..34], rp.octets());
+    }
+
+    #[test]
+    fn test_pim_join_prune_builder_prune_flags() {
+        let upstream: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let rp: Ipv4Addr = "10.0.0.9".parse().unwrap();
+        let source: Ipv4Addr = "192.168.1.100".parse().unwrap();
+
+        // (*,G) Prune: same encoding as a (*,G) Join, in the pruned list.
+        let mut builder = PimJoinPruneBuilder::new(upstream, 210);
+        builder.add_group(JoinPruneGroup::star_g_prune(group, rp));
+        let packet = builder.build();
+        assert_eq!(u16::from_be_bytes([packet[22], packet[23]]), 0);
+        assert_eq!(u16::from_be_bytes([packet[24], packet[25]]), 1);
+        assert_eq!(packet[28], 0x07); // S=1, W=1, R=1
+        assert_eq!(&packet[30..34], rp.octets());
+
+        // (S,G) Prune: S bit only.
+        let mut builder = PimJoinPruneBuilder::new(upstream, 210);
+        builder.add_group(JoinPruneGroup::sg_prune(group, source));
+        let packet = builder.build();
+        assert_eq!(u16::from_be_bytes([packet[24], packet[25]]), 1);
+        assert_eq!(packet[28], 0x04); // S=1, W=0, R=0
+        assert_eq!(&packet[30..34], source.octets());
     }
 
     #[test]

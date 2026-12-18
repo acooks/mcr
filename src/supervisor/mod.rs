@@ -2711,6 +2711,61 @@ mod tests {
     }
 
     // ===========================================
+    // parse_pim_join_prune tests
+    // ===========================================
+
+    /// Build a Join/Prune payload (no PIM header) with one group and one
+    /// joined source whose encoded-source flags byte is `flags`.
+    fn join_payload(group: Ipv4Addr, addr: Ipv4Addr, flags: u8) -> Vec<u8> {
+        let mut p = vec![1, 0, 10, 0, 0, 1]; // upstream 10.0.0.1
+        p.extend_from_slice(&[0, 1, 0, 210]); // reserved, 1 group, holdtime
+        p.extend_from_slice(&[1, 0, 0, 32]);
+        p.extend_from_slice(&group.octets());
+        p.extend_from_slice(&[0, 1, 0, 0]); // 1 join, 0 prunes
+        p.extend_from_slice(&[1, 0, flags, 32]);
+        p.extend_from_slice(&addr.octets());
+        p
+    }
+
+    /// RFC 7761 4.9.5.1: a (*,G) entry has S, W and R set (0x07); an (S,G)
+    /// entry has only S set (0x04). The decoder must read a (*,G) entry
+    /// with R=1 as (*,G), and also accept 0x06, which older MCR sent.
+    #[test]
+    fn parse_join_prune_classifies_entries_by_wc_bit() {
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let rp: Ipv4Addr = "10.0.0.9".parse().unwrap();
+        let src: Ipv4Addr = "192.168.1.100".parse().unwrap();
+
+        for flags in [0x07, 0x06] {
+            let jp = parse_pim_join_prune(&join_payload(group, rp, flags)).unwrap();
+            assert_eq!(jp.joins, vec![(None, group)], "flags {flags:#04x}");
+        }
+        let jp = parse_pim_join_prune(&join_payload(group, src, 0x04)).unwrap();
+        assert_eq!(jp.joins, vec![(Some(src), group)]);
+    }
+
+    /// What MCR sends, MCR reads back with the same meaning.
+    #[test]
+    fn parse_join_prune_reads_builder_output() {
+        use crate::protocols::pim::{JoinPruneGroup, PimJoinPruneBuilder};
+        use crate::protocols::PacketBuilder;
+
+        let up: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let rp: Ipv4Addr = "10.0.0.9".parse().unwrap();
+        let src: Ipv4Addr = "192.168.1.100".parse().unwrap();
+
+        let mut b = PimJoinPruneBuilder::new(up, 210);
+        b.add_group(JoinPruneGroup::star_g_join(group, rp));
+        b.add_group(JoinPruneGroup::sg_prune(group, src));
+        let packet = b.build();
+        let jp = parse_pim_join_prune(&packet[4..]).unwrap();
+        assert_eq!(jp.upstream, up);
+        assert_eq!(jp.joins, vec![(None, group)]);
+        assert_eq!(jp.prunes, vec![(Some(src), group)]);
+    }
+
+    // ===========================================
     // get_source_addr_for_dest tests
     // ===========================================
 
