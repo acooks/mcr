@@ -28,7 +28,7 @@ The block limit is the current block count. Thus a new unsafe block makes the ch
 
 | Limit | Value |
 | ----- | ----- |
-| Maximum unsafe blocks in `src/` | 145 |
+| Maximum unsafe blocks in `src/` | 156 |
 | Maximum fraction of lines in `src/` that contain `unsafe` | 0.5% |
 
 ## Checks
@@ -81,25 +81,25 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 | ---- | ------ | ------- |
 | `worker/unified_loop.rs` | 62 | io_uring submission, socket system calls (`recvmmsg`, `getsockopt`, `send`, `sendmsg`, `setsockopt`, `ioctl`), file descriptor ownership. The test module holds 24 of the blocks. |
 | `worker/rx_ring.rs` | 14 | The capture receive ring: `setsockopt`, `mmap` and `munmap`, reads and writes of the slot headers the kernel shares, `unsafe impl Send`. The test module holds 5 of the blocks. |
-| `supervisor/socket_helpers.rs` | 21 | Socket creation, `setsockopt` and `getsockopt`, file descriptor ownership. One of the lines is a documentation comment. |
+| `supervisor/socket_helpers.rs` | 22 | Socket creation, `setsockopt` and `getsockopt` (including `PACKET_FANOUT`), file descriptor ownership. One of the lines is a documentation comment. |
 | `supervisor/protocol_state.rs` | 16 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. |
 | `logging/ringbuffer.rs` | 6 | Access to ring buffer slots through `UnsafeCell`. The file also has one `unsafe impl Sync`. |
 | `supervisor/netlink_monitor.rs` | 7 | Netlink socket: `socket`, `bind`, `recv`, `close`, `AsyncFd::register`. |
-| `worker/mod.rs` | 5 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. |
+| `worker/mod.rs` | 9 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. The test module holds 4 of the blocks (`fork`, `prctl`, `_exit`). |
 | `traffic_generator.rs` | 4 | `sendmmsg` and its message headers. |
 | `worker/tap_filter.rs` | 3 | `setsockopt(SO_ATTACH_FILTER)`. The test module holds 2 of the blocks. |
 | `logging/entry.rs` | 2 | A slice from a raw pointer, `gettid`. |
 | `logging/timestamp.rs` | 2 | `localtime_r`. |
 | `main.rs` | 1 | `mallopt`. |
 | `supervisor/mod.rs` | 1 | `if_nameindex`. |
-| `supervisor/worker_manager.rs` | 1 | `Command::pre_exec`. |
+| `supervisor/worker_manager.rs` | 7 | `Command::pre_exec`. The test module holds 6 of the blocks (`unshare`, `sched_setaffinity`, `send`, `recv`). |
 
 | Measure | Value |
 | ------- | ----- |
-| Unsafe blocks | 145 |
-| Unsafe lines | 152 |
-| All lines in `src/` | 42203 |
-| Unsafe percentage | 0.36% |
+| Unsafe blocks | 156 |
+| Unsafe lines | 163 |
+| All lines in `src/` | 43508 |
+| Unsafe percentage | 0.37% |
 
 The block count is equal to the limit.
 There is no `unsafe fn` in `src/`.
