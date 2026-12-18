@@ -1,7 +1,8 @@
 #!/bin/bash
 # One relay cost trial: ESP packets from a generator on a veth into a relay,
 # republished as raw ESP to RELAY_FANOUT groups on a dummy device. Prints the
-# relay's CPU per input packet. INSNS=1 adds the instructions and cycles it
+# relay's CPU per input packet and the rate the generator achieved (gen_pps).
+# INSNS=1 adds the instructions and cycles it
 # spends per input packet in user space and in the kernel, from hardware
 # counters, which add nothing to its system calls and move little with host
 # load. COUNTS=1 adds its system calls, io_uring poll
@@ -78,9 +79,10 @@ ut() { read -r -a f < /proc/$W/stat; echo "${f[13]} ${f[14]}"; }
 [ -n "$COUNTS" ] && { perf stat -x, -e "$EVENTS" -e io_uring:io_uring_submit_req --filter 'opcode == 6' -p "$W" -o "$T/pstat" > /dev/null 2>&1 & PERF=$!; }
 [ -n "$PROF" ] && { perf record -q -g ${PROF_EVENT:+-e "$PROF_EVENT"} -p "$W" -o "$PROF" > /dev/null 2>&1 & REC=$!; }
 [ -n "$COUNTS$INSNS$PROF" ] && sleep 0.5
-read -r u0 s0 < <(ut); t0=$(tx)
+read -r u0 s0 < <(ut); t0=$(tx); g0=$(date +%s%N)
 BENCH_DEV=g0 BENCH_SRC=10.88.0.1 BENCH_DST=239.1.2.3:0 BENCH_RATE=$RATE \
   taskset -c "$GCPU" "$BIN/generator" esp send pool 0 "$COUNT" 1300 > "$T/gen"
+g1=$(date +%s%N)
 GEN_ERRS=$(grep -oE 'errs=[0-9]+' "$T/gen" | cut -d= -f2)
 sleep 0.5
 read -r u1 s1 < <(ut); t1=$(tx)
@@ -110,5 +112,5 @@ for line in open(sys.argv[1]):
 per = ' '.join(f'{k}={v / inputs:.2f}' for k, v in sorted(counts.items()))
 # A send the generator saw fail never reached the relay.
 print(f'relay=$(basename "$RELAY") fanout=$FAN batch=${BENCH_BATCH:-1} rate=$RATE sent=$((COUNT - ${GEN_ERRS:-0})) '
-      f'relayed={copies} cpu_ns_per_pkt={cpu:.0f} per_pkt: {per}')
+      f'relayed={copies} cpu_ns_per_pkt={cpu:.0f} gen_pps={$COUNT * 1e9 / max($g1 - $g0, 1):.0f} per_pkt: {per}')
 PY

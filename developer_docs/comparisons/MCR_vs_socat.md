@@ -1,5 +1,10 @@
 # MCR vs. socat: A Comprehensive Comparison
 
+> **Historical.** This comparison was measured in November 2025 on the data
+> plane of that time, with runs of a few seconds. Its statements about MCR's
+> architecture and speed do not describe the current code. For current,
+> repeatable figures, see [PERFORMANCE.md](../PERFORMANCE.md).
+
 ## 1. Executive Summary
 
 This document provides a comprehensive comparison between MCR (Multicast Relay) and `socat`, a general-purpose networking utility.

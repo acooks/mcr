@@ -1,0 +1,123 @@
+
+Instructions per input packet, user + kernel (median)
+fan arrival   rate        old        new      naive  pollrelay
+  1 burst     10k      15397       9031       7628       7706
+  1 burst     50k      15933       9095       7637       7843
+  1 burst     sat      14227       9154       7855       7686
+  1 even      10k      61115      16656      11819      14255
+  1 even      50k      53868      15780      11309      13590
+  8 burst     10k      80917      54168      48412      48494
+  8 burst     50k      82667      54333      48623      49057
+  8 burst     sat      81542      56202      50582      50278
+  8 even      10k     124358      61548      52548      54822
+  8 even      50k     124342      60975      52325      54367
+
+Of which kernel (median)
+fan arrival   rate        old        new      naive  pollrelay
+  1 burst     10k      10284       7655       7517       7614
+  1 burst     50k      10803       7714       7526       7748
+  1 burst     sat       9054       7786       7744       7603
+  1 even      10k      55562      14989      11708      14012
+  1 even      50k      48305      14148      11198      13364
+  8 burst     10k      58281      48963      47986      48080
+  8 burst     50k      60153      49128      48197      48641
+  8 burst     sat      58979      51003      50156      49875
+  8 even      10k     101480      56060      52122      54261
+  8 even      50k     101393      55518      51899      53818
+
+Cycles per input packet, user + kernel (median)
+fan arrival   rate        old        new      naive  pollrelay
+  1 burst     10k      10960       8582       6603       7833
+  1 burst     50k       9042       6688       5320       6229
+  1 burst     sat       6396       4738       4454       4215
+  1 even      10k      46449      16010      10647      13806
+  1 even      50k      33560      11640       8234      10550
+  8 burst     10k      40738      31830      27796      28948
+  8 burst     50k      36080      27566      24143      25860
+  8 burst     sat      32816      26837      25356      24419
+  8 even      10k      73510      42100      34800      37464
+  8 even      50k      63957      32770      28473      29628
+
+CPU ns per input packet (median; moves with host load)
+fan arrival   rate        old        new      naive  pollrelay
+  1 burst     10k       2200       1600       1200       1400
+  1 burst     50k       1600       1200       1000       1000
+  1 burst     sat       1131        824        767        733
+  1 even      10k       9800       4200       3200       3800
+  1 even      50k       7000       3000       2400       2800
+  8 burst     10k       7600       6000       5200       5200
+  8 burst     50k       6400       5200       4400       4600
+  8 burst     sat       5527       4601       4201       4130
+  8 even      10k      15000       9000       7600       8200
+  8 even      50k      12600       6800       6000       6200
+
+% of copies delivered (median; moves with host load)
+fan arrival   rate        old        new      naive  pollrelay
+  1 burst     10k     100.0%     100.0%     100.0%     100.0%
+  1 burst     50k     100.0%     100.0%     100.0%     100.0%
+  1 burst     sat      67.8%      89.0%     100.0%     100.0%
+  1 even      10k     100.0%     100.0%     100.0%     100.0%
+  1 even      50k     100.0%     100.0%     100.0%     100.0%
+  8 burst     10k     100.0%     100.0%     100.0%     100.0%
+  8 burst     50k     100.0%     100.0%     100.0%     100.0%
+  8 burst     sat      12.2%      13.7%      16.6%      16.7%
+  8 even      10k     100.0%     100.0%     100.0%     100.0%
+  8 even      50k     100.0%     100.0%     100.0%     100.0%
+
+% of copies delivered, counted on the output device (median)
+fan arrival   rate        old        new  pollrelay
+  1 burst    100k     100.0%     100.0%     100.0%
+  1 burst    200k     100.0%     100.0%     100.0%
+  1 burst    300k     100.0%      99.9%     100.0%
+  1 burst    400k     100.0%      99.8%     100.0%
+  1 burst    500k     100.0%      99.7%     100.0%
+  1 burst     sat      68.6%      88.9%      99.7%
+  1 even     100k     100.0%     100.0%     100.0%
+  1 even     200k     100.0%     100.0%     100.0%
+  1 even     300k     100.0%     100.0%     100.0%
+  1 even     400k     100.0%      99.9%     100.0%
+  1 even     500k     100.0%      99.7%     100.0%
+  3 burst    100k     100.0%     100.0%     100.0%
+  3 burst    200k     100.0%     100.0%     100.0%
+  3 burst    300k     100.0%     100.0%     100.0%
+  3 burst    400k      97.4%     100.0%     100.0%
+  3 burst    500k      76.6%      97.0%      99.8%
+  3 burst     sat      27.4%      34.3%      37.9%
+  3 even     100k     100.0%     100.0%     100.0%
+  3 even     200k     100.0%     100.0%     100.0%
+  3 even     300k     100.0%     100.0%     100.0%
+  3 even     400k      99.4%     100.0%     100.0%
+  3 even     500k      76.8%      95.5%     100.0%
+
+Rate the generator achieved, packets/s (median)
+fan arrival   rate        old        new  pollrelay
+  1 burst    100k      99928      99933      99934
+  1 burst    200k     199849     199859     199850
+  1 burst    300k     299731     299778     299779
+  1 burst    400k     399704     399720     399748
+  1 burst    500k     499618     499625     499605
+  1 burst     sat    1238269    1242837    1227828
+  1 even     100k      99928      99917      99927
+  1 even     200k     199846     199848     199841
+  1 even     300k     299761     299767     299743
+  1 even     400k     399691     399675     399683
+  1 even     500k     499635     499619     499609
+  3 burst    100k      99932      99932      99931
+  3 burst    200k     199867     199863     199862
+  3 burst    300k     299768     299755     299771
+  3 burst    400k     399690     399705     399702
+  3 burst    500k     499631     499627     499617
+  3 burst     sat    1404143    1381297    1312157
+  3 even     100k      99910      99923      99923
+  3 even     200k     199846     199845     199842
+  3 even     300k     299752     299769     299784
+  3 even     400k     399674     399625     399700
+  3 even     500k     499613     499590     499518
+
+baseline_test.sh: packets matched by the first relay, per trial
+ 100k new   100.0%  100.0%  100.0%
+ 100k old   100.0%  100.0%  100.0%
+ 300k new    99.8%  100.0%  100.0%
+ 300k old   100.0%  100.0%  100.0%
+ 500k new    90.0%   94.7%   95.3%
+ 500k old    69.7%   74.4%   74.4%

@@ -1,6 +1,7 @@
 # ADR 001: Data Plane Buffer Management Strategy
 
-- **Status:** Accepted. Analysis corrected 2026-10-16 (see Correction).
+- **Status:** Accepted. Analysis corrected 2026-10-16 (see Correction). Measured
+  comparison of 2026-12-18: [PERFORMANCE.md](../PERFORMANCE.md).
 - **Date:** 2025-12-03
 - **Subject:** Zero-copy ingress (`PACKET_MMAP`, `IORING_OP_RECV_ZC`) compared with the implementation of that date.
 

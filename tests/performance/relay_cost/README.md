@@ -48,3 +48,18 @@ python3 summarise.py results.txt
 Root is needed for the network namespace, the AF_PACKET sockets, CPU
 pinning and perf. The relay and generator are pinned to `RELAY_CPU` and
 `GEN_CPU` (default 5 and 7); pick two idle cores of the same type.
+
+## Comparing two commits
+
+```sh
+./compare.sh <old-rev> <new-rev> <outdir>    # calls sudo for each trial
+python3 compare_summary.py <outdir>
+```
+
+`compare.sh` builds both commits, then measures cost per packet with
+hardware counters, records a profile of each build, measures delivery at
+100k to 500k packets/s and at saturation, and runs each build's own
+`tests/topologies/baseline_test.sh`. It takes about one hour. Each `run.sh`
+line also records `gen_pps`, the rate the generator achieved. The results of
+2026-12-18 are in `results/2026-12-18/` and are discussed in
+[developer_docs/PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md).
