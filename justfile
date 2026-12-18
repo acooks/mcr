@@ -215,9 +215,11 @@ coverage:
     echo ""
     echo "Running integration tests..."
     TEST_BINARY=$(find target/release/deps -name 'integration-*' -type f -executable ! -name '*.d' | head -1)
-    if [ -n "$TEST_BINARY" ]; then
-        sudo -E LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" "$TEST_BINARY" --test-threads=1
+    if [ -z "$TEST_BINARY" ]; then
+        echo "ERROR: Integration test binary not found"
+        exit 1
     fi
+    sudo -E LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" "$TEST_BINARY" --test-threads=1
 
     echo ""
     echo "Running topology tests..."
