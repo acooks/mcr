@@ -1,0 +1,19 @@
+16:21:52 mcrd-old: 5d47610 = 5d47610, rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf, toolchain 1.100.1
+16:22:24 mcrd-new: e7e3aca = e7e3aca, rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf, toolchain 1.100.1
+16:22:25 host: 7.3.5-200.fc44.x86_64, Intel(R) Core(TM) i5-14600K, load 1.81 3.42 4.16
+16:22:25 1: cost
+16:25:37 cost trial 1 done, load 0.70
+16:28:49 cost trial 2 done, load 0.67
+16:32:02 cost trial 3 done, load 0.75
+16:35:14 cost trial 4 done, load 0.81
+16:38:27 cost trial 5 done, load 0.62
+16:38:27 2: profiles
+16:38:50 3: rate
+16:44:41 rate trial 1 done
+16:50:32 rate trial 2 done
+16:56:24 rate trial 3 done
+16:56:24 4: delay
+16:57:34 delay trial 1 done
+16:58:45 delay trial 2 done
+16:59:56 delay trial 3 done
+16:59:56 5: topology

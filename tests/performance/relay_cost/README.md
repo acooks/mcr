@@ -1,76 +1,71 @@
 # Relay cost harness
 
-Measures what relaying a packet costs mcrd, beside two reference relays run
-under the same harness:
+This harness measures the cost of one relayed packet for `mcrd`, and for two reference relays in `src/bin/`:
 
-- `naive`: one blocking `recv()` on an AF_PACKET socket and one `send()` per
-  packet. The data plane exists to do better than this.
-- `pollrelay`: a multishot io_uring poll on the capture socket, a
-  non-blocking `recvmmsg` of up to 64 packets per wakeup into fixed buffers,
-  and a direct `send()` per copy, in about 90 lines. `URING_POLL_SINGLE=1`
-  makes the poll single-shot, which is what mcrd's data plane does.
+- `naive`: one blocking `recv()` on an AF_PACKET socket and one `send()` for each packet. The data plane must cost less than this.
+- `pollrelay`: a multishot io_uring poll on the capture socket. At each wakeup, a non-blocking `recvmmsg` reads up to 64 packets into fixed buffers, and `send()` sends each copy. `URING_POLL_SINGLE=1` makes the poll single-shot, as in `mcrd`.
 
-Each trial sends ESP packets of 1300 bytes from a generator on a veth into
-the relay, which republishes them as raw ESP to `RELAY_FANOUT` groups on a
-dummy device. It reports the relay's CPU per input packet, from `/proc/<pid>/stat` ticks
-(at 100 ticks a second over 50,000 packets, one tick is 200 ns a packet).
-Options, all off by default:
+## One trial
 
-- `COUNTS=1`: from perf, its system calls, io_uring poll arms and context
-  switches per input packet. Tracing adds its own cost to every system call,
-  so a counted trial's CPU is not comparable with an uncounted one.
-- `INSNS=1`: instructions and cycles per input packet, user and kernel, from
-  hardware counters. These move far less with host load than CPU time does.
-  Ignored when `COUNTS` or `MALLOC` is set: one perf counts at a time.
-- `MALLOC=1`: a uprobe count of `malloc` calls (implies `COUNTS`).
-- `RULE=forward|encap` (mcrd only): the Forward or encap egress instead of
-  Republish.
-- `PROF=<file>`: also record a call graph (`PROF_EVENT` picks the event).
-- `DROPS=1` (mcrd only): stats every 500 ms, and the worker's `capture=`
-  (kernel drops at the capture socket) and `egress_full=` counts from its
-  last report.
-- `LAT=1`: the relay's delay. `tcpdump` (on `LAT_CPU`, default 9) records
-  both interfaces with kernel timestamps, the generator writes a number
-  into each packet (`BENCH_SEQ`), and `latency.py` matches each packet to
-  its last copy and prints percentiles in microseconds (`n` matched of the
-  packets tcpdump saw). The capture adds work to the relay's sends, so do
-  not combine it with `INSNS` or `PROF`.
+[run.sh](run.sh) sends ESP packets of 1300 bytes from a generator on a veth into the relay.
+The relay republishes them as raw ESP to `RELAY_FANOUT` groups on a dummy device.
+The script prints the CPU time of the relay for each input packet, from `/proc/<pid>/stat`.
+At 100 ticks a second, one tick over 50,000 packets is 200 ns a packet.
+It also prints `gen_pps`, the rate that the generator got.
+The header of `run.sh` gives the arguments and all variables. These options are off by default:
 
-## The arrival shape matters
+| Variable | Effect |
+| --- | --- |
+| `INSNS=1` | Instructions and cycles for each input packet, user and kernel, from hardware counters. These change much less with host load than CPU time. Ignored with `COUNTS` or `MALLOC`: perf counts one set at a time. |
+| `COUNTS=1` | System calls, io_uring poll arms and context switches for each input packet, from perf. Tracing adds cost to each system call, so do not compare CPU time between counted and uncounted trials. |
+| `MALLOC=1` | Also counts `malloc` calls with a uprobe. Sets `COUNTS`. |
+| `RULE=forward` or `encap` | `mcrd` only: the Forward or encap egress instead of Republish. |
+| `PROF=<file>` | Also records a call graph. `PROF_EVENT` selects the event. |
+| `DROPS=1` | `mcrd` only: stats every 500 ms. Prints `capture=` (kernel drops at the capture socket) and `egress_full=` from the last worker report. |
+| `LAT=1` | The delay through the relay (see below). |
 
-`BENCH_BATCH=1` (the default) spaces every packet evenly; `BENCH_BATCH=64`
-sends bursts of 64 per pacing tick. A relay that arms a receive per packet
-looks cheap under bursts, because each wakeup finds many packets queued, and
-expensive when packets arrive one at a time, as most real traffic below line
-rate does. Saturation throughput says nothing about per-packet cost. Report
-both shapes, and the reference relays beside mcrd.
+With `LAT=1`, `tcpdump` on CPU `LAT_CPU` (default 9) records both interfaces with kernel timestamps.
+The generator writes a sequence number into each packet (`BENCH_SEQ`).
+[latency.py](latency.py) matches each packet to its last copy and prints percentiles in microseconds.
+In `n=X of Y`, X is the matched packets and Y is the packets that tcpdump saw at the input.
+The capture adds work to each send, so do not use `LAT` with `INSNS` or `PROF`.
+
+## Arrival shape
+
+`BENCH_BATCH=1` (default) spaces the packets evenly. `BENCH_BATCH=64` sends bursts of 64.
+A relay that arms a receive for each packet costs little under bursts, because each wakeup finds many packets.
+It costs much more when packets arrive one at a time, as most real traffic below line rate does.
+Throughput at saturation does not show the cost of one packet.
+Report both shapes, and the reference relays next to `mcrd`.
 
 ## Running
 
+Root is necessary for the network namespace, the AF_PACKET sockets, CPU pinning and perf.
+`RELAY_CPU` and `GEN_CPU` (default 5 and 7) pin the relay and the generator. Use two idle cores of the same type.
+
 ```sh
-cargo build --release                       # in this directory
+cargo build --release                        # in this directory
 sudo unshare --net ./run.sh <path/to/mcrd> 10000 50000
 sudo ./matrix.sh <path/to/mcrd> [other mcrd builds...]
 python3 summarise.py results.txt
 ```
 
-Root is needed for the network namespace, the AF_PACKET sockets, CPU
-pinning and perf. The relay and generator are pinned to `RELAY_CPU` and
-`GEN_CPU` (default 5 and 7); pick two idle cores of the same type.
+[matrix.sh](matrix.sh) adds its trials to `results.txt`. Its header gives the trials.
 
 ## Comparing two commits
 
 ```sh
 ./compare.sh <old-rev> <new-rev> <outdir>    # calls sudo for each trial
-python3 compare_summary.py <outdir>
 ```
 
-`compare.sh` builds both commits, then measures cost per packet with
-hardware counters, records a profile of each build, measures delivery at
-100k to 500k packets/s and at saturation with mcrd's drop counts, measures
-the delay through each relay (`LAT=1`), and runs each build's own
-`tests/topologies/baseline_test.sh`. It takes about 75 minutes. Each build
-uses the toolchain its commit pins. Each `run.sh`
-line also records `gen_pps`, the rate the generator achieved. The results of
-2026-12-18 are in `results/2026-12-18/` and are discussed in
-[developer_docs/PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md).
+[compare.sh](compare.sh) builds `mcrd` from each commit, with the toolchain that the commit pins.
+Then it measures the cost for each packet (`INSNS=1`), a profile, the delivery rate with drop counts (`DROPS=1`) and the delay (`LAT=1`).
+At the end it runs `tests/topologies/baseline_test.sh` from each commit.
+The header gives the rates, fan-outs and trial counts. A full run takes about 75 minutes.
+`compare_summary.py` writes the summary to `<outdir>/summary.txt`.
+
+Results, discussed in [developer_docs/PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md):
+
+- `results/2026-12-18/`: io_uring compared with recvmmsg. This run came before the drop counts and the delay step.
+- `results/2026-12-18-ring/`: recvmmsg compared with the receive ring.
+- `results/2026-12-18-experiments/`: the experiments that chose the receive ring (see its README).
