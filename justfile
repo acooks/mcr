@@ -38,7 +38,7 @@ fmt:
 # Run clippy linter
 clippy:
     @echo "--- Running clippy ---"
-    cargo clippy --all-targets --features integration_test,testing -- -D warnings
+    cargo clippy --all-targets --features testing -- -D warnings
 
 # Lint markdown documentation
 lint-docs:
@@ -66,7 +66,7 @@ check: fmt clippy lint-docs build-release test-unit
 # Build debug binaries
 build:
     @echo "--- Building (debug) ---"
-    cargo build --all-targets --features integration_test
+    cargo build --all-targets
 
 # Build release binaries
 build-release:
@@ -80,7 +80,7 @@ build-release:
 # Run unit tests only (no root needed)
 test-unit:
     @echo "--- Running unit tests (lib + bins) ---"
-    cargo test --lib --bins --features integration_test
+    cargo test --lib --bins
 
 # Run integration tests (calls sudo internally)
 test-integration: build-release

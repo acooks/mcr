@@ -108,7 +108,7 @@ jobs:
       run: rumdl check --config .markdownlint.json
 
     - name: Run Clippy linter
-      run: cargo clippy --all-targets --features integration_test -- -D warnings
+      run: cargo clippy --all-targets -- -D warnings
 
     - name: Check unsafe code count
       run: ./scripts/check_unsafe.sh

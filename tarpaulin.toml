@@ -26,8 +26,5 @@ ignore-panics = false  # Count panic paths
 test-threads = 1  # Single-threaded to avoid race conditions
 timeout = 120  # 2 minute timeout
 
-# Additional features
-features = "integration_test"
-
 # Don't run ignored tests (network tests requiring root)
 # ignored = false

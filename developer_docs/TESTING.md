@@ -27,7 +27,7 @@ The file `justfile` is the source of each recipe. Run `just --list` to see the r
 just test-unit
 ```
 
-The recipe runs `cargo test --lib --bins --features integration_test`. It does not need root.
+The recipe runs `cargo test --lib --bins`. It does not need root.
 
 Some unit tests need a network namespace, root, `CAP_NET_RAW` or `CAP_NET_ADMIN`. They have the `#[ignore]` attribute.
 No recipe runs them. Build the test binary as your user, and ask Cargo for its path.
@@ -130,7 +130,7 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 | Workflow and job | Trigger | Runs |
 | ---------------- | ------- | ---- |
 | `rust.yml`, `test` | Push and pull request to `main` | The ignored unit tests as root in a new network namespace, then `just test`, then uploads the coverage to Codecov |
-| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets --features integration_test -- -D warnings`, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
+| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets -- -D warnings`, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
 | `nightly.yml`, `topology-tests` | 02:00 UTC each day | Nine scripts, one job each (see below) |
@@ -150,9 +150,9 @@ The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so
 | `just` or `just dev` | `fmt`, `clippy`, `build-release`, `test-unit`. | No |
 | `just check` | `fmt`, `clippy`, `lint-docs`, `build-release`, `test-unit`. | No |
 | `just fmt` | `cargo fmt --all -- --check`. It does not change files. | No |
-| `just clippy` | Clippy on all targets with the features `integration_test` and `testing`, and `-D warnings`. | No |
+| `just clippy` | Clippy on all targets with the feature `testing` and `-D warnings`. | No |
 | `just lint-docs` / `just fix-docs` | `rumdl check` / `rumdl fmt` with `.markdownlint.json`. | No |
-| `just build` | Debug build of all targets with the feature `integration_test`. | No |
+| `just build` | Debug build of all targets. | No |
 | `just build-release` | `scripts/build_all.sh`: `cargo build --release --bins`. | No |
 | `just test-unit` | Unit tests. See section 3. | No |
 | `just test-integration` | Integration tests. See section 5. | Yes |
