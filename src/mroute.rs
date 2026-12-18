@@ -400,6 +400,9 @@ impl MulticastRib {
         pim_interfaces: &HashSet<String>,
         local_rp_address: Option<std::net::Ipv4Addr>,
     ) -> Vec<ForwardingRule> {
+        // Static rules keep their identity: two static rules can differ only by
+        // input_source (per-source relay), so they are not deduplicated below.
+        let mut static_rules = Vec::with_capacity(self.static_rules.len());
         let mut rules = Vec::new();
 
         // Build a map of group -> IGMP-learned interfaces for efficient lookup
@@ -416,6 +419,13 @@ impl MulticastRib {
         // 1. Add all static rules, merging IGMP and PIM (*,G) interfaces into outputs
         for rule in self.static_rules.values() {
             let mut rule = rule.clone();
+
+            // An Encap or Decap output is a tunnel endpoint, not a multicast
+            // interface, so a protocol-learned interface is no output for it.
+            if matches!(rule.egress, EgressMode::Encap { .. } | EgressMode::Decap) {
+                static_rules.push(rule);
+                continue;
+            }
 
             // Check if there are IGMP-learned interfaces for this group
             if let Some(igmp_interfaces) = igmp_interfaces_by_group.get(&rule.input_group) {
@@ -473,7 +483,7 @@ impl MulticastRib {
                 }
             }
 
-            rules.push(rule);
+            static_rules.push(rule);
         }
 
         // 2. Add PIM (S,G) routes, merging IGMP interfaces
@@ -507,7 +517,7 @@ impl MulticastRib {
         // Note: (*,G) downstream interfaces are also merged into static rules above,
         // so protocol-learned receivers extend static rule forwarding (additive semantics).
         // The (*,G) route is still created here for its own upstream interface, and
-        // deduplication will merge any overlapping rules.
+        // deduplication merges any overlapping protocol-learned rules.
         for star_g_route in self.star_g_routes.values() {
             if let Some(ref upstream) = star_g_route.upstream_interface {
                 // Create a mutable copy to merge IGMP interfaces
@@ -608,7 +618,8 @@ impl MulticastRib {
             }
         }
 
-        deduplicated.into_values().collect()
+        static_rules.extend(deduplicated.into_values());
+        static_rules
     }
 
     /// Compile forwarding rules without PIM interface expansion.
@@ -1488,5 +1499,53 @@ mod tests {
         let star_g_outputs: HashSet<&str> =
             star_g_rule.outputs.iter().map(|o| &*o.interface).collect();
         assert!(star_g_outputs.contains("eth2")); // (*,G) downstream
+    }
+
+    /// Two static rules that differ only by input source stay two rules.
+    #[test]
+    fn per_source_static_rules_are_not_deduplicated() {
+        let mut mrib = MulticastRib::new();
+        for (id, source) in [("a", "10.0.0.1"), ("b", "10.0.0.2")] {
+            let mut rule = create_test_static_rule(id, "eth0", "239.1.1.1", 5000);
+            rule.input_source = Some(source.parse().unwrap());
+            mrib.add_static_rule(rule);
+        }
+        mrib.add_igmp_membership(
+            "eth2",
+            "239.1.1.1".parse().unwrap(),
+            IgmpMembership {
+                group: "239.1.1.1".parse().unwrap(),
+                expires_at: Instant::now() + std::time::Duration::from_secs(260),
+                last_reporter: None,
+            },
+        );
+
+        let rules = mrib.compile_forwarding_rules();
+
+        assert_eq!(rules.len(), 2);
+        for rule in &rules {
+            assert!(rule.outputs.iter().any(|o| &*o.interface == "eth2"));
+        }
+    }
+
+    /// An Encap rule's outputs are tunnel endpoints; an IGMP interface is not
+    /// added to them.
+    #[test]
+    fn igmp_is_not_merged_into_an_encap_rule() {
+        let mut mrib = MulticastRib::new();
+        let mut rule = create_test_static_rule("enc", "eth0", "239.1.1.1", 5000);
+        rule.egress = EgressMode::Encap { vni: 7 };
+        mrib.add_static_rule(rule.clone());
+        mrib.add_igmp_membership(
+            "eth2",
+            "239.1.1.1".parse().unwrap(),
+            IgmpMembership {
+                group: "239.1.1.1".parse().unwrap(),
+                expires_at: Instant::now() + std::time::Duration::from_secs(260),
+                last_reporter: None,
+            },
+        );
+
+        assert_eq!(mrib.compile_forwarding_rules(), vec![rule]);
     }
 }

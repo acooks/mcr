@@ -300,7 +300,7 @@ Facility names are case-sensitive.
 | `mcrctl config load --file <FILE> [--replace]` | Load the rules of a file. |
 | `mcrctl config save [--file <FILE>]` | Write the current rules to a file. |
 
-`config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It sends the rules to the workers that run, and it does not start a worker for a new input interface.
+`config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
 
 `config save` without `--file` writes to the file that `--config` named. It writes only the rules. Thus the `pinning`, `multicast_ttl`, `pim`, `igmp`, `msdp` and `control_plane` sections of that file are lost.
 

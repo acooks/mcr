@@ -337,6 +337,166 @@ pub fn initialize_protocol_subsystem(
     Ok((coordinator, receiver_task, timer_task))
 }
 
+/// Give the MRIB a fresh copy of the static rules in `master_rules`.
+///
+/// `master_rules` stays the authority for static rules; the MRIB copy lets the
+/// MRIB merge protocol-learned outputs into them and lets `mcrctl mroute`
+/// show them.
+fn refresh_mrib_static_rules(
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
+) {
+    let static_rules = master_rules.lock().unwrap().clone();
+    if let Some(coordinator) = protocol_coordinator.lock().unwrap().as_mut() {
+        coordinator.state.mrib.static_rules = static_rules;
+    }
+}
+
+/// The full rule set for the workers: the static rules, with the interfaces
+/// that IGMP and PIM learn added to their outputs, and the rules that the
+/// protocol state makes.
+///
+/// Every `SyncRules` that replaces the rules of a worker takes its rules from
+/// here, so that no full sync removes the protocol-learned rules.
+fn full_rule_set(
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
+) -> Vec<ForwardingRule> {
+    refresh_mrib_static_rules(master_rules, protocol_coordinator);
+    match protocol_coordinator.lock().unwrap().as_ref() {
+        Some(coordinator) => coordinator.compile_rules(),
+        None => master_rules.lock().unwrap().values().cloned().collect(),
+    }
+}
+
+/// Send the full rule set to the workers of `interface` after they start.
+async fn sync_interface_workers(
+    interface: &str,
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
+    worker_manager: &Mutex<WorkerManager>,
+    logger: &Logger,
+    when: &str,
+) {
+    let rules: Vec<ForwardingRule> = full_rule_set(master_rules, protocol_coordinator)
+        .into_iter()
+        .filter(|r| r.input_interface == interface)
+        .collect();
+    if rules.is_empty() {
+        return;
+    }
+    let streams = worker_manager
+        .lock()
+        .unwrap()
+        .get_all_dp_cmd_streams_with_interface();
+    for (iface, ingress_stream) in streams {
+        if iface != interface {
+            continue;
+        }
+        if let Err(e) = sync_worker(&ingress_stream, rules.clone(), SYNC_REPLY_TIMEOUT).await {
+            log_warning!(
+                logger,
+                Facility::Supervisor,
+                &format!("Worker {} sync after {} failed: {}", iface, when, e)
+            );
+        }
+    }
+}
+
+/// Send each data plane worker the rules of `rules` for its interface,
+/// an empty set included, as `SyncRules`. Each send runs in its own task.
+fn spawn_sync_all_workers(
+    rules: Vec<ForwardingRule>,
+    worker_manager: &Mutex<WorkerManager>,
+    logger: &Logger,
+) {
+    let stream_pairs_with_iface = worker_manager
+        .lock()
+        .unwrap()
+        .get_all_dp_cmd_streams_with_interface();
+    for (interface, ingress_stream) in stream_pairs_with_iface {
+        let interface_rules: Vec<ForwardingRule> = rules
+            .iter()
+            .filter(|r| r.input_interface == interface)
+            .cloned()
+            .collect();
+        let logger = logger.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
+            {
+                log_warning!(
+                    logger,
+                    Facility::Supervisor,
+                    &format!("Worker {} sync failed: {}", interface, e)
+                );
+            }
+        });
+    }
+}
+
+/// Start the workers for `interface` if it has none. The spawn is awaited,
+/// so the workers exist when this returns.
+async fn ensure_interface_workers(
+    interface: &str,
+    is_pinned: bool,
+    worker_manager: &Mutex<WorkerManager>,
+    logger: &Logger,
+) {
+    // Workers bound to an ifindex the name no longer has (the interface was
+    // re-created or renamed away since they started) are stopped first; they
+    // stay registered until the health tick reaps and restarts them with the
+    // full rule set, so no second worker is planned here.
+    let plan = {
+        let mut mgr = worker_manager.lock().unwrap();
+        mgr.stop_stale_workers(Some(interface), None);
+        mgr.plan_workers_for_interface(interface, is_pinned)
+    };
+    let Some((core_ids, fanout_group_id)) = plan else {
+        return;
+    };
+    let pin_cpu = worker_manager.lock().unwrap().pins_cpu(interface);
+    for core_id in core_ids {
+        match worker_manager::spawn_data_plane_worker(
+            core_id,
+            interface.to_string(),
+            fanout_group_id,
+            pin_cpu,
+            logger,
+        )
+        .await
+        {
+            Ok(spawned) => {
+                let mut mgr = worker_manager.lock().unwrap();
+                if let Err(e) = mgr.register_spawned_worker(spawned, interface, core_id) {
+                    log_error!(
+                        logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "Failed to register worker for '{}' core {}: {}",
+                            interface, core_id, e
+                        )
+                    );
+                }
+            }
+            Err(e) => {
+                let backoff = worker_manager.lock().unwrap().track_failed_spawn(
+                    interface,
+                    core_id,
+                    fanout_group_id,
+                );
+                log_warning!(
+                    logger,
+                    Facility::Supervisor,
+                    &format!(
+                        "Failed to spawn worker for '{}' core {}: {} (will retry in {}ms)",
+                        interface, core_id, e, backoff
+                    )
+                );
+            }
+        }
+    }
+}
+
 /// Sync forwarding rules to all data plane workers
 ///
 /// This function sends the compiled rules to all workers, filtering by interface.
@@ -1223,8 +1383,12 @@ async fn handle_client(
     // Log ruleset hash for drift detection if rules changed
     if matches!(
         action,
-        CommandAction::BroadcastToDataPlane(_) | CommandAction::EnsureWorkersAndBroadcast { .. }
+        CommandAction::BroadcastToDataPlane(_)
+            | CommandAction::EnsureWorkersAndBroadcast { .. }
+            | CommandAction::EnsureWorkersAndSyncAll
     ) {
+        refresh_mrib_static_rules(&master_rules, &protocol_coordinator);
+
         let ruleset_hash = {
             let rules = master_rules.lock().unwrap();
             crate::compute_ruleset_hash(rules.values())
@@ -1259,41 +1423,13 @@ async fn handle_client(
 
             if is_sync_rules {
                 // For SyncRules, filter rules by interface before sending to each worker
-                // This implements per-interface rule distribution (Phase 1 of the roadmap)
                 // Move rules out of relay_cmd to avoid clone (relay_cmd not used after this)
                 let all_rules = if let RelayCommand::SyncRules(rules) = relay_cmd {
                     rules
                 } else {
                     vec![]
                 };
-
-                // Get streams with interface info for per-interface filtering
-                let stream_pairs_with_iface = {
-                    let manager = worker_manager.lock().unwrap();
-                    manager.get_all_dp_cmd_streams_with_interface()
-                };
-
-                for (interface, ingress_stream) in stream_pairs_with_iface {
-                    // Filter rules to only include those matching this worker's input interface
-                    let interface_rules: Vec<ForwardingRule> = all_rules
-                        .iter()
-                        .filter(|r| r.input_interface == interface)
-                        .cloned()
-                        .collect();
-
-                    let logger = logger.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) =
-                            sync_worker(&ingress_stream, interface_rules, SYNC_REPLY_TIMEOUT).await
-                        {
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!("Worker {} sync failed: {}", interface, e)
-                            );
-                        }
-                    });
-                }
+                spawn_sync_all_workers(all_rules, &worker_manager, &logger);
             } else {
                 // For non-SyncRules commands, broadcast same command to all workers
                 // Encode once; each task shares the frame
@@ -1364,64 +1500,21 @@ async fn handle_client(
             is_pinned,
             command,
         } => {
-            // Check if workers need spawning (brief lock to plan, then spawn without lock).
-            // Workers bound to an ifindex the name no longer has (the
-            // interface was re-created or renamed away since they started)
-            // are stopped first; they stay registered until the health tick
-            // reaps and restarts them with the full rule set, so no second
-            // worker is planned here.
-            let plan = {
-                let mut mgr = worker_manager.lock().unwrap();
-                mgr.stop_stale_workers(Some(&interface), None);
-                mgr.plan_workers_for_interface(&interface, is_pinned)
-            };
+            // Spawn workers synchronously — this is a one-time operation per interface
+            // (no backoff sleep) so brief blocking is acceptable for correctness.
+            ensure_interface_workers(&interface, is_pinned, &worker_manager, &logger).await;
 
-            if let Some((core_ids, fanout_group_id)) = plan {
-                // Spawn workers synchronously — this is a one-time operation per interface
-                // (no backoff sleep) so brief blocking is acceptable for correctness.
-                let pin_cpu = worker_manager.lock().unwrap().pins_cpu(&interface);
-                for core_id in core_ids {
-                    match worker_manager::spawn_data_plane_worker(
-                        core_id,
-                        interface.clone(),
-                        fanout_group_id,
-                        pin_cpu,
-                        &logger,
-                    )
-                    .await
-                    {
-                        Ok(spawned) => {
-                            let mut mgr = worker_manager.lock().unwrap();
-                            if let Err(e) =
-                                mgr.register_spawned_worker(spawned, &interface, core_id)
-                            {
-                                log_error!(
-                                    logger,
-                                    Facility::Supervisor,
-                                    &format!(
-                                        "Failed to register worker for '{}' core {}: {}",
-                                        interface, core_id, e
-                                    )
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            let backoff = {
-                                let mut mgr = worker_manager.lock().unwrap();
-                                mgr.track_failed_spawn(&interface, core_id, fanout_group_id)
-                            };
-                            log_warning!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!(
-                                    "Failed to spawn worker for '{}' core {}: {} (will retry in {}ms)",
-                                    interface, core_id, e, backoff
-                                )
-                            );
-                        }
-                    }
+            // A new static rule carries the outputs that IGMP and PIM add to it.
+            let command = match command {
+                RelayCommand::AddRule(rule) => {
+                    let merged = full_rule_set(&master_rules, &protocol_coordinator)
+                        .into_iter()
+                        .find(|r| r.rule_id == rule.rule_id)
+                        .unwrap_or(rule);
+                    RelayCommand::AddRule(merged)
                 }
-            }
+                other => other,
+            };
 
             // Send the command to workers for the specified interface
             let cmd_bytes = frame(&serde_json::to_vec(&command)?)?;
@@ -1441,6 +1534,15 @@ async fn handle_client(
                     let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
                 });
             }
+        }
+        CommandAction::EnsureWorkersAndSyncAll => {
+            let rules = full_rule_set(&master_rules, &protocol_coordinator);
+            let interfaces: std::collections::BTreeSet<&str> =
+                rules.iter().map(|r| r.input_interface.as_str()).collect();
+            for interface in interfaces {
+                ensure_interface_workers(interface, false, &worker_manager, &logger).await;
+            }
+            spawn_sync_all_workers(rules, &worker_manager, &logger);
         }
         CommandAction::AddMsdpPeer {
             address,
@@ -2166,6 +2268,7 @@ pub async fn run(
                     let wm = Arc::clone(&worker_manager);
                     let logger = supervisor_logger.clone();
                     let rules = Arc::clone(&master_rules);
+                    let coordinator = Arc::clone(&protocol_coordinator);
                     tokio::spawn(async move {
                         // Slow phase: backoff sleep + subprocess spawn
                         if !info.graceful {
@@ -2190,33 +2293,9 @@ pub async fn run(
 
                                 // Sync rules to the restarted worker
                                 if let Ok(pid) = new_pid {
-                                    let rules_snapshot: Vec<ForwardingRule> = {
-                                        let r = rules.lock().unwrap();
-                                        r.values().cloned().collect()
-                                    };
-                                    if !rules_snapshot.is_empty() {
-                                        let streams = {
-                                            let mgr = wm.lock().unwrap();
-                                            mgr.get_all_dp_cmd_streams_with_interface()
-                                        };
-                                        for (iface, ingress_stream) in streams {
-                                            if iface != info.interface {
-                                                continue;
-                                            }
-                                            let iface_rules: Vec<ForwardingRule> = rules_snapshot
-                                                .iter()
-                                                .filter(|r| r.input_interface == iface)
-                                                .cloned()
-                                                .collect();
-                                            if let Err(e) = sync_worker(&ingress_stream, iface_rules, SYNC_REPLY_TIMEOUT).await {
-                                                log_warning!(
-                                                    logger,
-                                                    Facility::Supervisor,
-                                                    &format!("Worker {} sync after restart failed: {}", iface, e)
-                                                );
-                                            }
-                                        }
-                                    }
+                                    sync_interface_workers(
+                                        &info.interface, &rules, &coordinator, &wm, &logger, "restart",
+                                    ).await;
                                     log_info!(
                                         logger,
                                         Facility::Supervisor,
@@ -2293,6 +2372,7 @@ pub async fn run(
                             let wm = Arc::clone(&worker_manager);
                             let logger = supervisor_logger.clone();
                             let rules = Arc::clone(&master_rules);
+                            let coordinator = Arc::clone(&protocol_coordinator);
                             tokio::spawn(async move {
                                 // No backoff sleep - info.graceful is true for immediate retry
                                 let pin_cpu = wm.lock().unwrap().pins_cpu(&info.interface);
@@ -2315,43 +2395,15 @@ pub async fn run(
 
                                         // Sync rules to the spawned worker
                                         if let Ok(pid) = new_pid {
-                                            let rules_snapshot: Vec<ForwardingRule> = {
-                                                let r = rules.lock().unwrap();
-                                                r.values().cloned().collect()
-                                            };
-                                            if !rules_snapshot.is_empty() {
-                                                let streams = {
-                                                    let mgr = wm.lock().unwrap();
-                                                    mgr.get_all_dp_cmd_streams_with_interface()
-                                                };
-                                                for (iface, ingress_stream) in streams {
-                                                    if iface != info.interface {
-                                                        continue;
-                                                    }
-                                                    let iface_rules: Vec<ForwardingRule> =
-                                                        rules_snapshot
-                                                            .iter()
-                                                            .filter(|r| r.input_interface == iface)
-                                                            .cloned()
-                                                            .collect();
-                                                    if let Err(e) = sync_worker(
-                                                        &ingress_stream,
-                                                        iface_rules,
-                                                        SYNC_REPLY_TIMEOUT,
-                                                    )
-                                                    .await
-                                                    {
-                                                        log_warning!(
-                                                            logger,
-                                                            Facility::Supervisor,
-                                                            &format!(
-                                                                "Worker {} sync after spawn failed: {}",
-                                                                iface, e
-                                                            )
-                                                        );
-                                                    }
-                                                }
-                                            }
+                                            sync_interface_workers(
+                                                &info.interface,
+                                                &rules,
+                                                &coordinator,
+                                                &wm,
+                                                &logger,
+                                                "spawn",
+                                            )
+                                            .await;
                                             log_info!(
                                                 logger,
                                                 Facility::Supervisor,
@@ -2412,10 +2464,7 @@ pub async fn run(
             // Recovers from any missed broadcasts due to transient failures
             // Rules are filtered per-interface so each worker only receives rules for its interface
             _ = periodic_sync_interval.tick() => {
-                let rules_snapshot: Vec<ForwardingRule> = {
-                    let rules = master_rules.lock().unwrap();
-                    rules.values().cloned().collect()
-                };
+                let rules_snapshot = full_rule_set(&master_rules, &protocol_coordinator);
 
                 if !rules_snapshot.is_empty() {
                     log_info!(
@@ -2507,43 +2556,11 @@ pub async fn run(
                     // Now we check only rules_dirty() to ensure rules are synced on the
                     // next tick even if no new events are processed.
                     if coordinator.rules_dirty() {
-                        // Compile rules from MRIB (merges static + protocol-learned)
-                        let protocol_rules = coordinator.compile_rules();
-
-                        log_debug!(
-                            supervisor_logger,
-                            Facility::Supervisor,
-                            &format!(
-                                "Compiling rules: {} protocol rules from MRIB",
-                                protocol_rules.len()
-                            )
-                        );
-
-                        // Merge with static rules from master_rules
-                        let mut all_rules: Vec<ForwardingRule> = {
-                            let rules = master_rules.lock().unwrap();
-                            rules.values().cloned().collect()
-                        };
-
-                        // Add protocol-learned rules (avoid duplicates by rule_id)
-                        let static_rule_ids: std::collections::HashSet<_> =
-                            all_rules.iter().map(|r| r.rule_id.clone()).collect();
-                        for rule in protocol_rules {
-                            if !static_rule_ids.contains(&rule.rule_id) {
-                                log_debug!(
-                                    supervisor_logger,
-                                    Facility::Supervisor,
-                                    &format!(
-                                        "Adding protocol rule: input={}, group={}, outputs={:?}",
-                                        rule.input_interface, rule.input_group, rule.outputs
-                                    )
-                                );
-                                all_rules.push(rule);
-                            }
-                        }
-
-                        // Drop the lock before the async call
+                        // Drop the lock: full_rule_set takes it again
                         drop(coordinator_guard);
+
+                        // Static rules with protocol outputs, and protocol-learned rules
+                        let all_rules = full_rule_set(&master_rules, &protocol_coordinator);
 
                         // Ensure workers exist for all interfaces with rules
                         let interfaces_needing_workers: Vec<String> =
@@ -2561,8 +2578,8 @@ pub async fn run(
                         };
 
                         // Spawn workers in background tasks to avoid blocking the select loop.
-                        // The dirty flag will remain set, so rules will be synced on the next
-                        // tick once workers are ready.
+                        // Each task sends the full rule set to its workers once they run:
+                        // the sync below reaches only the workers that run now.
                         if !interfaces_to_spawn.is_empty() {
                             log_info!(
                                 supervisor_logger,
@@ -2584,6 +2601,8 @@ pub async fn run(
                             for (iface, core_ids, fanout_group_id) in spawn_plans {
                                 let wm = Arc::clone(&worker_manager);
                                 let logger_clone = supervisor_logger.clone();
+                                let rules = Arc::clone(&master_rules);
+                                let coordinator = Arc::clone(&protocol_coordinator);
                                 tokio::spawn(async move {
                                     let pin_cpu = wm.lock().unwrap().pins_cpu(&iface);
                                     for core_id in core_ids {
@@ -2609,6 +2628,9 @@ pub async fn run(
                                             }
                                         }
                                     }
+                                    sync_interface_workers(
+                                        &iface, &rules, &coordinator, &wm, &logger_clone, "spawn",
+                                    ).await;
                                 });
                             }
                         }
@@ -3570,5 +3592,127 @@ mod tests {
         )));
         assert!(sync_rules_to_workers(&[], &manager, &logger).await);
         assert!(!sync_rules_to_workers(&[sync_test_rule("r")], &manager, &logger).await);
+    }
+
+    /// A static rule on `input` for 239.1.1.1:5000 with one output on `output`.
+    fn static_rule(rule_id: &str, input: &str, output: &str) -> ForwardingRule {
+        ForwardingRule {
+            rule_id: rule_id.to_string(),
+            input_interface: input.to_string(),
+            input_group: "239.1.1.1".parse().unwrap(),
+            outputs: vec![crate::OutputDestination {
+                group: "239.1.1.1".parse().unwrap(),
+                port: 5000,
+                interface: output.into(),
+                ttl: None,
+                source_ip: None,
+                dst_mac: None,
+            }],
+            ..sync_test_rule(rule_id)
+        }
+    }
+
+    /// A coordinator whose MRIB has a (*,G) route for 239.1.1.1 from eth0 to
+    /// eth2, and IGMP members of 239.1.1.1 on eth4.
+    fn coordinator_with_protocol_state() -> Mutex<Option<ProtocolCoordinator>> {
+        let mut state = ProtocolState::new(create_test_logger());
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let mut star_g = crate::mroute::StarGRoute::new(group, "10.0.0.9".parse().unwrap());
+        star_g.upstream_interface = Some("eth0".to_string());
+        star_g.add_downstream("eth2");
+        state.mrib.add_star_g_route(star_g);
+        state.mrib.add_igmp_membership(
+            "eth4",
+            group,
+            crate::mroute::IgmpMembership {
+                group,
+                expires_at: Instant::now() + Duration::from_secs(260),
+                last_reporter: None,
+            },
+        );
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let (timer_tx, _timer_rx) = mpsc::channel(8);
+        Mutex::new(Some(ProtocolCoordinator::new(
+            state, event_rx, event_tx, timer_tx,
+        )))
+    }
+
+    fn outputs_of<'a>(rules: &'a [ForwardingRule], input: &str) -> Vec<&'a str> {
+        let rule = rules
+            .iter()
+            .find(|r| r.input_interface == input)
+            .unwrap_or_else(|| panic!("no rule for input {input}: {rules:?}"));
+        let mut outputs: Vec<&str> = rule.outputs.iter().map(|o| &*o.interface).collect();
+        outputs.sort_unstable();
+        outputs
+    }
+
+    /// The set a periodic sync or a restarted worker gets holds the
+    /// protocol-learned rule, and the static rule with the interfaces that
+    /// IGMP and PIM add to it.
+    ///
+    /// Before, these syncs sent only `master_rules`: the (*,G) rule on eth0
+    /// was gone from the worker, and eth2 and eth4 were never outputs of the
+    /// static rule, as no static rule was in the MRIB.
+    #[test]
+    fn full_rule_set_keeps_protocol_rules_and_merges_static_rules() {
+        let master_rules = Mutex::new(HashMap::from([(
+            "s".to_string(),
+            static_rule("s", "eth1", "eth3"),
+        )]));
+        let coordinator = coordinator_with_protocol_state();
+
+        let rules = full_rule_set(&master_rules, &coordinator);
+
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(outputs_of(&rules, "eth0"), ["eth2", "eth4"]);
+        assert_eq!(outputs_of(&rules, "eth1"), ["eth2", "eth3", "eth4"]);
+        let mrib = &coordinator.lock().unwrap();
+        assert!(mrib
+            .as_ref()
+            .unwrap()
+            .state
+            .mrib
+            .static_rules
+            .contains_key("s"));
+    }
+
+    /// After `config load --replace`, the supervisor starts workers for and
+    /// syncs the full rule set: the new static rule merged, the old one gone,
+    /// and the protocol-learned rule kept.
+    #[test]
+    fn config_load_syncs_the_full_rule_set() {
+        let master_rules = Mutex::new(HashMap::from([(
+            "old".to_string(),
+            static_rule("old", "eth1", "eth3"),
+        )]));
+        let coordinator = coordinator_with_protocol_state();
+        full_rule_set(&master_rules, &coordinator);
+
+        let config = Config::from_forwarding_rules(&[static_rule("new", "eth5", "eth6")]);
+        let (response, action) = handle_supervisor_command(
+            crate::SupervisorCommand::LoadConfig {
+                config,
+                replace: true,
+            },
+            &master_rules,
+            &Mutex::new(HashMap::new()),
+            &std::sync::atomic::AtomicU8::new(0),
+            &RwLock::new(HashMap::new()),
+            &Mutex::new(HashMap::new()),
+            None,
+            None,
+        );
+        assert!(
+            matches!(response, crate::Response::Success(_)),
+            "{response:?}"
+        );
+        assert_eq!(action, CommandAction::EnsureWorkersAndSyncAll);
+
+        let rules = full_rule_set(&master_rules, &coordinator);
+
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(outputs_of(&rules, "eth0"), ["eth2", "eth4"]);
+        assert_eq!(outputs_of(&rules, "eth5"), ["eth2", "eth4", "eth6"]);
     }
 }

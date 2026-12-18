@@ -28,6 +28,10 @@ pub enum CommandAction {
         is_pinned: bool,
         command: RelayCommand,
     },
+    /// Start workers for each input interface of the full rule set (static
+    /// and protocol-learned rules), then send each worker its part of that
+    /// set as `SyncRules`
+    EnsureWorkersAndSyncAll,
     /// Add an MSDP peer
     AddMsdpPeer {
         address: Ipv4Addr,
@@ -752,14 +756,14 @@ pub fn handle_supervisor_command(
                 for rule in new_rules {
                     rules.insert(rule.rule_id.clone(), rule);
                 }
-                let rules_for_sync: Vec<crate::ForwardingRule> = rules.values().cloned().collect();
+                let rule_count = rules.len();
                 drop(rules);
                 (
                     Response::Success(format!(
                         "Configuration loaded ({} rules, replaced existing)",
-                        rules_for_sync.len()
+                        rule_count
                     )),
-                    CommandAction::BroadcastToDataPlane(RelayCommand::SyncRules(rules_for_sync)),
+                    CommandAction::EnsureWorkersAndSyncAll,
                 )
             } else {
                 // Merge: add new rules that don't conflict
@@ -780,14 +784,13 @@ pub fn handle_supervisor_command(
                         added += 1;
                     }
                 }
-                let rules_for_sync: Vec<crate::ForwardingRule> = rules.values().cloned().collect();
                 drop(rules);
                 (
                     Response::Success(format!(
                         "Configuration merged ({} rules added, {} skipped as duplicates)",
                         added, skipped
                     )),
-                    CommandAction::BroadcastToDataPlane(RelayCommand::SyncRules(rules_for_sync)),
+                    CommandAction::EnsureWorkersAndSyncAll,
                 )
             }
         }

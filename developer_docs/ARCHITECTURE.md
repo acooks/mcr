@@ -205,7 +205,7 @@ The supervisor does not wait for a worker to apply `AddRule` or `RemoveRule`. Th
 
 `SyncRules` replaces all the rules of a worker. The worker answers with its rule count and a hash of the rules. The supervisor waits a maximum of 5 s for the answer. It sends `SyncRules` when a worker starts, when a configuration loads, and after a protocol event (see section 6). It also sends `SyncRules` to every worker each 300 s (`MCR_PERIODIC_SYNC_SECS`).
 
-**Drift detection:** The supervisor and each worker log a hash of their rules when the rules change (`Ruleset updated: hash=...`). The worker logs it at debug level. An operator compares the hashes to find a worker with old rules. The supervisor hashes all rules in `master_rules`. A worker hashes only its own rules, without Encap rules. Thus the hashes match only when all rules have one input interface and there are no Encap or protocol-learned rules.
+**Drift detection:** The supervisor and each worker log a hash of their rules when the rules change (`Ruleset updated: hash=...`). The worker logs it at debug level. An operator compares the hashes to find a worker with old rules. The supervisor hashes all rules in `master_rules`. A worker hashes only its own rules, without Encap rules. Thus the hashes match only when all rules have one input interface, there are no Encap rules, and there are no protocol-learned rules or outputs.
 
 ## 6. Protocol Subsystem
 
@@ -213,7 +213,7 @@ MCR can learn routes from IGMP, PIM-SM and MSDP, in addition to its static rules
 
 - **State machines in the supervisor:** The protocol state is in one process. The workers hold only rules.
 - **Sockets:** The supervisor sends IGMP on a raw IP socket (protocol 2) and receives it on an `AF_PACKET` socket. PIM uses a raw IP socket (protocol 103). MSDP uses TCP port 639.
-- **Multicast RIB:** `MulticastRib` (`src/mroute.rs`) holds the PIM routes and the IGMP membership. It compiles them into rules.
+- **Multicast RIB:** `MulticastRib` (`src/mroute.rs`) holds the PIM routes, the IGMP membership and a copy of the static rules. It compiles them into rules.
 - **Timing:** The supervisor processes protocol events each 100 ms. After a change, it compiles the rules again and sends `SyncRules` to the workers.
 
 ```mermaid
@@ -222,15 +222,14 @@ flowchart LR
     IGMP["IGMP querier"] -- "group members" --> RIB["MulticastRib"]
     PIM["PIM-SM"] -- "(*,G) and (S,G) routes" --> RIB
     MSDP["MSDP"] -- "SA for a group with members" --> RIB
-    RIB -- "rules" --> MERGE["Static and protocol rules"]
-    MR --> MERGE
-    MERGE -- "SyncRules after a protocol event" --> W["Workers"]
-    MR -- "AddRule, RemoveRule, other SyncRules" --> W
+    MR -- "copy of static rules" --> RIB
+    RIB -- "full_rule_set" --> W["Workers"]
+    MR -- "AddRule, RemoveRule" --> W
 ```
 
 A PIM route makes a rule only when it has an upstream interface and one or more outputs. The upstream interface is the input of the rule. The outputs are the downstream interfaces of the route and the interfaces with IGMP members of the group. IGMP membership without a PIM route makes no rule. An (S,G) route from an MSDP SA has no upstream interface, so it makes no rule.
 
-Static rules and protocol-learned rules stay separate. After a protocol event, the supervisor sends each worker the static rules and the protocol-learned rules. It omits a protocol-learned rule that has the ID of a static rule. All other `SyncRules` commands contain only `master_rules`. Such a command removes the protocol-learned rules from a worker until the next protocol event.
+Static rules and protocol-learned rules stay separate rules. `full_rule_set` (`src/supervisor/mod.rs`) copies `master_rules` into the MRIB and compiles the MRIB. The result has each static rule with the IGMP interfaces and the (\*,G) downstream interfaces of its group added to its outputs (not for Encap and Decap rules), and the protocol-learned rules. Each `SyncRules` that replaces the rules of a worker uses this set: the sync after a protocol event, the periodic sync, the sync after `config load`, and the sync to a worker that starts or restarts. The only exception is the first sync at startup, which runs before the protocol subsystem exists. `AddRule` for a new static rule also carries the added outputs.
 
 ## 7. Statistics, Logging and Monitoring
 

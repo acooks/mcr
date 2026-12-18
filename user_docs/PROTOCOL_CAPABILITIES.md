@@ -12,7 +12,7 @@ The supervisor runs the three protocols. They use IPv4 only. For static rules an
 | PIM-SM | Hello, DR election, static RP, (\*,G) Join for local IGMP members, rules from received Joins | Register send, Register-Stop, Join propagation, Prune send, (S,G) Join send, Assert, BSR, SPT switchover |
 | MSDP | TCP sessions, keepalive, SA send, SA cache, SA flood | Effect on rules, peer-RPF check, mesh groups, periodic SA |
 
-IGMP membership alone does not make a rule. A rule comes from a PIM route or from a static rule.
+IGMP membership alone does not make a rule. A rule comes from a PIM route or from a static rule. An interface with IGMP members can become an output of such a rule.
 
 PIM-SM works for these router roles:
 
@@ -47,11 +47,16 @@ If the input interface has no worker, the supervisor starts one.
 
 ### Static Rules and Protocol-Learned Rules
 
-Static rules and protocol-learned rules are different rules. MCR does not add protocol-learned outputs to a static rule.
+Static rules and protocol-learned rules are different rules. MCR adds protocol-learned outputs to a static rule for group G:
+
+- Each interface with IGMP members of G.
+- Each downstream interface of the PIM (\*,G) route.
+
+MCR does not add the input interface of the rule as an output. It does not add outputs to an Encap or Decap rule, because the outputs of these rules are tunnel endpoints. `mcrctl list` shows the static rule as you configured it, without the added outputs.
 
 A worker uses one rule for each packet. On one input interface, a static rule for the group and port of the packet has priority over a protocol-learned rule for the group.
 
-When static rules exist, the periodic rule sync (each 300 s) sends only static rules to the workers. `mcrctl config load` and a worker restart do the same. The protocol-learned rules come back at the next protocol event, for example the next PIM Hello.
+Each full rule sync sends the same rule set: the static rules with the added outputs, and the protocol-learned rules. These syncs are the sync after a protocol event, the periodic sync (each 300 s), the sync after `mcrctl config load`, and the sync to a worker that starts or restarts. `mcrctl add` sends the new static rule with the added outputs.
 
 ### Commands That Show State
 
@@ -67,7 +72,7 @@ When static rules exist, the periodic rule sync (each 300 s) sends only static r
 | `mcrctl msdp sa-cache` | SA cache: source, group, origin RP, peer, age, seconds to expiry |
 | `mcrctl subscribe` | A stream of events. `--events` selects from `igmp`, `pim-neighbor`, `pim-route`, `msdp`. |
 
-`mcrctl mroute` does not show static rules. An entry can stay in `mcrctl mroute` after its rule is removed.
+`mcrctl mroute` shows static rules with the entry type `Static` and their configured outputs. A PIM entry can stay in `mcrctl mroute` after its rule is removed.
 
 ## IGMP
 
@@ -179,12 +184,11 @@ On such an interface MCR tracks membership with the default timers and does not 
 
 ### IGMP and Rules
 
-IGMP membership has an effect on rules only together with PIM:
+IGMP membership has an effect on rules only together with PIM or a static rule:
 
 - A new membership makes a (\*,G) route when PIM is on and a static RP exists for the group. See [PIM-SM](#pim-sm).
 - An interface with members of G is an output of each protocol-learned rule for G.
-
-MCR does not add an interface with IGMP members to the outputs of a static rule.
+- An interface with members of G is an output of each static rule for G, except Encap and Decap rules. See [Static Rules and Protocol-Learned Rules](#static-rules-and-protocol-learned-rules).
 
 ## PIM-SM
 
