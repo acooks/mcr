@@ -427,8 +427,12 @@ pub struct StarGState {
     pub rp: Ipv4Addr,
     /// Upstream interface (toward RP)
     pub upstream_interface: Option<String>,
-    /// Downstream interfaces with Join state
+    /// Downstream interfaces: those a received PIM Join holds, and those
+    /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
+    /// The downstream interfaces that a received PIM Join holds. An IGMP
+    /// membership end does not remove these.
+    pub pim_joined: HashSet<String>,
     /// When this entry was created
     pub created_at: Instant,
     /// When this entry expires
@@ -443,6 +447,7 @@ impl StarGState {
             rp,
             upstream_interface: None,
             downstream_interfaces: HashSet::new(),
+            pim_joined: HashSet::new(),
             created_at: Instant::now(),
             expires_at: None,
         }
@@ -474,8 +479,12 @@ pub struct SGState {
     pub group: Ipv4Addr,
     /// Upstream interface (toward source)
     pub upstream_interface: Option<String>,
-    /// Downstream interfaces with Join state
+    /// Downstream interfaces: those a received PIM Join holds, and those
+    /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
+    /// The downstream interfaces that a received PIM Join holds. An IGMP
+    /// membership end does not remove these.
+    pub pim_joined: HashSet<String>,
     /// Whether SPT bit is set
     pub spt_bit: bool,
     /// When this entry was created
@@ -492,6 +501,7 @@ impl SGState {
             group,
             upstream_interface: None,
             downstream_interfaces: HashSet::new(),
+            pim_joined: HashSet::new(),
             spt_bit: false,
             created_at: Instant::now(),
             expires_at: None,
@@ -627,6 +637,7 @@ impl PimState {
                             .entry(*group)
                             .or_insert_with(|| StarGState::new(*group, rp));
                         state.add_downstream(interface, holdtime);
+                        state.pim_joined.insert(interface.to_string());
 
                         timers.push(TimerRequest {
                             timer_type: TimerType::PimStarGExpiry { group: *group },
@@ -642,6 +653,7 @@ impl PimState {
                         .entry((*src, *group))
                         .or_insert_with(|| SGState::new(*src, *group));
                     state.add_downstream(interface, holdtime);
+                    state.pim_joined.insert(interface.to_string());
 
                     timers.push(TimerRequest {
                         timer_type: TimerType::PimSGExpiry {
@@ -662,12 +674,14 @@ impl PimState {
                     // (*,G) Prune
                     if let Some(state) = self.star_g.get_mut(group) {
                         state.remove_downstream(interface);
+                        state.pim_joined.remove(interface);
                     }
                 }
                 Some(src) => {
                     // (S,G) Prune
                     if let Some(state) = self.sg.get_mut(&(*src, *group)) {
                         state.remove_downstream(interface);
+                        state.pim_joined.remove(interface);
                     }
                 }
             }

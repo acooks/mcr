@@ -190,7 +190,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 - An interface with members of G is an output of each protocol-learned rule for G.
 - An interface with members of G is an output of each static rule for G, except Encap and Decap rules. See [Static Rules and Protocol-Learned Rules](#static-rules-and-protocol-learned-rules).
 - When the group expires on an interface (after a leave, or at the end of the Group Membership Interval), the interface stops being an output of the (\*,G) and (S,G) routes for G. MCR removes a (\*,G) route that has no output left. It does not send a Prune. An (S,G) route stays. MCR sends the changed rules to the workers.
-- PIM state does not record if an interface is an output because of IGMP or because of a PIM Join. If a PIM neighbor on the same interface also joined G, the interface is an output again at its next Join.
+- An interface that a received PIM Join also holds stays an output when its IGMP membership ends. A (\*,G) Join holds the interface in each (S,G) route for G too.
 
 ## PIM-SM
 
@@ -274,7 +274,7 @@ MCR sends the Join to 224.0.0.13 on the upstream interface with a Holdtime of 21
 
 A Join that MCR receives adds the receiving interface to the downstream interfaces of the route. MCR ignores a (\*,G) Join for a group that has no static RP. A route that gets no Join for the Holdtime in the last Join loses its rule.
 
-A Prune removes the receiving interface from the PIM state. The rule changes when the Prune removes the last downstream interface, or at the next Join for the group.
+A Prune removes the receiving interface from the PIM state. If the interface has IGMP members of G, the Prune ends only the Join, and the interface stays a downstream interface. The rule changes when the Prune removes the last downstream interface, or at the next Join for the group.
 
 MCR does not examine the upstream neighbor address in a Join/Prune that it receives.
 

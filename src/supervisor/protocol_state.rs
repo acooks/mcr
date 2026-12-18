@@ -1090,12 +1090,38 @@ impl ProtocolState {
                                 let prune_targets: Vec<_> =
                                     jp.prunes.iter().map(|(src, grp)| (*src, *grp)).collect();
 
+                                // A Prune ends the Join, but an interface with IGMP
+                                // members of the group stays a downstream.
+                                let (igmp_held, prunes): (Vec<_>, Vec<_>) =
+                                    jp.prunes.iter().copied().partition(|(_, group)| {
+                                        self.mrib
+                                            .get_igmp_interfaces_for_group(*group)
+                                            .contains(&reported_interface)
+                                    });
+                                for (source, group) in igmp_held {
+                                    let joined = match source {
+                                        None => self
+                                            .pim_state
+                                            .star_g
+                                            .get_mut(&group)
+                                            .map(|s| &mut s.pim_joined),
+                                        Some(src) => self
+                                            .pim_state
+                                            .sg
+                                            .get_mut(&(src, group))
+                                            .map(|s| &mut s.pim_joined),
+                                    };
+                                    if let Some(joined) = joined {
+                                        joined.remove(&reported_interface);
+                                    }
+                                }
+
                                 // Process joins and prunes, get timers
                                 let timers = self.pim_state.process_join_prune(
                                     &reported_interface,
                                     jp.upstream,
                                     &jp.joins,
-                                    &jp.prunes,
+                                    &prunes,
                                     Duration::from_secs(jp.holdtime_secs as u64),
                                 );
                                 result.add_timers(timers);
@@ -1391,6 +1417,7 @@ impl ProtocolState {
                         group,
                         upstream_interface: Some(interface.clone()), // Source is directly connected
                         downstream_interfaces: inherited_downstream.clone(),
+                        pim_joined: std::collections::HashSet::new(),
                         spt_bit: true, // We're on the SPT since source is direct
                         created_at: now,
                         expires_at: Some(now + Duration::from_secs(210)), // PIM holdtime
@@ -2105,9 +2132,8 @@ impl ProtocolState {
     /// and sends a Join at once. An (S,G) route stays, because a source makes
     /// it, not a receiver.
     ///
-    /// The PIM state does not record why an interface is a downstream. If a
-    /// PIM neighbor on the same interface also joined the group, its next
-    /// Join adds the interface again.
+    /// An interface that a received PIM Join also holds (`pim_joined`) stays
+    /// a downstream. A (*,G) Join holds the interface in each (S,G) of G too.
     fn end_igmp_membership(
         &mut self,
         interface: &str,
@@ -2126,14 +2152,26 @@ impl ProtocolState {
             timestamp: unix_timestamp(),
         });
 
+        // A (*,G) Join on the interface also holds it in each (S,G) of G.
+        let star_g_joined = self
+            .pim_state
+            .star_g
+            .get(&group)
+            .is_some_and(|s| s.pim_joined.contains(interface));
+        let sg_joined = |sg: &crate::protocols::pim::SGState| {
+            star_g_joined || sg.pim_joined.contains(interface)
+        };
+
         if let Some(star_g) = self.pim_state.star_g.get_mut(&group) {
-            star_g.remove_downstream(interface);
+            if !star_g_joined {
+                star_g.remove_downstream(interface);
+            }
             if !star_g.has_downstream() {
                 self.pim_state.star_g.remove(&group);
             }
         }
         for sg in self.pim_state.sg.values_mut() {
-            if sg.group == group {
+            if sg.group == group && !sg_joined(sg) {
                 sg.remove_downstream(interface);
             }
         }
@@ -2141,7 +2179,7 @@ impl ProtocolState {
         // The MRIB copies are changed, not made again from the PIM state, so
         // that a route the MRIB no longer has does not come back.
         if let Some(route) = self.mrib.get_star_g_route(group) {
-            if route.downstream_interfaces.contains(interface) {
+            if route.downstream_interfaces.contains(interface) && !star_g_joined {
                 let mut route = route.clone();
                 route.remove_downstream(interface);
                 if route.has_downstream() {
@@ -2159,7 +2197,16 @@ impl ProtocolState {
             }
         }
         for route in self.mrib.sg_routes.values() {
-            if route.group == group && route.downstream_interfaces.contains(interface) {
+            let joined = self
+                .pim_state
+                .sg
+                .get(&(route.source, group))
+                .is_some_and(&sg_joined);
+            if route.group == group
+                && route.downstream_interfaces.contains(interface)
+                && !star_g_joined
+                && !joined
+            {
                 let mut route = route.clone();
                 route.remove_downstream(interface);
                 result.add_action(MribAction::AddSgRoute(route));
@@ -4096,6 +4143,7 @@ mod tests {
                 rp,
                 upstream_interface: Some("eth0".to_string()),
                 downstream_interfaces: std::collections::HashSet::new(), // Empty downstream
+                pim_joined: std::collections::HashSet::new(),
                 created_at: Instant::now(),
                 expires_at: Some(Instant::now() + Duration::from_secs(180)),
             },
@@ -4491,5 +4539,76 @@ mod tests {
         assert_eq!(compiled_outputs(&state, "eth3"), None);
         assert!(state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
         assert!(state.mrib.get_sg_route(source, LEAVE_GROUP).is_some());
+    }
+
+    /// A (*,G) Join or Prune for LEAVE_GROUP from a PIM neighbor on
+    /// `interface`, through the PIM packet path.
+    fn star_g_join_prune(state: &mut ProtocolState, interface: &str, join: bool) {
+        use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
+        use crate::protocols::PacketBuilder;
+        let mut builder = PimJoinPruneBuilder::new(Ipv4Addr::new(10, 0, 1, 1), 210);
+        builder.add_group(JoinPruneGroup {
+            group: LEAVE_GROUP,
+            joins: if join { vec![None] } else { vec![] },
+            prunes: if join { vec![] } else { vec![None] },
+            rp: Some(Ipv4Addr::new(192, 0, 2, 100)),
+        });
+        state.process_event(ProtocolEvent::Pim(PimEvent::PacketReceived {
+            interface: interface.to_string(),
+            src_ip: Ipv4Addr::new(10, 0, 1, 2),
+            msg_type: 3,
+            payload: builder.build()[4..].to_vec(),
+        }));
+    }
+
+    /// On an interface with IGMP members and a downstream PIM neighbor that
+    /// sent a (*,G) Join, the end of the IGMP membership keeps the output,
+    /// for the (*,G) route and for an (S,G) route of the group.
+    #[test]
+    fn igmp_membership_end_keeps_an_interface_a_pim_join_holds() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth1", true);
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        let mut sg = crate::protocols::pim::SGState::new(source, LEAVE_GROUP);
+        sg.upstream_interface = Some("eth3".to_string());
+        sg.downstream_interfaces = state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .clone();
+        state.apply_mrib_actions(vec![MribAction::AddSgRoute(crate::mroute::SGRoute::from(
+            &sg,
+        ))]);
+        state.pim_state.sg.insert((source, LEAVE_GROUP), sg);
+
+        group_timer_expires(&mut state, "eth1");
+        group_timer_expires(&mut state, "eth2");
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string()])
+        );
+        assert_eq!(
+            compiled_outputs(&state, "eth3"),
+            Some(vec!["eth1".to_string()])
+        );
+        assert!(state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .contains("eth1"));
+    }
+
+    /// A Prune on an interface with IGMP members ends the Join but keeps
+    /// the output. A later IGMP membership end then removes it.
+    #[test]
+    fn a_prune_keeps_an_interface_with_igmp_members() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth1", true);
+        star_g_join_prune(&mut state, "eth1", false);
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(star_g.downstream_interfaces.contains("eth1"));
+        assert!(!star_g.pim_joined.contains("eth1"));
+
+        group_timer_expires(&mut state, "eth1");
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth2".to_string()])
+        );
     }
 }
