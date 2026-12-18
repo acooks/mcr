@@ -46,24 +46,13 @@ impl Stats {
     pub fn from_log_content(content: &str) -> Result<Self> {
         let mut stats = Stats::default();
 
-        // Look for FINAL ingress stats first (most accurate)
+        // A worker writes its totals only in the FINAL lines, when it
+        // stops. A counter without its line stays 0.
         if let Some(ingress) = Self::parse_ingress_final(content) {
             stats.ingress = ingress;
-        } else {
-            // Fall back to last periodic ingress stat
-            if let Some(ingress) = Self::parse_ingress_last(content) {
-                stats.ingress = ingress;
-            }
         }
-
-        // Look for FINAL egress stats first (most accurate)
         if let Some(egress) = Self::parse_egress_final(content) {
             stats.egress = egress;
-        } else {
-            // Fall back to last periodic egress stat
-            if let Some(egress) = Self::parse_egress_last(content) {
-                stats.egress = egress;
-            }
         }
 
         Ok(stats)
@@ -96,13 +85,6 @@ impl Stats {
         )
     }
 
-    fn parse_ingress_last(content: &str) -> Option<IngressStats> {
-        Self::parse_ingress(
-            content,
-            r"\[STATS:Ingress\] total: recv=(\d+) matched=(\d+) egr_sent=(\d+) filtered=(\d+) no_match=(\d+) oversize=(\d+)(?:\s+default_dropped=(\d+))?",
-        )
-    }
-
     fn parse_egress(content: &str, pattern: &str) -> Option<EgressStats> {
         let re = Regex::new(pattern).ok()?;
         content
@@ -122,13 +104,6 @@ impl Stats {
         Self::parse_egress(
             content,
             r"\[STATS:Egress FINAL\] total: sent=(\d+) submitted=(\d+) ch_recv=(\d+) errors=(\d+) bytes=(\d+)",
-        )
-    }
-
-    fn parse_egress_last(content: &str) -> Option<EgressStats> {
-        Self::parse_egress(
-            content,
-            r"\[STATS:Egress\] total: sent=(\d+) submitted=(\d+) ch_recv=(\d+) errors=(\d+) bytes=(\d+)",
         )
     }
 }
@@ -153,9 +128,9 @@ mod tests {
         assert_eq!(stats.ingress.egr_sent, 200);
         assert_eq!(stats.ingress.default_dropped, 0); // not present in old format
 
-        // Egress uses last periodic stat
-        assert_eq!(stats.egress.sent, 100);
-        assert_eq!(stats.egress.ch_recv, 100);
+        // No FINAL egress line: the periodic line is not read
+        assert_eq!(stats.egress.sent, 0);
+        assert_eq!(stats.egress.ch_recv, 0);
     }
 
     #[test]
@@ -175,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_periodic_stats() {
+    fn periodic_lines_are_not_read() {
         let log = r#"
 [STATS:Ingress] total: recv=50 matched=50 egr_sent=50 filtered=0 no_match=0 oversize=0 | interval: +50 recv, +50 matched (50/50 pps)
 [STATS:Egress] total: sent=50 submitted=50 ch_recv=50 errors=0 bytes=70000 | interval: +50 pkts (50 pps)
@@ -183,8 +158,7 @@ mod tests {
 
         let stats = Stats::from_log_content(log).unwrap();
 
-        assert_eq!(stats.ingress.matched, 50);
-        assert_eq!(stats.ingress.default_dropped, 0);
-        assert_eq!(stats.egress.sent, 50);
+        assert_eq!(stats.ingress.matched, 0);
+        assert_eq!(stats.egress.sent, 0);
     }
 }

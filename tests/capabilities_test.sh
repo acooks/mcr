@@ -1,10 +1,12 @@
 #!/bin/bash
 # Test that mcrd works correctly with Linux capabilities instead of root
 #
-# This test verifies the capability-based operation documented in REFERENCE.md:
+# This test verifies:
 # 1. mcrd can start without sudo when capabilities are set
-# 2. Workers spawn correctly
-# 3. Relay socket ownership is changed to nobody:nobody (CAP_CHOWN)
+# 2. The control socket answers a ping
+#
+# It starts no workers, because it adds no rules. The integration tests
+# test the workers.
 #
 # Prerequisites:
 #   - Build: just build-release
@@ -19,7 +21,6 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MCRD="$PROJECT_ROOT/target/release/mcrd"
 MCRCTL="$PROJECT_ROOT/target/release/mcrctl"
 CONTROL_SOCKET="/tmp/mcr_caps_test_$$.sock"
-RELAY_SOCKET="/tmp/mcr_relay_commands.sock"
 
 cleanup() {
     if [[ -n "${MCR_PID:-}" ]]; then
@@ -27,8 +28,6 @@ cleanup() {
         wait "$MCR_PID" 2>/dev/null || true
     fi
     rm -f "$CONTROL_SOCKET" 2>/dev/null || true
-    # Relay socket may be owned by nobody
-    sudo rm -f "$RELAY_SOCKET" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -61,8 +60,8 @@ echo "Binary: $MCRD"
 echo "Capabilities: $CAPS"
 echo ""
 
-# Clean up any stale sockets (may need sudo for nobody-owned relay socket)
-sudo rm -f "$CONTROL_SOCKET" "$RELAY_SOCKET" 2>/dev/null || true
+# Clean up a stale socket
+rm -f "$CONTROL_SOCKET" 2>/dev/null || true
 
 # Test 1: Start mcrd without sudo
 echo "Test 1: Starting mcrd without sudo..."
@@ -76,24 +75,9 @@ if ! ps -p "$MCR_PID" > /dev/null 2>&1; then
 fi
 echo "  PASS: mcrd running as $(ps -p $MCR_PID -o user= | tr -d ' ') (PID $MCR_PID)"
 
-# Test 2: Check relay socket ownership (CAP_CHOWN)
+# Test 2: Control socket responds
 echo ""
-echo "Test 2: Checking relay socket ownership..."
-if [[ ! -S "$RELAY_SOCKET" ]]; then
-    echo "FAILED: Relay socket not created"
-    exit 1
-fi
-
-SOCKET_OWNER=$(stat -c '%U' "$RELAY_SOCKET")
-if [[ "$SOCKET_OWNER" != "nobody" ]]; then
-    echo "FAILED: Relay socket owned by '$SOCKET_OWNER', expected 'nobody'"
-    exit 1
-fi
-echo "  PASS: Relay socket owned by nobody (CAP_CHOWN working)"
-
-# Test 3: Control socket responds
-echo ""
-echo "Test 3: Testing control socket..."
+echo "Test 2: Testing control socket..."
 PING=$("$MCRCTL" --socket-path "$CONTROL_SOCKET" ping 2>&1 || true)
 if ! echo "$PING" | grep -qi "pong"; then
     echo "FAILED: Ping failed: $PING"
