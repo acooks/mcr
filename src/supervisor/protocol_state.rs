@@ -25,7 +25,7 @@ use crate::{log_debug, log_info, log_warning, ForwardingRule};
 use super::actions::{MribAction, OutgoingPacket, ProtocolHandlerResult, ProtocolType};
 use super::socket_helpers;
 use super::{
-    get_interface_ipv4, lookup_rpf_interface, parse_group_prefix, parse_pim_join_prune,
+    get_interface_ipv4, lookup_rpf_route, parse_group_prefix, parse_pim_join_prune,
     EventSubscriptionManager,
 };
 
@@ -569,21 +569,24 @@ impl ProtocolState {
             let Some(rp) = self.pim_state.config.get_rp_for_group(group) else {
                 return;
             };
-            let upstream_interface = lookup_rpf_interface(rp);
-            if let Some(ref upstream) = upstream_interface {
+            let rpf = lookup_rpf_route(rp);
+            if let Some(ref upstream) = rpf {
                 let trigger = if passive { "IGMP (passive)" } else { "IGMP" };
                 log_info!(
                     self.logger,
                     Facility::Supervisor,
                     &format!(
                         "{} triggered (*,{}) route creation: RP={}, upstream={}",
-                        trigger, group, rp, upstream
+                        trigger, group, rp, upstream.interface
                     )
                 );
             }
 
             let mut star_g_state = crate::protocols::pim::StarGState::new(group, rp);
-            star_g_state.upstream_interface = upstream_interface;
+            if let Some(rpf) = rpf {
+                star_g_state.upstream_interface = Some(rpf.interface);
+                star_g_state.rpf_gateway = rpf.gateway;
+            }
             star_g_state
                 .downstream_interfaces
                 .insert(interface.to_string());
@@ -742,6 +745,9 @@ impl ProtocolState {
                                 source: crate::NeighborSource::PimHello,
                                 timestamp: unix_timestamp(),
                             });
+                            // The new neighbor can be the RPF neighbor of an
+                            // entry that has none yet.
+                            self.update_upstream_all(Instant::now(), &mut result);
                         }
 
                         if dr_changed {
@@ -891,8 +897,11 @@ impl ProtocolState {
                                                 self.pim_state.star_g.get_mut(group)
                                             {
                                                 if star_g_state.upstream_interface.is_none() {
+                                                    let rpf = lookup_rpf_route(star_g_state.rp);
+                                                    star_g_state.rpf_gateway =
+                                                        rpf.as_ref().and_then(|r| r.gateway);
                                                     star_g_state.upstream_interface =
-                                                        lookup_rpf_interface(star_g_state.rp);
+                                                        rpf.map(|r| r.interface);
                                                     if let Some(ref iface) =
                                                         star_g_state.upstream_interface
                                                     {
@@ -914,8 +923,11 @@ impl ProtocolState {
                                                 self.pim_state.sg.get_mut(&(*src, *group))
                                             {
                                                 if sg_state.upstream_interface.is_none() {
+                                                    let rpf = lookup_rpf_route(*src);
+                                                    sg_state.rpf_gateway =
+                                                        rpf.as_ref().and_then(|r| r.gateway);
                                                     sg_state.upstream_interface =
-                                                        lookup_rpf_interface(*src);
+                                                        rpf.map(|r| r.interface);
                                                     if let Some(ref iface) =
                                                         sg_state.upstream_interface
                                                     {
@@ -1156,6 +1168,7 @@ impl ProtocolState {
                         source,
                         group,
                         upstream_interface: Some(interface.clone()), // Source is directly connected
+                        rpf_gateway: None,
                         downstream_interfaces: inherited_downstream.clone(),
                         pim_joined: std::collections::HashMap::new(),
                         spt_bit: true, // We're on the SPT since source is direct
@@ -4503,7 +4516,8 @@ mod tests {
         assert_eq!(join.interface, upstream);
         assert_eq!(join.destination, ALL_PIM_ROUTERS);
         assert_eq!(join.source, Some(source));
-        // No PIM neighbors: the Join goes to the RP address.
+        // The RP is a PIM neighbor on the upstream link: the Join goes to
+        // the RP address.
         assert_eq!(
             join.data,
             PimJoinPruneBuilder::star_g_join(rp, group, rp).build()
@@ -4533,7 +4547,8 @@ mod tests {
 
     /// A report on an IGMP querier interface makes the (*,G) route towards
     /// the RP and sends the first Join upstream. The RP is 127.0.0.1, so the
-    /// RPF lookup finds `lo` on any host.
+    /// RPF lookup finds `lo`, with no gateway, on any host. The RP is a
+    /// PIM neighbor on `lo`.
     #[test]
     fn igmp_report_on_querier_makes_star_g_and_sends_join() {
         let mut state = create_test_state();
@@ -4544,6 +4559,11 @@ mod tests {
         let _ = state
             .pim_state
             .enable_interface("lo", pim_address, PimInterfaceConfig::default());
+        let _ = state
+            .pim_state
+            .get_interface_mut("lo")
+            .unwrap()
+            .received_hello(rp, Duration::from_secs(105), 1, 1, Instant::now());
         add_igmp_querier(&mut state, "eth1", Ipv4Addr::new(10, 0, 1, 1));
 
         let result = igmp_report(&mut state, "eth1", LEAVE_GROUP);
@@ -4596,6 +4616,12 @@ mod tests {
             let _ = state
                 .pim_state
                 .enable_interface("up0", up0, PimInterfaceConfig::default());
+            // The RP is on the up0 link and is a PIM neighbor there.
+            let _ = state
+                .pim_state
+                .get_interface_mut("up0")
+                .unwrap()
+                .received_hello(rp, Duration::from_secs(105), 1, 1, Instant::now());
             // rx1 is an IGMP querier; rx0 and rx2 have no IGMP state.
             add_igmp_querier(&mut state, "rx1", Ipv4Addr::new(10, 79, 2, 1));
 
@@ -4932,18 +4958,30 @@ mod tests {
     }
 
     /// Make the (*,G) (no `source`) or (S,G) entry for LEAVE_GROUP with
-    /// upstream interface `up0` and no downstream. A received Join keeps
-    /// the upstream interface; the RPF lookup reads the host's routes.
+    /// upstream interface `up0`, kernel route gateway UPSTREAM_NEIGHBOR,
+    /// and no downstream. A received Join keeps the upstream interface and
+    /// gateway; the RPF lookup reads the host's routes.
     fn with_upstream(state: &mut ProtocolState, source: Option<Ipv4Addr>) {
+        with_upstream_via(state, source, Some(UPSTREAM_NEIGHBOR));
+    }
+
+    /// As `with_upstream`, with the kernel route gateway `gateway`.
+    fn with_upstream_via(
+        state: &mut ProtocolState,
+        source: Option<Ipv4Addr>,
+        gateway: Option<Ipv4Addr>,
+    ) {
         match source {
             None => {
                 let mut star_g = StarGState::new(LEAVE_GROUP, TRANSIT_RP);
                 star_g.upstream_interface = Some("up0".to_string());
+                star_g.rpf_gateway = gateway;
                 state.pim_state.star_g.insert(LEAVE_GROUP, star_g);
             }
             Some(src) => {
                 let mut sg = crate::protocols::pim::SGState::new(src, LEAVE_GROUP);
                 sg.upstream_interface = Some("up0".to_string());
+                sg.rpf_gateway = gateway;
                 state.pim_state.sg.insert((src, LEAVE_GROUP), sg);
             }
         }
@@ -5197,23 +5235,74 @@ mod tests {
         assert!(state.pim_state.upstream_joins.is_empty());
     }
 
-    /// RFC 7761 §4.5.4, "RPF'(*,G) changes not due to an Assert": the RP
-    /// becomes a neighbor on the upstream interface, so it is the new
-    /// RPF'(*,G). At the next Join Timer the router sends a Prune to the
-    /// old neighbor and the Join to the RP.
+    /// RFC 7761 §4.1.6: RPF'(*,G) is "NBR( RPF_interface(RP(G)),
+    /// MRIB.next_hop( RP(G) ) )". The Join goes to the gateway of the kernel
+    /// route, not to another neighbor on the upstream link (here
+    /// UPSTREAM_NEIGHBOR, which has the lower address).
     #[test]
-    fn a_new_upstream_neighbor_gets_the_join() {
+    fn the_join_goes_to_the_kernel_gateway() {
+        let mut state = transit_state();
+        let gateway = Ipv4Addr::new(10, 77, 0, 9);
+        add_upstream_neighbor(&mut state, gateway);
+        with_upstream_via(&mut state, None, Some(gateway));
+
+        let result = receive_join_prune(&mut state, "dn0", None, true);
+        assert_eq!(result.packets, vec![upstream_message(None, true, gateway)]);
+    }
+
+    /// When the route to the RP has no gateway, the RP itself is RPF'(*,G)
+    /// if it is a PIM neighbor. If it is not, MCR sends no Join. When the RP
+    /// becomes a neighbor (its first Hello), MCR sends the Join.
+    #[test]
+    fn a_directly_connected_rp_gets_the_join_when_it_is_a_neighbor() {
+        let mut state = transit_state();
+        with_upstream_via(&mut state, None, None);
+
+        let result = receive_join_prune(&mut state, "dn0", None, true);
+        assert!(result.packets.is_empty());
+        assert!(state.pim_state.upstream_joins.is_empty());
+        assert!(state
+            .pim_state
+            .upstream_unresolved
+            .contains(&(None, LEAVE_GROUP)));
+
+        let result = state.handle_pim_event(crate::protocols::pim::PimEvent::PacketReceived {
+            interface: "up0".to_string(),
+            src_ip: TRANSIT_RP,
+            msg_type: 0,
+            payload: Vec::new(),
+        });
+        assert_eq!(
+            result.packets,
+            vec![upstream_message(None, true, TRANSIT_RP)]
+        );
+        assert!(sets_join_timer(&result, None));
+        assert!(state.pim_state.upstream_unresolved.is_empty());
+    }
+
+    /// RFC 7761 §4.5.4, "RPF'(*,G) changes not due to an Assert": the
+    /// gateway of the route to the RP changes. At the next Join Timer the
+    /// router sends a Prune to the old neighbor and the Join to the new
+    /// one.
+    #[test]
+    fn a_new_gateway_gets_the_join() {
         let mut state = transit_state();
         with_upstream(&mut state, None);
         receive_join_prune(&mut state, "dn0", None, true);
-        add_upstream_neighbor(&mut state, TRANSIT_RP);
+        let new_gateway = Ipv4Addr::new(10, 77, 0, 3);
+        state
+            .pim_state
+            .star_g
+            .get_mut(&LEAVE_GROUP)
+            .unwrap()
+            .rpf_gateway = Some(new_gateway);
 
         let result = transit_timer(&mut state, join_timer(None));
         assert_eq!(
             result.packets,
             vec![
                 upstream_message(None, false, UPSTREAM_NEIGHBOR),
-                upstream_message(None, true, TRANSIT_RP),
+                upstream_message(None, true, new_gateway),
             ]
         );
         assert!(sets_join_timer(&result, None));

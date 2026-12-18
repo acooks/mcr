@@ -695,20 +695,116 @@ fn get_interface_for_ip(ip: Ipv4Addr) -> Option<String> {
     None
 }
 
+/// The result of an RPF (Reverse Path Forwarding) lookup in the kernel
+/// routing table
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RpfRoute {
+    /// The interface towards the destination, RPF_interface (RFC 7761
+    /// §4.1.6)
+    pub interface: String,
+    /// The gateway of the route, MRIB.next_hop. None when the route has no
+    /// gateway: the destination is directly connected or local.
+    pub gateway: Option<Ipv4Addr>,
+}
+
 /// Perform RPF (Reverse Path Forwarding) lookup for a destination.
 ///
 /// Returns the interface that would be used to reach the destination,
-/// based on the kernel's routing table. This uses the UDP connect trick
-/// to query the kernel's route selection.
+/// based on the kernel's routing table, and the gateway of the route. The
+/// interface comes from the UDP connect trick; the gateway comes from an
+/// RTM_GETROUTE request (as `ip route get`).
 ///
 /// For PIM:
 /// - For (*,G) routes: lookup RPF towards the RP
 /// - For (S,G) routes: lookup RPF towards the source
-pub(super) fn lookup_rpf_interface(dest: Ipv4Addr) -> Option<String> {
+pub(super) fn lookup_rpf_route(dest: Ipv4Addr) -> Option<RpfRoute> {
     // Get the source IP the kernel would use to reach this destination
     let source_ip = get_source_addr_for_dest(dest)?;
     // Find which interface has this IP
-    get_interface_for_ip(source_ip)
+    let interface = get_interface_for_ip(source_ip)?;
+    Some(RpfRoute {
+        interface,
+        gateway: kernel_route_gateway(dest),
+    })
+}
+
+/// The gateway of the kernel route to `dest`, or None if the route has no
+/// gateway or the request fails. Sends one RTM_GETROUTE request on a
+/// NETLINK_ROUTE socket and reads the RTA_GATEWAY attribute of the answer.
+fn kernel_route_gateway(dest: Ipv4Addr) -> Option<Ipv4Addr> {
+    use nix::sys::socket::{
+        bind, recv, send, socket, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol,
+        SockType,
+    };
+    use std::os::fd::AsRawFd;
+
+    let fd = socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::SOCK_CLOEXEC,
+        SockProtocol::NetlinkRoute,
+    )
+    .ok()?;
+    bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 0)).ok()?;
+    send(fd.as_raw_fd(), &route_get_request(dest), MsgFlags::empty()).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = recv(fd.as_raw_fd(), &mut buf, MsgFlags::empty()).ok()?;
+    parse_route_gateway(&buf[..n])
+}
+
+/// An RTM_GETROUTE request for the IPv4 route to `dest`: nlmsghdr, rtmsg
+/// and one RTA_DST attribute, in host byte order.
+fn route_get_request(dest: Ipv4Addr) -> Vec<u8> {
+    const LEN: u32 = 16 + 12 + 8;
+    let mut req = Vec::with_capacity(LEN as usize);
+    req.extend_from_slice(&LEN.to_ne_bytes());
+    req.extend_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
+    req.extend_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    req.extend_from_slice(&1u32.to_ne_bytes()); // sequence number
+    req.extend_from_slice(&0u32.to_ne_bytes()); // port ID: the kernel
+                                                // rtmsg: family, dst_len, src_len, tos, table, protocol, scope, type, flags
+    req.extend_from_slice(&[libc::AF_INET as u8, 32, 0, 0, 0, 0, 0, 0]);
+    req.extend_from_slice(&0u32.to_ne_bytes());
+    req.extend_from_slice(&8u16.to_ne_bytes());
+    req.extend_from_slice(&libc::RTA_DST.to_ne_bytes());
+    req.extend_from_slice(&dest.octets());
+    req
+}
+
+/// The RTA_GATEWAY address in an RTM_NEWROUTE answer, or None for an
+/// answer without one, an error answer, or a malformed answer.
+fn parse_route_gateway(buf: &[u8]) -> Option<Ipv4Addr> {
+    const NLMSG_HDR: usize = 16;
+    const RTMSG: usize = 12;
+    let u16_at = |b: &[u8], i: usize| u16::from_ne_bytes([b[i], b[i + 1]]);
+    let mut offset = 0;
+    while offset + NLMSG_HDR <= buf.len() {
+        let len = u32::from_ne_bytes(buf[offset..offset + 4].try_into().ok()?) as usize;
+        if len < NLMSG_HDR || offset + len > buf.len() {
+            return None;
+        }
+        match u16_at(buf, offset + 4) {
+            libc::RTM_NEWROUTE => {
+                let msg = &buf[offset + NLMSG_HDR..offset + len];
+                let mut attr = RTMSG;
+                while attr + 4 <= msg.len() {
+                    let attr_len = u16_at(msg, attr) as usize;
+                    if attr_len < 4 || attr + attr_len > msg.len() {
+                        return None;
+                    }
+                    if u16_at(msg, attr + 2) == libc::RTA_GATEWAY && attr_len >= 8 {
+                        let a = &msg[attr + 4..attr + 8];
+                        return Some(Ipv4Addr::new(a[0], a[1], a[2], a[3]));
+                    }
+                    attr += (attr_len + 3) & !3;
+                }
+                return None;
+            }
+            t if t == libc::NLMSG_ERROR as u16 => return None,
+            _ => offset += (len + 3) & !3,
+        }
+    }
+    None
 }
 
 /// Parse a group prefix like "239.0.0.0/8" or "239.1.1.1" into a base address
@@ -3860,5 +3956,96 @@ mod tests {
         let mgr = manager.lock().unwrap();
         assert!(mgr.pending_spawns.contains_key(&(iface.to_string(), 0)));
         assert!(mgr.has_workers_for_interface(iface));
+    }
+
+    /// An RTM_NEWROUTE answer with the given attributes, in the format of
+    /// the kernel.
+    fn route_answer(attrs: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = vec![libc::AF_INET as u8, 32, 0, 0, 254, 0, 0, 1, 0, 0, 0, 0];
+        for (kind, data) in attrs {
+            body.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
+            body.extend_from_slice(&kind.to_ne_bytes());
+            body.extend_from_slice(data);
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+        }
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&((16 + body.len()) as u32).to_ne_bytes());
+        msg.extend_from_slice(&libc::RTM_NEWROUTE.to_ne_bytes());
+        msg.extend_from_slice(&[0; 10]);
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    /// The gateway is the RTA_GATEWAY attribute of the answer. An answer
+    /// without one (a directly connected destination), an error answer and
+    /// a short answer give None.
+    #[test]
+    fn a_route_answer_gives_its_gateway() {
+        use super::parse_route_gateway;
+        let table = 254u32.to_ne_bytes();
+        let oif = 3u32.to_ne_bytes();
+        let answer = route_answer(&[
+            (libc::RTA_TABLE, &table),
+            (libc::RTA_DST, &[10, 81, 0, 5]),
+            (libc::RTA_OIF, &oif),
+            (libc::RTA_GATEWAY, &[10, 80, 0, 254]),
+        ]);
+        assert_eq!(
+            parse_route_gateway(&answer),
+            Some(std::net::Ipv4Addr::new(10, 80, 0, 254))
+        );
+
+        let direct = route_answer(&[(libc::RTA_DST, &[10, 80, 0, 7]), (libc::RTA_OIF, &oif)]);
+        assert_eq!(parse_route_gateway(&direct), None);
+
+        let mut error = route_answer(&[]);
+        error[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+        assert_eq!(parse_route_gateway(&error), None);
+        assert_eq!(parse_route_gateway(&answer[..20]), None);
+    }
+
+    /// The RPF lookup gives the interface and the gateway of the kernel
+    /// route, as `ip route get` shows them. Needs CAP_NET_ADMIN and
+    /// CAP_SYS_ADMIN: `unshare -Urn <test binary> --ignored <name>`, or
+    /// root.
+    #[test]
+    #[ignore = "needs a network namespace: unshare -Urn <test binary> --ignored"]
+    fn the_rpf_lookup_gives_the_kernel_gateway() {
+        use super::{lookup_rpf_route, RpfRoute};
+        use std::net::Ipv4Addr;
+        std::thread::spawn(|| {
+            // A new network namespace for this thread only
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).expect("unshare");
+            for cmd in [
+                "ip link add rpf0 type dummy",
+                "ip addr add 10.80.0.1/24 dev rpf0",
+                "ip link set rpf0 up",
+                "ip route add 10.81.0.0/24 via 10.80.0.254",
+            ] {
+                let ok = std::process::Command::new("sh")
+                    .args(["-c", cmd])
+                    .status()
+                    .unwrap();
+                assert!(ok.success(), "{cmd}");
+            }
+            assert_eq!(
+                lookup_rpf_route(Ipv4Addr::new(10, 81, 0, 5)),
+                Some(RpfRoute {
+                    interface: "rpf0".to_string(),
+                    gateway: Some(Ipv4Addr::new(10, 80, 0, 254)),
+                })
+            );
+            assert_eq!(
+                lookup_rpf_route(Ipv4Addr::new(10, 80, 0, 7)),
+                Some(RpfRoute {
+                    interface: "rpf0".to_string(),
+                    gateway: None,
+                })
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

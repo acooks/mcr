@@ -12,8 +12,8 @@
 //! - JoinDesired becomes false: send a Prune and cancel the Join Timer. A
 //!   timer that fires for an entry that is not Joined does nothing.
 //! - RPF' changes: send a Prune to the old neighbor and a Join to the new
-//!   one. MCR finds this change when the entry changes or the Join Timer
-//!   expires.
+//!   one. MCR finds this change when the entry changes, when a new PIM
+//!   neighbor appears, or when the Join Timer expires.
 //!
 //! Not implemented: Join suppression and Prune override on a shared upstream
 //! LAN (t_joinsuppress, t_override), the GenID change and Assert events,
@@ -32,6 +32,17 @@ use crate::{log_debug, log_info};
 
 use super::actions::{OutgoingPacket, ProtocolHandlerResult, ProtocolType};
 use super::protocol_state::ProtocolState;
+
+/// RPF'(*,G) or RPF'(S,G), as `upstream_rpf` finds it
+enum UpstreamRpf {
+    /// The upstream interface and neighbor for the Join
+    Neighbor(UpstreamJoin),
+    /// RPF' is NULL, or PIM cannot send on the upstream interface
+    None,
+    /// The kernel route to `target` has no gateway, and `target` is not a
+    /// PIM neighbor on `interface`
+    NoNeighbor { interface: String, target: Ipv4Addr },
+}
 
 /// "(*,G)" or "(S,G)" with the addresses, for log text
 fn entry_name(source: Option<Ipv4Addr>, group: Ipv4Addr) -> String {
@@ -62,54 +73,59 @@ impl ProtocolState {
     }
 
     /// RPF'(*,G) or RPF'(S,G) (RFC 7761 §4.1.6): the interface and the
-    /// neighbor for the Join. None when there is no upstream neighbor:
+    /// neighbor for the Join, "NBR( RPF_interface(RP(G)), MRIB.next_hop(
+    /// RP(G) ) )" and "NBR( RPF_interface(S), MRIB.next_hop( S ) )".
     ///
+    /// The neighbor is the gateway of the kernel route to the RP or the
+    /// source. If the route has no gateway, the neighbor is the RP or the
+    /// source itself, if it is a PIM neighbor on the upstream interface.
+    ///
+    /// There is no upstream neighbor in these cases:
     /// - The entry has no upstream interface, or PIM is off on it.
     /// - (*,G) at the RP: "At the RP for G, MRIB.next_hop( RP(G)) returns
     ///   NULL."
     /// - (S,G) for a source on the subnet of the upstream interface: "If S
     ///   is directly adjacent, then MRIB.next_hop( S ) returns NULL."
-    fn upstream_rpf(&self, source: Option<Ipv4Addr>, group: Ipv4Addr) -> Option<UpstreamJoin> {
-        let (interface, target) = match source {
+    fn upstream_rpf(&self, source: Option<Ipv4Addr>, group: Ipv4Addr) -> UpstreamRpf {
+        let (interface, target, gateway) = match source {
             None => {
-                let star_g = self.pim_state.star_g.get(&group)?;
+                let Some(star_g) = self.pim_state.star_g.get(&group) else {
+                    return UpstreamRpf::None;
+                };
                 if self.pim_state.config.rp_address == Some(star_g.rp) {
-                    return None;
+                    return UpstreamRpf::None;
                 }
-                (star_g.upstream_interface.clone()?, star_g.rp)
+                let Some(interface) = star_g.upstream_interface.clone() else {
+                    return UpstreamRpf::None;
+                };
+                (interface, star_g.rp, star_g.rpf_gateway)
             }
             Some(src) => {
-                let sg = self.pim_state.sg.get(&(src, group))?;
-                let interface = sg.upstream_interface.clone()?;
+                let Some(sg) = self.pim_state.sg.get(&(src, group)) else {
+                    return UpstreamRpf::None;
+                };
+                let Some(interface) = sg.upstream_interface.clone() else {
+                    return UpstreamRpf::None;
+                };
                 if self.pim_state.find_interface_for_neighbor(src).as_ref() == Some(&interface) {
-                    return None;
+                    return UpstreamRpf::None;
                 }
-                (interface, src)
+                (interface, src, sg.rpf_gateway)
             }
         };
-        let neighbor = self.upstream_neighbor(&interface, target)?;
-        Some(UpstreamJoin {
+        let Some(upstream) = self.pim_state.get_interface(&interface) else {
+            return UpstreamRpf::None;
+        };
+        let neighbor = match gateway {
+            Some(gateway) => gateway,
+            None if upstream.neighbors.contains_key(&target) => target,
+            None => return UpstreamRpf::NoNeighbor { interface, target },
+        };
+        UpstreamRpf::Neighbor(UpstreamJoin {
             interface,
             neighbor,
             target,
         })
-    }
-
-    /// The upstream neighbor on `interface` for a Join towards `target`
-    /// (the RP or the source), or None if PIM is off on `interface`:
-    /// 1. `target`, if it is a neighbor on `interface` (directly connected);
-    /// 2. else the neighbor on `interface` with the lowest address;
-    /// 3. else `target` (the Join then arrives only if `target` is on the
-    ///    link).
-    ///
-    /// MCR does not read the next hop from the kernel routing table. With
-    /// one neighbor on the upstream link, the choice is correct.
-    fn upstream_neighbor(&self, interface: &str, target: Ipv4Addr) -> Option<Ipv4Addr> {
-        let state = self.pim_state.get_interface(interface)?;
-        if state.neighbors.contains_key(&target) {
-            return Some(target);
-        }
-        Some(state.neighbors.keys().min().copied().unwrap_or(target))
     }
 
     /// Run the upstream state machine of the (*,G) (no `source`) or (S,G)
@@ -198,10 +214,36 @@ impl ProtocolState {
     ) {
         let key = (source, group);
         let old = self.pim_state.upstream_joins.get(&key).cloned();
-        let new = if self.join_desired(source, group) {
+        let rpf = if self.join_desired(source, group) {
             self.upstream_rpf(source, group)
         } else {
-            None
+            UpstreamRpf::None
+        };
+        let new = match rpf {
+            UpstreamRpf::Neighbor(join) => {
+                self.pim_state.upstream_unresolved.remove(&key);
+                Some(join)
+            }
+            UpstreamRpf::None => {
+                self.pim_state.upstream_unresolved.remove(&key);
+                None
+            }
+            UpstreamRpf::NoNeighbor { interface, target } => {
+                if self.pim_state.upstream_unresolved.insert(key) {
+                    log_debug!(
+                        self.logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "PIM: No {} Join sent: the route to {} has no gateway, and {} is not a PIM neighbor on {}",
+                            entry_name(source, group),
+                            target,
+                            target,
+                            interface
+                        )
+                    );
+                }
+                None
+            }
         };
 
         // Joined, and JoinDesired becomes false or RPF' changes: Prune to

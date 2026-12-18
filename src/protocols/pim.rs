@@ -422,6 +422,10 @@ pub struct PimState {
     /// stays after its (*,G) or (S,G) entry goes, so that MCR can still send
     /// the Prune.
     pub upstream_joins: HashMap<(Option<Ipv4Addr>, Ipv4Addr), UpstreamJoin>,
+    /// The (*,G) and (S,G) entries that want to join but have no upstream
+    /// neighbor: the kernel route has no gateway and the target is not a
+    /// PIM neighbor. MCR logs each one once.
+    pub upstream_unresolved: HashSet<(Option<Ipv4Addr>, Ipv4Addr)>,
 }
 
 /// Where MCR sent its Join for an upstream state machine in the Joined
@@ -445,6 +449,9 @@ pub struct StarGState {
     pub rp: Ipv4Addr,
     /// Upstream interface (toward RP)
     pub upstream_interface: Option<String>,
+    /// The gateway of the kernel route to the RP (MRIB.next_hop(RP(G)),
+    /// RFC 7761 §4.1.6). None when the RP is directly connected or local.
+    pub rpf_gateway: Option<Ipv4Addr>,
     /// Downstream interfaces: those a received PIM Join holds, and those
     /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
@@ -481,6 +488,7 @@ impl StarGState {
             group,
             rp,
             upstream_interface: None,
+            rpf_gateway: None,
             downstream_interfaces: HashSet::new(),
             pim_joined: HashMap::new(),
             created_at: Instant::now(),
@@ -514,6 +522,9 @@ pub struct SGState {
     pub group: Ipv4Addr,
     /// Upstream interface (toward source)
     pub upstream_interface: Option<String>,
+    /// The gateway of the kernel route to the source (MRIB.next_hop(S),
+    /// RFC 7761 §4.1.6). None when the source is directly connected.
+    pub rpf_gateway: Option<Ipv4Addr>,
     /// Downstream interfaces: those a received PIM Join holds, and those
     /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
@@ -536,6 +547,7 @@ impl SGState {
             source,
             group,
             upstream_interface: None,
+            rpf_gateway: None,
             downstream_interfaces: HashSet::new(),
             pim_joined: HashMap::new(),
             spt_bit: false,

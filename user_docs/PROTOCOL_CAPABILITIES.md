@@ -29,7 +29,7 @@ The topology tests `protocol_forward.sh`, `pim_join.sh`, `pim_transit.sh` and `m
 
 The supervisor reads protocol events each 100 ms. After an event, it makes rules from the PIM routes and sends all rules to the workers.
 
-A (\*,G) or (S,G) route makes a rule only when it has an upstream interface and one or more outputs. MCR finds the upstream interface in the kernel routing table: the interface of the route to the RP for (\*,G), or to the source for (S,G).
+A (\*,G) or (S,G) route makes a rule only when it has an upstream interface and one or more outputs. MCR finds the upstream interface in the kernel routing table: the interface of the route to the RP for (\*,G), or to the source for (S,G). The gateway of that route is the upstream neighbor for Joins (see [Join/Prune](#joinprune)).
 
 A protocol-learned rule has these properties:
 
@@ -296,7 +296,7 @@ Each (\*,G) and (S,G) route has the upstream state machine of RFC 7761 §4.5.4 a
 | JoinDesired becomes true | Send a Join upstream. Set the Join Timer to 60 s. |
 | The Join Timer expires | Send the Join again. Set the Join Timer to 60 s. |
 | JoinDesired becomes false, or the route goes | Send a Prune upstream. Stop the Join Timer. |
-| The upstream neighbor changes | Send a Prune to the old neighbor and a Join to the new neighbor. MCR finds the change when the route changes or when the Join Timer expires. |
+| The upstream neighbor changes | Send a Prune to the old neighbor and a Join to the new neighbor. MCR finds the change when the route changes, when a new PIM neighbor sends its first Hello, or when the Join Timer expires. |
 
 A (\*,G) Join goes towards the RP, and an (S,G) Join goes towards the source. MCR sends no Join in these cases:
 
@@ -304,8 +304,9 @@ A (\*,G) Join goes towards the RP, and an (S,G) Join goes towards the source. MC
 - The source of an (S,G) route is on the subnet of the upstream interface.
 - The route has no upstream interface, because the kernel has no route to the RP or the source. MCR looks for the upstream interface again only when it receives a Join for the route.
 - PIM is off on the upstream interface.
+- The kernel route to the RP or the source has no gateway, and the RP or the source is not a PIM neighbor on the upstream interface. MCR writes one debug message for the route. When the RP or the source sends its first Hello, MCR sends the Join.
 
-MCR sends each Join and Prune to 224.0.0.13 on the upstream interface with a Holdtime of 210 s. The upstream neighbor in the message is the RP or the source, if it is a neighbor on that interface. If not, it is the neighbor on that interface with the lowest address, or the RP or source address if there is no neighbor. MCR does not read the next hop from the kernel routing table. Thus, on an upstream LAN with more than one PIM neighbor, the Join can go to the wrong neighbor.
+MCR sends each Join and Prune to 224.0.0.13 on the upstream interface with a Holdtime of 210 s. The upstream neighbor in the message is the gateway of the kernel route to the RP or the source (RFC 7761 §4.1.6, `MRIB.next_hop`). If the route has no gateway, the upstream neighbor is the RP or the source itself. MCR reads the route when it makes the (\*,G) or (S,G) route. It does not read the route again later.
 
 MCR does not do these parts of §4.5.4 and §4.5.5:
 
