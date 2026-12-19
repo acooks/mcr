@@ -10,7 +10,7 @@
 # - MSDP TCP connection establishment
 # - Peer state transitions: Connecting -> Established -> Active
 # - Keepalive exchange
-# - Higher IP initiates connection (is_active)
+# - Lower IP initiates connection (is_active), as RFC 3618 §11 specifies
 #
 # Uses separate network namespaces for each MCR instance.
 #
@@ -144,15 +144,16 @@ log_section 'Verifying MSDP Peer Establishment'
 VALIDATION_PASSED=0
 
 # Wait for MSDP peers to become active
-# Higher IP (10.3.0.2) should initiate the connection (is_active)
-if wait_for_msdp_peer_active "$SOCK1" "$IP2_ADDR" 30; then
+# RFC 3618 §11: the peer with the lower address connects. It starts first, so
+# its first attempt can fail. It tries again after 30 s, so wait up to 60 s.
+if wait_for_msdp_peer_active "$SOCK1" "$IP2_ADDR" 60; then
     log_info "MCR-RP1: Peer $IP2_ADDR is Active"
 else
     log_error "MCR-RP1: Peer $IP2_ADDR failed to become Active"
     VALIDATION_PASSED=1
 fi
 
-if wait_for_msdp_peer_active "$SOCK2" "$IP1_ADDR" 30; then
+if wait_for_msdp_peer_active "$SOCK2" "$IP1_ADDR" 60; then
     log_info "MCR-RP2: Peer $IP1_ADDR is Active"
 else
     log_error "MCR-RP2: Peer $IP1_ADDR failed to become Active"
@@ -219,12 +220,12 @@ fi
 
 log_section 'Verifying Connection Direction'
 
-# Higher IP (10.3.0.2) should be the active side (initiates connection)
+# RFC 3618 §11: lower IP (10.3.0.1) is the active side (initiates connection)
 # Check if there's an is_active field in the output
-if echo "$PEERS2" | grep -qi "active.*true\|is_active.*true"; then
-    log_info "MCR-RP2 ($IP2_ADDR) is the active connector (higher IP)"
-elif echo "$PEERS1" | grep -qi "active.*false\|is_active.*false"; then
-    log_info "MCR-RP1 ($IP1_ADDR) is the passive side (lower IP)"
+if echo "$PEERS1" | grep -qi "active.*true\|is_active.*true"; then
+    log_info "MCR-RP1 ($IP1_ADDR) is the active connector (lower IP)"
+elif echo "$PEERS2" | grep -qi "active.*false\|is_active.*false"; then
+    log_info "MCR-RP2 ($IP2_ADDR) is the passive side (higher IP)"
 else
     log_info "Note: Connection direction not explicitly shown in peer output"
 fi

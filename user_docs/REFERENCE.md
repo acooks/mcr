@@ -24,7 +24,7 @@ MCR cannot relay without these kernel features:
 | `AF_PACKET` receive ring (`PACKET_RX_RING`, TPACKET_V2) | A worker reads captured packets from a ring mapped into its memory. |
 | `recvmmsg` | A worker reads up to 64 packets in one call from the decap listener, and from a capture socket that cannot have a ring. |
 | `AF_PACKET` sockets with a classic BPF socket filter | The capture socket, and the egress socket of Forward mode. |
-| `PACKET_FANOUT` in CPU mode | The kernel divides the packets of one interface between the workers of that interface. |
+| `PACKET_FANOUT` in CPU mode, with `PACKET_FANOUT_FLAG_UNIQUEID` (Linux 4.13) | The kernel divides the packets of one interface between the workers of that interface. The kernel selects the group ID, so the groups of different interfaces and of different supervisors do not mix. |
 
 MCR uses these features when the kernel has them:
 
@@ -67,7 +67,7 @@ These values are constants. No option changes them.
 | Receive ring slot | 2048 bytes | A frame longer than 1972 bytes (1982 without a virtio-net header) does not fit. It is dropped and counted in `oversize_dropped`. |
 | Egress send buffer | 416 KB on a 64-bit kernel | The copy is dropped and counted in `egress_full_dropped`. |
 | Rules in one worker | 10000 | The rule is refused and counted in `rules_rejected`. |
-| Flows with statistics in one worker | 100000 | The flow with the fewest packets is removed and counted in `flow_counters_evicted`. |
+| Flows with statistics in one worker | 100000 | A new flow removes the tenth of the flows with the fewest packets. They are counted in `flow_counters_evicted`. |
 | Egress sockets in one worker | 10000 | One socket is closed and counted in `egress_sockets_evicted`. |
 
 A worker drops IPv4 fragments and counts them in `fragments_dropped`. The exception is ESP: a worker puts together the fragments of an ESP packet that matches a rule.
@@ -123,6 +123,8 @@ At startup, the supervisor starts workers for each interface that the configurat
 ### Signals and privileges
 
 On `SIGTERM` or `SIGINT`, the supervisor stops the workers and then stops. It waits a maximum of 10 seconds for the workers.
+
+The supervisor logs `SIGHUP` and ignores it. It does not read the configuration file again. To load changed rules, use `mcrctl config load`. To apply all sections of a changed file, restart the supervisor.
 
 The supervisor needs `CAP_NET_RAW`, `CAP_SETUID` and `CAP_SETGID`, or root. See [Security](./SECURITY.md) for the privilege model and the [User Guide](./GUIDE.md) for deployment.
 
@@ -300,7 +302,7 @@ Facility names are case-sensitive.
 | `mcrctl config load --file <FILE> [--replace]` | Load the rules of a file. |
 | `mcrctl config save [--file <FILE>]` | Write the current rules to a file. |
 
-`config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It sends the rules to the workers that run, and it does not start a worker for a new input interface.
+`config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
 
 `config save` without `--file` writes to the file that `--config` named. It writes only the rules. Thus the `pinning`, `multicast_ttl`, `pim`, `igmp`, `msdp` and `control_plane` sections of that file are lost.
 
@@ -319,13 +321,13 @@ These commands show and change IGMP, PIM-SM and MSDP state. [Protocol Capabiliti
 | `mcrctl pim neighbors` | Show PIM neighbors: interface, address, DR priority, DR state, time to expiry, generation ID and source. |
 | `mcrctl pim enable --interface <NAME> [--dr-priority <N>]` | Start PIM on an interface. The default DR priority is 1. |
 | `mcrctl pim disable --interface <NAME>` | Stop PIM on an interface. |
-| `mcrctl pim set-rp --group <PREFIX> --rp <ADDRESS>` | Set a static RP for a group or prefix, for example `239.0.0.0/8`. |
+| `mcrctl pim set-rp --group <PREFIX> --rp <ADDRESS>` | Set a static RP for a group or prefix, for example `239.0.0.0/8`. A group without a prefix length is /32. The longest matching prefix wins. |
 | `mcrctl pim set-rp-address --address <ADDRESS>` | Make this router an RP. This starts MSDP SA origination. |
 | `mcrctl pim add-neighbor --address <ADDRESS> --interface <NAME> [--priority <N>] [--tag <TAG>]` | Add an external PIM neighbor. |
 | `mcrctl pim remove-neighbor --address <ADDRESS> --interface <NAME>` | Remove an external PIM neighbor. |
 | `mcrctl pim external-neighbors` | Show the external PIM neighbors. |
 | `mcrctl pim clear-neighbors [--interface <NAME>]` | Remove all external PIM neighbors, or those of one interface. |
-| `mcrctl pim set-rpf --provider <PROVIDER>` | Set the RPF provider: `disabled`, `static`, or the path of an external socket. |
+| `mcrctl pim set-rpf --provider <PROVIDER>` | Set the RPF provider: `disabled` or `static`. |
 | `mcrctl pim get-rpf` | Show the RPF provider. |
 | `mcrctl pim query-rpf --source <ADDRESS>` | Show the RPF result for a source. |
 | `mcrctl pim add-rpf-route --source <ADDRESS> --interface <NAME> [--neighbor <ADDRESS>] [--metric <N>]` | Add a static RPF route. |
@@ -335,7 +337,7 @@ These commands show and change IGMP, PIM-SM and MSDP state. [Protocol Capabiliti
 | `mcrctl msdp peers` | Show the MSDP peers. |
 | `mcrctl msdp sa-cache` | Show the MSDP SA cache. |
 | `mcrctl msdp add-peer --address <ADDRESS> [--description <TEXT>] [--mesh-group <NAME>] [--default-peer]` | Add an MSDP peer. |
-| `mcrctl msdp remove-peer --address <ADDRESS>` | Remove an MSDP peer. |
+| `mcrctl msdp remove-peer --address <ADDRESS>` | Remove an MSDP peer. MCR closes the session with the peer and removes the SA cache entries learned from it. |
 | `mcrctl msdp clear-sa-cache` | Remove all entries of the MSDP SA cache. |
 | `mcrctl subscribe [--events <LIST>]` | Print protocol events until you stop the command. |
 
@@ -437,7 +439,7 @@ The protocol sections are optional. [Protocol Capabilities](./PROTOCOL_CAPABILIT
 | `pim.interfaces[].name` | Required | An interface that runs PIM. |
 | `pim.interfaces[].dr_priority` | `1` | The DR priority. The highest value wins. |
 | `pim.interfaces[].hello_period` | `30` | The time in seconds between Hello messages. |
-| `pim.static_rp[].group` | Required | A group or a group prefix, for example `239.0.0.0/8`. |
+| `pim.static_rp[].group` | Required | A group or a group prefix, for example `239.0.0.0/8`. A group without a prefix length is /32. The longest prefix that contains a group gives its RP. |
 | `pim.static_rp[].rp` | Required | The RP address for that group. |
 | `pim.rp_address` | None | The RP address of this router, if it is an RP. |
 | `igmp.querier_interfaces` | Empty | The interfaces where MCR is an IGMP querier. |
@@ -452,7 +454,7 @@ The protocol sections are optional. [Protocol Capabilities](./PROTOCOL_CAPABILIT
 | `msdp.peers[].default_peer` | `false` | Make this peer a default peer. |
 | `msdp.keepalive_interval` | `60` | The time in seconds between keepalive messages. |
 | `msdp.hold_time` | `75` | The hold time in seconds. It must be more than `keepalive_interval`. |
-| `control_plane.rpf_provider` | `"disabled"` | The RPF provider: `"disabled"`, `"static"`, or the absolute path of an external socket. |
+| `control_plane.rpf_provider` | `"disabled"` | The RPF provider: `"disabled"` or `"static"`. MCR has no external RPF provider. A configuration with any other value, for example a socket path, does not load. |
 | `control_plane.external_neighbors_enabled` | `true` | Accepted, but it has no effect. The supervisor always accepts external neighbors. |
 | `control_plane.event_buffer_size` | `256` | The number of events that the supervisor keeps for subscribers. The range is 1 to 65536. |
 
@@ -484,7 +486,7 @@ The worker makes the Ethernet header. The source MAC address is the address of t
 - The `dst_mac` field of the output, if the output has one.
 - The RFC 1112 mapping of the destination address, if that address is a group (`01:00:5e:xx:xx:xx`).
 
-A Forward copy to a unicast address needs `dst_mac`. Without it, the worker logs a warning and drops the copy. Only the `AddRule` command on the control socket can set `dst_mac`. See [Rule fields on the control socket](#rule-fields-on-the-control-socket).
+A Forward copy to a unicast address needs `dst_mac`. Without it, the worker logs a warning, drops the copy and counts it in `send_errors`. Only the `AddRule` command on the control socket can set `dst_mac`. See [Rule fields on the control socket](#rule-fields-on-the-control-socket).
 
 These conditions apply to Forward:
 
@@ -532,7 +534,7 @@ Two commands exist only on the control socket: `AddEncapRule` and `AddDecapRule`
 
 `AddEncapRule` matches ESP packets by input interface, group and optional source. For each output, the worker sends the IP packet in a unicast UDP datagram, behind an 8-byte header that contains the `vni` of the rule. An output has `dst`, `port`, `interface` and an optional `source_ip`. If the datagram is larger than the MTU of the output interface, the worker drops the copy and counts it in `encap_mtu_dropped`. `encap_packets` counts the matched packets.
 
-`AddDecapRule` has `input_interface`, `port` and a list of output interfaces. The worker of the input interface opens a UDP listener on the port and removes the 8-byte header from each datagram. It then relays the inner packet with its own rules. If no rule matches, it sends the inner packet on the output interfaces of the decapsulation rule, as in Forward mode. `decap_packets` counts the datagrams, and `decap_bad_shim` counts the datagrams with a header that is not valid.
+`AddDecapRule` has `input_interface`, `port` and a list of output interfaces. The supervisor opens a UDP listener on the port, bound to the input interface, and sends it to the workers of that interface. A port below 1024 needs `CAP_NET_BIND_SERVICE` in the supervisor. If the port does not bind, the supervisor logs `decap listener bind failed` and tries again at the next rule change. The worker removes the 8-byte header from each datagram on the listener. It then relays the inner packet with its own rules. If no rule matches, it sends the inner packet on the output interfaces of the decapsulation rule, as in Forward mode. `decap_packets` counts the datagrams, and `decap_bad_shim` counts the datagrams with a header that is not valid.
 
 `mcrctl list` shows these rules, and `mcrctl remove` removes them. Do not load a file from `mcrctl config save` that contains them: the file loader does not support them.
 

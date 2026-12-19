@@ -18,6 +18,7 @@ use crate::logging::{Facility, Logger};
 // define them from the stable linux/if_packet.h UAPI values (identical on glibc).
 const PACKET_FANOUT_CPU: u32 = 2;
 const PACKET_FANOUT: libc::c_int = 18;
+const PACKET_FANOUT_FLAG_UNIQUEID: u32 = 0x2000;
 const PACKET_FANOUT_FLAG_IGNORE_OUTGOING: u32 = 0x4000;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 const PACKET_AUXDATA: libc::c_int = 8;
@@ -165,23 +166,26 @@ pub fn get_interfaces() -> Vec<NetworkInterface> {
 ///
 /// # Arguments
 /// * `interface_name` - Network interface to bind to (e.g., "eth0")
-/// * `fanout_group_id` - PACKET_FANOUT group ID for load balancing (0 = disabled)
+/// * `fanout_group_id` - The PACKET_FANOUT group to join. `None` makes a new
+///   group with an ID that the kernel selects (`PACKET_FANOUT_FLAG_UNIQUEID`):
+///   no other group in the network namespace has that ID. `Some(id)` joins
+///   group `id`, which a socket that is still open must have made.
 /// * `logger` - Logger instance for status messages
 ///
 /// # Returns
-/// An owned file descriptor for the configured AF_PACKET socket, and the
-/// ifindex it is bound to
+/// An owned file descriptor for the configured AF_PACKET socket, the
+/// ifindex it is bound to, and the ID of its fanout group
 pub(crate) fn create_af_packet_socket(
     interface_name: &str,
-    fanout_group_id: u16,
+    fanout_group_id: Option<u16>,
     logger: &Logger,
-) -> Result<(std::os::fd::OwnedFd, i32)> {
+) -> Result<(std::os::fd::OwnedFd, i32, u16)> {
     use socket2::{Domain, Protocol, Socket, Type};
 
     logger.debug(
         Facility::Supervisor,
         &format!(
-            "Creating AF_PACKET socket for interface {} (fanout_group_id={})",
+            "Creating AF_PACKET socket for interface {} (fanout_group_id={:?})",
             interface_name, fanout_group_id
         ),
     );
@@ -241,38 +245,42 @@ pub(crate) fn create_af_packet_socket(
         );
     }
 
-    // Configure PACKET_FANOUT if fanout_group_id is non-zero
-    if fanout_group_id > 0 {
-        let fanout_arg: u32 = (fanout_group_id as u32)
-            | ((PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING) << 16);
-
-        // SAFETY: libc::setsockopt is safe when:
-        // - The socket fd is valid (guaranteed by socket2::Socket)
-        // - The option value pointer and size are correct for PACKET_FANOUT (u32)
-        unsafe {
-            if libc::setsockopt(
-                recv_socket.as_raw_fd(),
-                libc::SOL_PACKET,
-                PACKET_FANOUT,
-                &fanout_arg as *const _ as *const _,
-                std::mem::size_of::<u32>() as _,
-            ) < 0
-            {
-                return Err(anyhow::anyhow!(
-                    "PACKET_FANOUT failed for {}: {}",
-                    interface_name,
-                    std::io::Error::last_os_error()
-                ));
-            }
+    // Join the fanout group of the interface, or make it. The kernel keeps
+    // a group while one of its sockets is open, and matches the ID against
+    // every group in the network namespace. Thus the first socket lets the
+    // kernel select a free ID, and the others join with that ID.
+    let mode = PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING;
+    let fanout_arg: u32 = match fanout_group_id {
+        None => (mode | PACKET_FANOUT_FLAG_UNIQUEID) << 16,
+        Some(id) => (id as u32) | (mode << 16),
+    };
+    // SAFETY: libc::setsockopt is safe when:
+    // - The socket fd is valid (guaranteed by socket2::Socket)
+    // - The option value pointer and size are correct for PACKET_FANOUT (u32)
+    unsafe {
+        if libc::setsockopt(
+            recv_socket.as_raw_fd(),
+            libc::SOL_PACKET,
+            PACKET_FANOUT,
+            &fanout_arg as *const _ as *const _,
+            std::mem::size_of::<u32>() as _,
+        ) < 0
+        {
+            return Err(anyhow::anyhow!(
+                "PACKET_FANOUT failed for {}: {}",
+                interface_name,
+                std::io::Error::last_os_error()
+            ));
         }
-        logger.debug(
-            Facility::Supervisor,
-            &format!(
-                "PACKET_FANOUT configured for {} (group_id={}, mode=CPU)",
-                interface_name, fanout_group_id
-            ),
-        );
     }
+    let group_id = fanout_group_of(recv_socket.as_raw_fd())?;
+    logger.debug(
+        Facility::Supervisor,
+        &format!(
+            "PACKET_FANOUT configured for {} (group_id={}, mode=CPU)",
+            interface_name, group_id
+        ),
+    );
 
     // The tap's BPF filter for a worker with no rules yet: never this host's
     // own frames (they would loop), only IPv4 multicast. The worker replaces
@@ -290,7 +298,35 @@ pub(crate) fn create_af_packet_socket(
     recv_socket.set_nonblocking(true)?;
 
     // Convert to OwnedFd
-    Ok((std::os::fd::OwnedFd::from(recv_socket), iface_index))
+    Ok((
+        std::os::fd::OwnedFd::from(recv_socket),
+        iface_index,
+        group_id,
+    ))
+}
+
+/// The ID of the fanout group of an AF_PACKET socket (`getsockopt`
+/// PACKET_FANOUT: the ID is in the low 16 bits).
+fn fanout_group_of(fd: RawFd) -> Result<u16> {
+    let mut val: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as libc::socklen_t;
+    // SAFETY: `val` and `len` outlive the call, and `len` is the size of `val`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_PACKET,
+            PACKET_FANOUT,
+            &mut val as *mut u32 as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(anyhow::anyhow!(
+            "getsockopt(PACKET_FANOUT) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok((val & 0xffff) as u16)
 }
 
 /// Get network interface index by name
@@ -664,16 +700,54 @@ pub(crate) async fn send_fd(sock: &UnixStream, fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-/// An unbound UDP socket whose receive queue is [`RECV_BUFFER_SIZE`],
-/// forced past `net.core.rmem_max`: the worker's decap listener, made while
-/// the worker still holds CAP_NET_ADMIN (before it drops privileges).
-pub(crate) fn decap_listener_socket() -> Result<std::os::fd::OwnedFd> {
+/// Write one command frame to a worker, with `fd` sent beside it as
+/// SCM_RIGHTS. The socket arrives with the first bytes of the frame, so the
+/// worker has it when it reads the command.
+pub(crate) async fn send_frame_with_fd(
+    sock: &mut UnixStream,
+    frame: &[u8],
+    fd: RawFd,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let fds = [fd];
+    let sent = loop {
+        sock.writable().await?;
+        let iov = [std::io::IoSlice::new(frame)];
+        let cmsg = [ControlMessage::ScmRights(&fds)];
+        match sock.try_io(tokio::io::Interest::WRITABLE, || {
+            sendmsg::<()>(sock.as_raw_fd(), &iov, &cmsg, MsgFlags::MSG_NOSIGNAL, None)
+                .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
+        }) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    sock.write_all(&frame[sent..]).await?;
+    sock.flush().await
+}
+
+/// Open the decap listener of `interface` on UDP `port`: a socket bound to
+/// the interface and to the port on every local address, with a receive
+/// queue of [`RECV_BUFFER_SIZE`] forced past `net.core.rmem_max`. The
+/// supervisor opens it, because a port below 1024 needs
+/// CAP_NET_BIND_SERVICE and the queue size needs CAP_NET_ADMIN, which a
+/// worker does not keep. Returns the socket and the ifindex it is bound to.
+pub(crate) fn open_decap_listener(
+    interface: &str,
+    port: u16,
+) -> Result<(std::os::fd::OwnedFd, i32)> {
     use socket2::{Domain, Protocol, Socket, Type};
+    let ifindex = get_interface_index(interface)?;
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     set_recv_buffer_size(sock.as_raw_fd(), RECV_BUFFER_SIZE, None);
-    Ok(sock.into())
+    // Scoped to the interface, so a wrapper is unwrapped by a worker of the
+    // interface it arrived on.
+    sock.bind_device(Some(interface.as_bytes()))?;
+    sock.bind(&std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok((sock.into(), ifindex))
 }
 
 /// Create a socketpair and send one end to the worker, returning the supervisor's end
@@ -1259,7 +1333,7 @@ mod tests {
     /// socket(7): SO_RCVBUFFORCE lets a CAP_NET_ADMIN caller go past
     /// net.core.rmem_max, and the kernel doubles the value it stores.
     #[test]
-    #[ignore = "requires CAP_NET_ADMIN (run with: cargo test -- --ignored)"]
+    #[ignore = "requires CAP_NET_ADMIN in the initial user namespace (run as root)"]
     fn a_privileged_recv_buffer_is_sized_past_rmem_max() {
         let rmem_max: i32 = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
             .unwrap()

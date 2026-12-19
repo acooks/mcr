@@ -96,6 +96,8 @@ init_multi_ns_test "MSDP SA Exchange Test" "$NS_RP1" "$NS_RP2"
 
 # Create separate receiver namespace (required for multicast delivery)
 log_info "Creating receiver namespace: $NS_RECV"
+# A killed run can leave the namespace behind
+sudo ip netns del "$NS_RECV" 2>/dev/null || true
 sudo ip netns add "$NS_RECV"
 sudo ip netns exec "$NS_RECV" ip link set lo up
 
@@ -226,14 +228,16 @@ log_section 'Verifying MSDP Peer Establishment'
 VALIDATION_PASSED=0
 
 # Wait for MSDP peers to become active
-if wait_for_msdp_peer_active "$SOCK_RP1" "$IP_RP2_ADDR" 30; then
+# RFC 3618 §11: the peer with the lower address connects. It starts first, so
+# its first attempt can fail. It tries again after 30 s, so wait up to 60 s.
+if wait_for_msdp_peer_active "$SOCK_RP1" "$IP_RP2_ADDR" 60; then
     log_info "RP1: MSDP peer $IP_RP2_ADDR is Active"
 else
     log_error "RP1: MSDP peer $IP_RP2_ADDR failed to become Active"
     VALIDATION_PASSED=1
 fi
 
-if wait_for_msdp_peer_active "$SOCK_RP2" "$IP_RP1_ADDR" 30; then
+if wait_for_msdp_peer_active "$SOCK_RP2" "$IP_RP1_ADDR" 60; then
     log_info "RP2: MSDP peer $IP_RP1_ADDR is Active"
 else
     log_error "RP2: MSDP peer $IP_RP1_ADDR failed to become Active"

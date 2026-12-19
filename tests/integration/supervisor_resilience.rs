@@ -126,6 +126,33 @@ async fn test_supervisor_restarts_killed_worker() -> Result<()> {
     Ok(())
 }
 
+/// Test: SIGHUP does not stop the supervisor
+///
+/// The default action for SIGHUP ends the process. The supervisor has no
+/// reload, so it must log the signal and keep running.
+#[tokio::test]
+async fn test_supervisor_survives_sighup() -> Result<()> {
+    require_root!();
+
+    let mut mcr = McrInstance::builder()
+        .num_workers(1)
+        .start_async()
+        .await
+        .context("Failed to start supervisor")?;
+
+    kill(Pid::from_raw(mcr.pid() as i32), Signal::SIGHUP).context("Failed to send SIGHUP")?;
+    sleep(Duration::from_millis(500)).await;
+
+    mcr.wait_until_ready(5)
+        .context("Supervisor did not answer after SIGHUP")?;
+    let log = std::fs::read_to_string(mcr.log_path())?;
+    assert!(
+        log.contains("Received SIGHUP"),
+        "Supervisor did not log SIGHUP:\n{log}"
+    );
+    Ok(())
+}
+
 /// Test: Rules persist after worker restart
 ///
 /// Verifies that when a worker is restarted, the supervisor's rule state

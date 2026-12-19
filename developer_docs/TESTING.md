@@ -14,7 +14,7 @@ The file `justfile` is the source of each recipe. Run `just --list` to see the r
 | Type | Location | Command | Root | CI |
 | ---- | -------- | ------- | ---- | -- |
 | Unit tests | `#[cfg(test)]` modules in `src/` | `just test-unit` | No | Yes |
-| Ignored unit tests | `#[ignore]` tests in `src/` | [Section 3](#3-unit-tests) | Yes, or a namespace | No |
+| Ignored unit tests | `#[ignore]` tests in `src/` | [Section 3](#3-unit-tests) | Yes, or a namespace | Yes |
 | Property tests | `tests/proptests/packet_parser.rs` | `cargo test --test proptests` | No | No |
 | Integration tests | `tests/integration.rs`, `tests/integration/` | `just test-integration` | Yes | Yes |
 | Topology tests | `tests/topologies/*.sh` | `just test-topologies` | Yes | Yes |
@@ -27,23 +27,35 @@ The file `justfile` is the source of each recipe. Run `just --list` to see the r
 just test-unit
 ```
 
-The recipe runs `cargo test --lib --bins --features integration_test`. It does not need root.
+The recipe runs `cargo test --lib --bins`. It does not need root.
 
-Some unit tests need root, `CAP_NET_RAW` or `CAP_NET_ADMIN`. They have the `#[ignore]` attribute.
-No recipe and no CI job runs them. Build the test binary as your user. Cargo prints its path.
-
-```bash
-cargo test --lib --features integration_test --no-run
-```
-
-Some ignored tests make their own network namespace, for example the tests in `src/worker/rx_ring.rs`.
-Run these in a new user and network namespace. They do not need root.
+Some unit tests need a network namespace, root, `CAP_NET_RAW` or `CAP_NET_ADMIN`. They have the `#[ignore]` attribute.
+No recipe runs them. Build the test binary as your user, and ask Cargo for its path.
 
 ```bash
-unshare -Urn target/debug/deps/multicast_relay-<hash> --ignored <name>
+TEST_BINARY=$(cargo test --lib --no-run --message-format=json 2>/dev/null \
+    | jq -r 'select(.target.kind[0] == "lib" and .executable != null) | .executable')
 ```
 
-Run the other ignored tests as root: `sudo target/debug/deps/multicast_relay-<hash> --ignored <name>`.
+Most ignored tests need only a network namespace. Run them in a new user and network namespace. They do not need root.
+
+```bash
+unshare -Urn sh -c 'ip link set lo up && exec "$0" --ignored' "$TEST_BINARY"
+```
+
+Two tests need root in the initial user namespace, and fail in this command:
+`a_privileged_recv_buffer_is_sized_past_rmem_max` (`SO_RCVBUFFORCE`) and `an_idle_wait_is_not_counted_as_blocked_on_io` (it writes the `kernel.task_delayacct` sysctl).
+To run all the ignored tests, run them as root in a new network namespace. The CI `test` job does this.
+
+```bash
+sudo unshare --net sh -c 'ip link set lo up && exec "$0" --ignored --test-threads=1' "$TEST_BINARY"
+```
+
+The test `worker_drops_privileges_as_the_unit_user` changes to UID 65534. That UID must exist in the namespace, so map the subordinate UIDs too:
+
+```bash
+unshare --map-auto --map-root-user "$TEST_BINARY" --ignored worker_drops_privileges_as_the_unit_user
+```
 
 ## 4. Property tests
 
@@ -61,7 +73,7 @@ just test-integration
 
 The recipe runs `just build-release`, builds the `integration` test binary, and runs it with `sudo -E`, `--test-threads=1` and `--nocapture`.
 The tests start the binaries in `target/release/`. Many tests make a network namespace and veth interfaces.
-Each test calls the `require_root!()` macro. Without root, the test fails. It does not skip.
+Each test calls the `require_root!()` macro. Without root, the test writes a `SKIPPED <test>` line to stderr and passes without running.
 
 To run some tests, give a filter to the test binary.
 
@@ -104,8 +116,6 @@ It fails if the relayed fraction is below a threshold. To change the load, run t
 The relay cost harness measures the CPU cost and the delay of one relayed packet.
 It also compares two commits. See [tests/performance/relay_cost/README.md](../tests/performance/relay_cost/README.md).
 
-No recipe runs the other scripts in `tests/performance/`, `tests/reference/` and `tests/data_plane_performance.sh`.
-
 ## 8. Coverage
 
 | Recipe | Tests | Root |
@@ -123,8 +133,8 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 
 | Workflow and job | Trigger | Runs |
 | ---------------- | ------- | ---- |
-| `rust.yml`, `test` | Push and pull request to `main` | `just test`, then uploads the coverage to Codecov |
-| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets --features integration_test -- -D warnings`, `cargo audit`, `cargo outdated` (cannot fail) |
+| `rust.yml`, `test` | Push and pull request to `main` | The ignored unit tests as root in a new network namespace, then `just test`, then uploads the coverage to Codecov |
+| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets -- -D warnings`, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
 | `nightly.yml`, `topology-tests` | 02:00 UTC each day | Nine scripts, one job each (see below) |
@@ -144,17 +154,17 @@ The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so
 | `just` or `just dev` | `fmt`, `clippy`, `build-release`, `test-unit`. | No |
 | `just check` | `fmt`, `clippy`, `lint-docs`, `build-release`, `test-unit`. | No |
 | `just fmt` | `cargo fmt --all -- --check`. It does not change files. | No |
-| `just clippy` | Clippy on all targets with the features `integration_test` and `testing`, and `-D warnings`. | No |
+| `just clippy` | Clippy on all targets with the feature `testing` and `-D warnings`. | No |
 | `just lint-docs` / `just fix-docs` | `rumdl check` / `rumdl fmt` with `.markdownlint.json`. | No |
-| `just build` | Debug build of all targets with the feature `integration_test`. | No |
+| `just build` | Debug build of all targets. | No |
 | `just build-release` | `scripts/build_all.sh`: `cargo build --release --bins`. | No |
 | `just test-unit` | Unit tests. See section 3. | No |
 | `just test-integration` | Integration tests. See section 5. | Yes |
 | `just test-topologies` | Each script in `tests/topologies/`, but not `common.sh`. | Yes |
 | `just test-topology NAME` | `tests/topologies/NAME.sh`. | Yes |
-| `just test-topology-pim` | `pim_neighbor.sh`, `pim_join.sh`. | Yes |
+| `just test-topology-pim` | `pim_neighbor.sh`, `pim_join.sh`, `pim_transit.sh`. | Yes |
 | `just test-topology-msdp` | `msdp_peer.sh`, `msdp_sa.sh`. | Yes |
-| `just test-topology-protocol` | `pim_neighbor.sh`, `msdp_peer.sh`, `pim_join.sh`, `msdp_sa.sh`, `protocol_e2e.sh`. | Yes |
+| `just test-topology-protocol` | `pim_neighbor.sh`, `msdp_peer.sh`, `pim_join.sh`, `pim_transit.sh`, `msdp_sa.sh`, `protocol_e2e.sh`. | Yes |
 | `just test-root` | `test-integration`, then `test-topologies`. | Yes |
 | `just test-performance` | `tests/topologies/baseline_test.sh`. | Yes |
 | `just test` or `just coverage` | All tests with a coverage report. See section 8. | Yes |
@@ -168,7 +178,7 @@ The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so
 | `just set-caps` / `just clear-caps` | Sets or removes `cap_net_raw,cap_setuid,cap_setgid=eip` on `target/release/mcrd`. | Yes |
 | `just build-with-caps` | `build-release`, then `set-caps`. | Yes |
 | `just run-caps ARGS` | `target/release/mcrd supervisor ARGS`, without `sudo`. | No |
-| `just test-caps` | `tests/capabilities_test.sh`. Run `set-caps` first. | No |
+| `just test-caps` | `tests/capabilities_test.sh`: starts the supervisor without root and checks that each worker runs as `nobody` with `CAP_NET_RAW` only. Run `set-caps` first. | No |
 
 Each recipe from `test-integration` to `test-performance` and `set-caps` runs `build-release` first.
 

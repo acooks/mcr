@@ -24,17 +24,18 @@ This document gives the rules for `unsafe` code in MCR and describes the checks.
 ### Limits
 
 The script `scripts/check_unsafe.sh` holds the limits.
+The block limit is the current block count. Thus a new unsafe block makes the check fail.
 
 | Limit | Value |
 | ----- | ----- |
-| Maximum unsafe blocks in `src/` | 36 |
+| Maximum unsafe blocks in `src/` | 158 |
 | Maximum fraction of lines in `src/` that contain `unsafe` | 0.5% |
 
 ## Checks
 
 ### `just unsafe-check`
 
-The recipe runs `scripts/check_unsafe.sh`. The script needs `bc`.
+The recipe runs `scripts/check_unsafe.sh`.
 
 ```bash
 just unsafe-check
@@ -51,13 +52,11 @@ The script fails if the unsafe blocks or the unsafe percentage are more than the
 The script also gives these warnings. A warning does not cause a failure.
 
 - An `unsafe fn` that has no `# Safety` text in the three lines before it.
-- A block count that is more than the baseline in `.unsafe_baseline`.
+- A block count that is less than the limit. Then lower the limit to the count.
 - A use of `transmute`.
 - More than five lines with a raw pointer type (`*const`, `*mut`).
 
-The file `.unsafe_baseline` is local. Git ignores it. The script makes it on the first run.
-
-No other recipe runs the script. No CI workflow runs it.
+The `lint` job in `.github/workflows/rust.yml` runs the script on each push and pull request.
 
 ### Clippy
 
@@ -80,29 +79,33 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
 | File | Blocks | Purpose |
 | ---- | ------ | ------- |
-| `worker/unified_loop.rs` | 62 | io_uring submission, socket system calls (`recvmmsg`, `getsockopt`, `send`, `sendmsg`, `setsockopt`, `ioctl`), file descriptor ownership. The test module holds 24 of the blocks. |
+| `worker/unified_loop.rs` | 31 | io_uring submission, socket system calls (`recvmmsg`, `getsockname`, `getsockopt`, `setsockopt`, `write`), file descriptor ownership. The test module holds 13 of the blocks. |
+| `worker/unified_loop/egress.rs` | 13 | `send`, and `sendmsg` with its IP_TOS control message. The test module holds 8 of the blocks. |
+| `worker/unified_loop/forward.rs` | 9 | The Forward AF_PACKET socket: `socket`, `bind`, `setsockopt`, file descriptor ownership. `ioctl(SIOCGIFHWADDR)`. |
+| `worker/unified_loop/stats.rs` | 5 | io_uring submission, `getsockopt(PACKET_STATISTICS)`. The test module holds 3 of the blocks. |
+| `worker/unified_loop/encap.rs` | 4 | `ioctl(SIOCGIFMTU)`. |
 | `worker/rx_ring.rs` | 14 | The capture receive ring: `setsockopt`, `mmap` and `munmap`, reads and writes of the slot headers the kernel shares, `unsafe impl Send`. The test module holds 5 of the blocks. |
-| `supervisor/socket_helpers.rs` | 21 | Socket creation, `setsockopt` and `getsockopt`, file descriptor ownership. One of the lines is a documentation comment. |
-| `supervisor/protocol_state.rs` | 16 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. |
+| `supervisor/socket_helpers.rs` | 22 | Socket creation, `setsockopt` and `getsockopt` (including `PACKET_FANOUT`), file descriptor ownership. One of the lines is a documentation comment. |
+| `supervisor/protocol_state.rs` | 17 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. The test module holds 1 of the blocks (`unshare`). |
 | `logging/ringbuffer.rs` | 6 | Access to ring buffer slots through `UnsafeCell`. The file also has one `unsafe impl Sync`. |
 | `supervisor/netlink_monitor.rs` | 7 | Netlink socket: `socket`, `bind`, `recv`, `close`, `AsyncFd::register`. |
-| `worker/mod.rs` | 5 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. |
+| `worker/mod.rs` | 9 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. The test module holds 4 of the blocks (`fork`, `prctl`, `_exit`). |
 | `traffic_generator.rs` | 4 | `sendmmsg` and its message headers. |
 | `worker/tap_filter.rs` | 3 | `setsockopt(SO_ATTACH_FILTER)`. The test module holds 2 of the blocks. |
 | `logging/entry.rs` | 2 | A slice from a raw pointer, `gettid`. |
 | `logging/timestamp.rs` | 2 | `localtime_r`. |
 | `main.rs` | 1 | `mallopt`. |
 | `supervisor/mod.rs` | 1 | `if_nameindex`. |
-| `supervisor/worker_manager.rs` | 1 | `Command::pre_exec`. |
+| `supervisor/worker_manager.rs` | 7 | `Command::pre_exec`. The test module holds 6 of the blocks (`unshare`, `sched_setaffinity`, `send`, `recv`). |
 
 | Measure | Value |
 | ------- | ----- |
-| Unsafe blocks | 145 |
-| Unsafe lines | 152 |
-| All lines in `src/` | 42206 |
-| Unsafe percentage | 0.36% |
+| Unsafe blocks | 158 |
+| Unsafe lines | 164 |
+| All lines in `src/` | 44077 |
+| Unsafe percentage | 0.37% |
 
-The block count is more than the limit of 36, so `just unsafe-check` fails.
+The block count is equal to the limit.
 There is no `unsafe fn` in `src/`.
 
 To count again, run these commands:
@@ -121,7 +124,7 @@ Run `just unsafe-report` for the quantities.
 2. Add a `# Safety` section to each `unsafe fn`.
 3. Make the unsafe block as small as possible.
 4. Add tests for the code path.
-5. Run `just unsafe-check`. If a higher count is necessary, update the baseline: `echo <new_count> > .unsafe_baseline`.
+5. Run `just unsafe-check`. It fails because the count is more than the limit. Raise `MAX_UNSAFE_BLOCKS` in `scripts/check_unsafe.sh` and the limit in this document to the new count. Update the inventory. Do these in the same commit, and give the reason in the commit message.
 
 ### Safety documentation template
 

@@ -58,7 +58,7 @@ flowchart LR
 
 ## 4. The Data Plane
 
-The entry point is `run_unified_data_plane()` in `src/worker/data_plane_integrated.rs`. The event loop is in `src/worker/unified_loop.rs`. The receive ring is in `src/worker/rx_ring.rs`.
+The entry point is `run_unified_data_plane()` in `src/worker/data_plane_integrated.rs`. The event loop is in `src/worker/unified_loop.rs`. Its submodules in `src/worker/unified_loop/` hold the egress sends (`egress.rs`), Forward mode (`forward.rs`), encap and decap (`encap.rs`) and the statistics (`stats.rs`). The receive ring is in `src/worker/rx_ring.rs`.
 
 ### Workers and Cores
 
@@ -74,7 +74,7 @@ A worker that is not pinned uses its core number only as an identity. The schedu
 
 ### Event Loop
 
-The io_uring of a worker holds only these requests: a single-shot poll on the capture socket and on the decap listener, a `Read` on the command socket, and two `Timeout` requests. One timeout starts the statistics report. The other starts the capture check (see section 8).
+The io_uring of a worker holds only these requests: a single-shot poll on the capture socket, on the decap listener and on the command socket, and two `Timeout` requests. When the poll on the command socket completes, the worker reads it with `recvmsg`, because a `Read` drops the sockets that the supervisor sends with a command. One timeout starts the statistics report. The other starts the capture check (see section 8).
 
 Each pass of the loop does these steps:
 
@@ -149,7 +149,7 @@ Each rule has an egress mode in its `egress` field.
 
 **Republish:** The worker connects each egress socket to its destination. It binds the socket to the output interface with `SO_BINDTODEVICE`. The kernel does routing, neighbour resolution and IP fragmentation. Thus Republish works on each interface type that the kernel can send IP on. The copy keeps the TOS byte of the packet. An output with port 0 keeps the destination port of the packet.
 
-**Forward:** The worker builds the Ethernet header and sends the frame on the output interface. The send does not go through kernel routing, fragmentation or XFRM. The destination MAC address comes from the group address (RFC 1112). For a unicast destination, the output must give a `dst_mac`. Without one, the worker does not send the copy and logs a warning.
+**Forward:** The worker builds the Ethernet header and sends the frame on the output interface. The send does not go through kernel routing, fragmentation or XFRM. The destination MAC address comes from the group address (RFC 1112). For a unicast destination, the output must give a `dst_mac`. Without one, the worker does not send the copy, logs a warning and counts it in `send_errors`.
 
 Forward keeps the address of the original sender. Thus, in a chain of MCR nodes, a rule for one source (`input_source`) matches at every node. Republish changes the source address at each node.
 
@@ -183,7 +183,7 @@ A client adds Encap and Decap rules with the `AddEncapRule` and `AddDecapRule` c
 
 **Encap:** An Encap rule matches ESP packets. The worker looks it up separately from the relay rules, so both can apply to one packet. For each output, the worker sends the captured IP packet as the payload of a unicast UDP datagram. An 8-byte shim goes in front of the packet: magic, version, a reserved byte and a 32-bit `vni`. The worker drops a copy that is larger than the MTU of the output interface and counts it in `encap_mtu_dropped`.
 
-**Decap:** A Decap rule names a UDP port. The worker binds a UDP listener to that port on its interface. The listener receives only datagrams addressed to this host. These include datagrams that the kernel delivers after IPsec decryption, which the capture socket does not see. The worker removes the shim and matches the inner packet against its own rules. If no rule matches, it sends the inner packet as a Forward copy on each output of the Decap rule. A datagram with an incorrect shim or inner header counts in `decap_bad_shim`. A listener that fails to bind is logged and does not stop the worker.
+**Decap:** A Decap rule names a UDP port. The supervisor binds a UDP listener to that port on the input interface, one for each interface and port. Before the rules that name the port, it sends the listener to each worker of the interface as a `DecapListener` command, with the socket attached as `SCM_RIGHTS`. It sends the listener again with each `SyncRules`, so a restarted worker gets it. When no rule names the port, the worker and the supervisor close their copies. The listener receives only datagrams addressed to this host. These include datagrams that the kernel delivers after IPsec decryption, which the capture socket does not see. The worker removes the shim and matches the inner packet against its own rules. If no rule matches, it sends the inner packet as a Forward copy on each output of the Decap rule. A datagram with an incorrect shim or inner header counts in `decap_bad_shim`. A listener that fails to bind is logged by the supervisor and does not stop the worker. The next rule change tries again.
 
 ## 5. The Control Interface
 
@@ -205,7 +205,7 @@ The supervisor does not wait for a worker to apply `AddRule` or `RemoveRule`. Th
 
 `SyncRules` replaces all the rules of a worker. The worker answers with its rule count and a hash of the rules. The supervisor waits a maximum of 5 s for the answer. It sends `SyncRules` when a worker starts, when a configuration loads, and after a protocol event (see section 6). It also sends `SyncRules` to every worker each 300 s (`MCR_PERIODIC_SYNC_SECS`).
 
-**Drift detection:** The supervisor and each worker log a hash of their rules when the rules change (`Ruleset updated: hash=...`). The worker logs it at debug level. An operator compares the hashes to find a worker with old rules. The supervisor hashes all rules in `master_rules`. A worker hashes only its own rules, without Encap rules. Thus the hashes match only when all rules have one input interface and there are no Encap or protocol-learned rules.
+**Drift detection:** The supervisor and each worker log a hash of their rules when the rules change (`Ruleset updated: hash=...`). The worker logs it at debug level. An operator compares the hashes to find a worker with old rules. The supervisor hashes all rules in `master_rules`. A worker hashes only its own rules, without Encap rules. Thus the hashes match only when all rules have one input interface, there are no Encap rules, and there are no protocol-learned rules or outputs.
 
 ## 6. Protocol Subsystem
 
@@ -213,7 +213,7 @@ MCR can learn routes from IGMP, PIM-SM and MSDP, in addition to its static rules
 
 - **State machines in the supervisor:** The protocol state is in one process. The workers hold only rules.
 - **Sockets:** The supervisor sends IGMP on a raw IP socket (protocol 2) and receives it on an `AF_PACKET` socket. PIM uses a raw IP socket (protocol 103). MSDP uses TCP port 639.
-- **Multicast RIB:** `MulticastRib` (`src/mroute.rs`) holds the PIM routes and the IGMP membership. It compiles them into rules.
+- **Multicast RIB:** `MulticastRib` (`src/mroute.rs`) holds the PIM routes, the IGMP membership and a copy of the static rules. It compiles them into rules.
 - **Timing:** The supervisor processes protocol events each 100 ms. After a change, it compiles the rules again and sends `SyncRules` to the workers.
 
 ```mermaid
@@ -222,15 +222,14 @@ flowchart LR
     IGMP["IGMP querier"] -- "group members" --> RIB["MulticastRib"]
     PIM["PIM-SM"] -- "(*,G) and (S,G) routes" --> RIB
     MSDP["MSDP"] -- "SA for a group with members" --> RIB
-    RIB -- "rules" --> MERGE["Static and protocol rules"]
-    MR --> MERGE
-    MERGE -- "SyncRules after a protocol event" --> W["Workers"]
-    MR -- "AddRule, RemoveRule, other SyncRules" --> W
+    MR -- "copy of static rules" --> RIB
+    RIB -- "full_rule_set" --> W["Workers"]
+    MR -- "AddRule, RemoveRule" --> W
 ```
 
 A PIM route makes a rule only when it has an upstream interface and one or more outputs. The upstream interface is the input of the rule. The outputs are the downstream interfaces of the route and the interfaces with IGMP members of the group. IGMP membership without a PIM route makes no rule. An (S,G) route from an MSDP SA has no upstream interface, so it makes no rule.
 
-Static rules and protocol-learned rules stay separate. After a protocol event, the supervisor sends each worker the static rules and the protocol-learned rules. It omits a protocol-learned rule that has the ID of a static rule. All other `SyncRules` commands contain only `master_rules`. Such a command removes the protocol-learned rules from a worker until the next protocol event.
+Static rules and protocol-learned rules stay separate rules. `full_rule_set` (`src/supervisor/mod.rs`) copies `master_rules` into the MRIB and compiles the MRIB. The result has each static rule with the IGMP interfaces and the (\*,G) downstream interfaces of its group added to its outputs (not for Encap and Decap rules), and the protocol-learned rules. Each `SyncRules` that replaces the rules of a worker uses this set: the sync after a protocol event, the periodic sync, the sync after `config load`, and the sync to a worker that starts or restarts. The only exception is the first sync at startup, which runs before the protocol subsystem exists. `AddRule` for a new static rule also carries the added outputs.
 
 ## 7. Statistics, Logging and Monitoring
 
@@ -277,6 +276,7 @@ stateDiagram-v2
 ```
 
 - **Backoff:** The backoff starts at 250 ms and doubles to a maximum of 16 s. The supervisor restarts a worker that exited with status 0, or that it stopped, without backoff.
+- **First start fails:** The first start of a worker can fail, for example because its interface does not exist yet. This applies to a worker for a static rule and to a worker that the protocol tick starts for a protocol-learned route. The supervisor keeps the start as pending, and the 250 ms check tries it again with the same backoff. When netlink reports that the interface came up, the supervisor tries it again at once.
 - **Rules after a restart:** The supervisor sends `SyncRules` with the rules from `master_rules` to the new worker.
 - **Supervisor loss:** A worker exits with status 0 when its command socket closes or resets. Thus it learns that the supervisor is gone, also after a SIGKILL. Other errors on the command socket make the worker exit with a non-zero status. Each worker runs in its own process group, so a signal to the supervisor does not reach the workers.
 - **Shutdown:** The supervisor sends `Shutdown` to each worker. It kills workers that still run after 10 s.
@@ -293,7 +293,7 @@ A worker with dead sockets is stale. It goes through the usual restart path, and
 
 The checks use the ifindex, not the name, because a rule can name an interface by an altname. For the same reason, the worker does not use `if_indextoname`, which returns only the primary name.
 
-The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns. An egress failure restarts the complete worker, so a re-created output interface also causes a short gap in capture.
+The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. The supervisor keeps a copy of each capture socket until it reaps the worker, so the old group closes when the supervisor has reaped all the old workers of the interface. The first replacement then makes a new group. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns. An egress failure restarts the complete worker, so a re-created output interface also causes a short gap in capture.
 
 ## 9. Security and Privilege Model
 
@@ -304,11 +304,10 @@ The supervisor runs with privileges. It needs `CAP_NET_RAW` to open capture sock
 A worker starts in this sequence:
 
 1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, binds it, adds it to the fanout group and attaches the first BPF filter.
-2. **The supervisor passes file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
-3. **The worker opens its decap listener.** A receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, so the worker opens the listener before it drops privileges.
-4. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps `CAP_NET_RAW`, to open Forward and ESP egress sockets, and `CAP_NET_BIND_SERVICE`.
-5. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them.
+2. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps only `CAP_NET_RAW`, to open Forward and ESP egress sockets. It reduces its Effective set before its Permitted set: when the supervisor does not run as root, the UID change does not clear the Effective set. It drops privileges before it makes its logger, because `capset` changes only the calling thread, and the logger starts a thread.
+3. **The worker receives file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
+4. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them. The supervisor sends the decap listeners on the command socket (see Encapsulation and Decapsulation): a port below 1024 needs `CAP_NET_BIND_SERVICE`, and a receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, which the worker does not keep.
 
-The worker parses packets from the network, which are not trusted. A fault in that code gives an attacker the rights of `nobody` with those two capabilities, not root.
+The worker parses packets from the network, which are not trusted. A fault in that code gives an attacker the rights of `nobody` with `CAP_NET_RAW`, not root.
 
 MCR does not authenticate or rate-limit the packets that it relays. A rule relays every packet that matches it. Connect input interfaces only to trusted networks.

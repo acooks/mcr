@@ -199,7 +199,7 @@ fn default_msdp_hold_time() -> u32 {
 /// external neighbor injection, and event subscriptions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ControlPlaneConfig {
-    /// RPF provider configuration: "disabled", "static", or socket path for external
+    /// RPF provider configuration: "disabled" or "static"
     #[serde(default = "default_rpf_provider")]
     pub rpf_provider: String,
 
@@ -704,11 +704,16 @@ fn validate_msdp_config(msdp: &MsdpConfig) -> Result<(), ConfigError> {
 fn validate_control_plane_config(config: &ControlPlaneConfig) -> Result<(), ConfigError> {
     // Validate RPF provider value
     let rpf = config.rpf_provider.as_str();
-    if rpf != "disabled" && rpf != "static" && !rpf.starts_with('/') {
+    if rpf != "disabled" && rpf != "static" {
+        let hint = if rpf.starts_with('/') {
+            "; MCR has no external RPF provider, so a socket path is not accepted"
+        } else {
+            ""
+        };
         return Err(ConfigError::InvalidControlPlane {
             reason: format!(
-                "rpf_provider must be 'disabled', 'static', or an absolute socket path (got '{}')",
-                rpf
+                "rpf_provider must be 'disabled' or 'static' (got '{}'){}",
+                rpf, hint
             ),
         });
     }
@@ -2161,7 +2166,7 @@ mod tests {
     }
 
     #[test]
-    fn test_control_plane_config_valid_external() {
+    fn test_control_plane_config_rejects_socket_path() {
         let config = Config {
             pinning: HashMap::new(),
             rules: vec![],
@@ -2169,14 +2174,19 @@ mod tests {
             igmp: None,
             msdp: None,
             control_plane: Some(ControlPlaneConfig {
-                rpf_provider: "/var/run/babel-rpf.sock".to_string(),
+                rpf_provider: "/var/run/rpf.sock".to_string(),
                 external_neighbors_enabled: true,
                 event_buffer_size: 512,
             }),
             multicast_ttl: None,
         };
 
-        assert!(config.validate().is_ok());
+        match config.validate() {
+            Err(ConfigError::InvalidControlPlane { reason }) => {
+                assert!(reason.contains("socket path"), "{}", reason);
+            }
+            other => panic!("expected InvalidControlPlane, got {:?}", other),
+        }
     }
 
     #[test]
@@ -2188,7 +2198,7 @@ mod tests {
             igmp: None,
             msdp: None,
             control_plane: Some(ControlPlaneConfig {
-                rpf_provider: "invalid".to_string(), // Not disabled, static, or absolute path
+                rpf_provider: "invalid".to_string(), // Not disabled or static
                 external_neighbors_enabled: true,
                 event_buffer_size: 256,
             }),

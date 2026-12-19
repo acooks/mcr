@@ -95,6 +95,14 @@ impl Default for PimInterfaceConfig {
     }
 }
 
+/// Clear the bits of `addr` after the first `prefix_len` bits.
+fn mask_prefix(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(prefix_len.min(32)))
+        .unwrap_or(0);
+    Ipv4Addr::from(u32::from(addr) & mask)
+}
+
 /// Global PIM configuration
 #[derive(Debug, Clone, Default)]
 pub struct PimConfig {
@@ -102,8 +110,9 @@ pub struct PimConfig {
     pub router_id: Option<Ipv4Addr>,
     /// Per-interface configuration
     pub interfaces: HashMap<String, PimInterfaceConfig>,
-    /// Static RP mappings (group prefix -> RP address)
-    pub static_rp: HashMap<Ipv4Addr, Ipv4Addr>,
+    /// Static RP mappings ((group network, prefix length) -> RP address).
+    /// Use `set_static_rp` to add an entry: it masks the network.
+    pub static_rp: HashMap<(Ipv4Addr, u8), Ipv4Addr>,
     /// Our RP address (if we are an RP)
     pub rp_address: Option<Ipv4Addr>,
     /// Join/Prune period
@@ -115,19 +124,22 @@ pub struct PimConfig {
 }
 
 impl PimConfig {
-    /// Get the RP for a group (from static configuration)
+    /// Map the group prefix `group`/`prefix_len` to `rp`. MCR clears the
+    /// host bits of `group`. A `prefix_len` above 32 is 32.
+    pub fn set_static_rp(&mut self, group: Ipv4Addr, prefix_len: u8, rp: Ipv4Addr) {
+        let prefix_len = prefix_len.min(32);
+        self.static_rp
+            .insert((mask_prefix(group, prefix_len), prefix_len), rp);
+    }
+
+    /// Get the RP for a group from the static configuration. The entry
+    /// with the longest prefix that contains the group wins.
     pub fn get_rp_for_group(&self, group: Ipv4Addr) -> Option<Ipv4Addr> {
-        // Simple longest-prefix match on group address
-        // In practice, this would use a proper prefix trie
         self.static_rp
             .iter()
-            .filter(|(prefix, _)| {
-                // Check if group matches prefix (simplified - just exact match for now)
-                // A real implementation would check prefix length
-                **prefix == group || group.octets()[0] == prefix.octets()[0] // Same first octet
-            })
+            .filter(|((network, len), _)| mask_prefix(group, *len) == *network)
+            .max_by_key(|((_, len), _)| *len)
             .map(|(_, rp)| *rp)
-            .next()
     }
 
     /// Check if we are the RP for this group
@@ -170,8 +182,12 @@ pub enum PimEvent {
         source: Option<Ipv4Addr>,
         group: Ipv4Addr,
     },
-    /// Configure static RP
-    SetStaticRp { group: Ipv4Addr, rp: Ipv4Addr },
+    /// Configure a static RP for the group prefix `group`/`prefix_len`
+    SetStaticRp {
+        group: Ipv4Addr,
+        prefix_len: u8,
+        rp: Ipv4Addr,
+    },
     /// Set our RP address
     SetRpAddress { rp: Ipv4Addr },
     /// Direct-connect source detected (multicast traffic from source on DR interface)
@@ -416,6 +432,28 @@ pub struct PimState {
     pub sg: HashMap<(Ipv4Addr, Ipv4Addr), SGState>,
     /// Static RPF entries (source -> RPF info)
     pub static_rpf: HashMap<Ipv4Addr, RpfInfo>,
+    /// The upstream (*,G) and (S,G) state machines in the Joined state
+    /// (RFC 7761 §4.5.4, §4.5.5), keyed by (source, group); no source is
+    /// (*,G). An entry that is not here is in the NotJoined state. The key
+    /// stays after its (*,G) or (S,G) entry goes, so that MCR can still send
+    /// the Prune.
+    pub upstream_joins: HashMap<(Option<Ipv4Addr>, Ipv4Addr), UpstreamJoin>,
+    /// The (*,G) and (S,G) entries that want to join but have no upstream
+    /// neighbor: the kernel route has no gateway and the target is not a
+    /// PIM neighbor. MCR logs each one once.
+    pub upstream_unresolved: HashSet<(Option<Ipv4Addr>, Ipv4Addr)>,
+}
+
+/// Where MCR sent its Join for an upstream state machine in the Joined
+/// state: RPF'(*,G) or RPF'(S,G) (RFC 7761 §4.1.6)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamJoin {
+    /// The upstream interface, RPF_interface(RP(G)) or RPF_interface(S)
+    pub interface: String,
+    /// The upstream neighbor in the Join, RPF'(*,G) or RPF'(S,G)
+    pub neighbor: Ipv4Addr,
+    /// The RP for (*,G), the source for (S,G)
+    pub target: Ipv4Addr,
 }
 
 /// (*,G) shared tree state
@@ -427,12 +465,36 @@ pub struct StarGState {
     pub rp: Ipv4Addr,
     /// Upstream interface (toward RP)
     pub upstream_interface: Option<String>,
-    /// Downstream interfaces with Join state
+    /// The gateway of the kernel route to the RP (MRIB.next_hop(RP(G)),
+    /// RFC 7761 §4.1.6). None when the RP is directly connected or local.
+    pub rpf_gateway: Option<Ipv4Addr>,
+    /// Downstream interfaces: those a received PIM Join holds, and those
+    /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
+    /// The downstream interfaces that a received PIM Join holds, each with
+    /// the time its Join expires (the RFC 7761 §4.5.1 Expiry Timer). An
+    /// IGMP membership end does not remove these.
+    pub pim_joined: HashMap<String, Instant>,
     /// When this entry was created
     pub created_at: Instant,
     /// When this entry expires
     pub expires_at: Option<Instant>,
+}
+
+/// Hold `interface` in `pim_joined` for `holdtime` from now. A Join sets
+/// the Expiry Timer to the larger of its current value and the Holdtime
+/// (RFC 7761 §4.5.1 and §4.5.2). Returns the new expiry time.
+fn hold_join(
+    pim_joined: &mut HashMap<String, Instant>,
+    interface: &str,
+    holdtime: Duration,
+) -> Instant {
+    let new_expiry = Instant::now() + holdtime;
+    let expiry = pim_joined
+        .entry(interface.to_string())
+        .or_insert(new_expiry);
+    *expiry = (*expiry).max(new_expiry);
+    *expiry
 }
 
 impl StarGState {
@@ -442,7 +504,9 @@ impl StarGState {
             group,
             rp,
             upstream_interface: None,
+            rpf_gateway: None,
             downstream_interfaces: HashSet::new(),
+            pim_joined: HashMap::new(),
             created_at: Instant::now(),
             expires_at: None,
         }
@@ -474,8 +538,16 @@ pub struct SGState {
     pub group: Ipv4Addr,
     /// Upstream interface (toward source)
     pub upstream_interface: Option<String>,
-    /// Downstream interfaces with Join state
+    /// The gateway of the kernel route to the source (MRIB.next_hop(S),
+    /// RFC 7761 §4.1.6). None when the source is directly connected.
+    pub rpf_gateway: Option<Ipv4Addr>,
+    /// Downstream interfaces: those a received PIM Join holds, and those
+    /// with IGMP members of the group
     pub downstream_interfaces: HashSet<String>,
+    /// The downstream interfaces that a received PIM Join holds, each with
+    /// the time its Join expires (the RFC 7761 §4.5.2 Expiry Timer). An
+    /// IGMP membership end does not remove these.
+    pub pim_joined: HashMap<String, Instant>,
     /// Whether SPT bit is set
     pub spt_bit: bool,
     /// When this entry was created
@@ -491,7 +563,9 @@ impl SGState {
             source,
             group,
             upstream_interface: None,
+            rpf_gateway: None,
             downstream_interfaces: HashSet::new(),
+            pim_joined: HashMap::new(),
             spt_bit: false,
             created_at: Instant::now(),
             expires_at: None,
@@ -627,10 +701,20 @@ impl PimState {
                             .entry(*group)
                             .or_insert_with(|| StarGState::new(*group, rp));
                         state.add_downstream(interface, holdtime);
+                        let join_expiry = hold_join(&mut state.pim_joined, interface, holdtime);
 
                         timers.push(TimerRequest {
                             timer_type: TimerType::PimStarGExpiry { group: *group },
                             fire_at: Instant::now() + holdtime,
+                            replace_existing: true,
+                        });
+                        timers.push(TimerRequest {
+                            timer_type: TimerType::PimJoinExpiry {
+                                interface: interface.to_string(),
+                                source: None,
+                                group: *group,
+                            },
+                            fire_at: join_expiry,
                             replace_existing: true,
                         });
                     }
@@ -642,6 +726,7 @@ impl PimState {
                         .entry((*src, *group))
                         .or_insert_with(|| SGState::new(*src, *group));
                     state.add_downstream(interface, holdtime);
+                    let join_expiry = hold_join(&mut state.pim_joined, interface, holdtime);
 
                     timers.push(TimerRequest {
                         timer_type: TimerType::PimSGExpiry {
@@ -649,6 +734,15 @@ impl PimState {
                             group: *group,
                         },
                         fire_at: Instant::now() + holdtime,
+                        replace_existing: true,
+                    });
+                    timers.push(TimerRequest {
+                        timer_type: TimerType::PimJoinExpiry {
+                            interface: interface.to_string(),
+                            source: Some(*src),
+                            group: *group,
+                        },
+                        fire_at: join_expiry,
                         replace_existing: true,
                     });
                 }
@@ -662,12 +756,14 @@ impl PimState {
                     // (*,G) Prune
                     if let Some(state) = self.star_g.get_mut(group) {
                         state.remove_downstream(interface);
+                        state.pim_joined.remove(interface);
                     }
                 }
                 Some(src) => {
                     // (S,G) Prune
                     if let Some(state) = self.sg.get_mut(&(*src, *group)) {
                         state.remove_downstream(interface);
+                        state.pim_joined.remove(interface);
                     }
                 }
             }
@@ -835,11 +931,6 @@ impl PimState {
         match &self.config.rpf_provider {
             RpfProvider::Disabled => None,
             RpfProvider::Static => self.static_rpf.get(&source),
-            RpfProvider::External { .. } => {
-                // For external provider, we only check static entries here
-                // External lookups are handled asynchronously by the supervisor
-                self.static_rpf.get(&source)
-            }
         }
     }
 
@@ -848,17 +939,11 @@ impl PimState {
     pub fn check_rpf(&self, source: Ipv4Addr, interface: &str) -> bool {
         match &self.config.rpf_provider {
             RpfProvider::Disabled => true, // No RPF check
-            RpfProvider::Static | RpfProvider::External { .. } => {
-                match self.static_rpf.get(&source) {
-                    Some(rpf) => rpf.upstream_interface == interface,
-                    None => {
-                        // No RPF entry found - behavior depends on provider
-                        // For static: fail (must have explicit entry)
-                        // For external: could be pending lookup, allow for now
-                        matches!(self.config.rpf_provider, RpfProvider::External { .. })
-                    }
-                }
-            }
+            // Static: a source without an entry fails the check.
+            RpfProvider::Static => self
+                .static_rpf
+                .get(&source)
+                .is_some_and(|rpf| rpf.upstream_interface == interface),
         }
     }
 
@@ -1199,6 +1284,9 @@ impl PimJoinPruneBuilder {
     /// Encode a source address (IPv4)
     /// Format: addr_family(1) + encoding_type(1) + flags(1) + mask_len(1) + source(4)
     /// Flags: S=Sparse(0x04), W=WildCard(0x02), R=RPT(0x01)
+    ///
+    /// RFC 7761 4.9.1 and 4.9.5.1: S is always 1 for PIM-SM. A (*,G) entry
+    /// (Join or Prune) has W=1 and R=1. An (S,G) entry has W=0 and R=0.
     fn encode_source(source: Option<Ipv4Addr>, rp: Option<Ipv4Addr>) -> [u8; 8] {
         let (addr, flags) = match source {
             Some(s) => {
@@ -1206,9 +1294,9 @@ impl PimJoinPruneBuilder {
                 (s, 0x04) // S=1, W=0, R=0
             }
             None => {
-                // (*,G) entry: use RP address, W and R bits set
+                // (*,G) entry: use RP address, S, W and R bits set
                 let rp_addr = rp.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                (rp_addr, 0x06) // S=0, W=1, R=1 (0x04 | 0x02)
+                (rp_addr, 0x07) // S=1, W=1, R=1 (0x04 | 0x02 | 0x01)
             }
         };
         let octets = addr.octets();
@@ -1478,8 +1566,36 @@ mod tests {
         assert_eq!(num_joined, 1);
         assert_eq!(num_pruned, 0);
 
-        // Check joined source flags (WC=1, RPT=1 means flags=0x06)
-        assert_eq!(packet[28], 0x06); // W=1, R=1
+        // RFC 7761 4.9.5.1: a (*,G) entry has the WC and RPT bits set.
+        // A (*,G) entry has S (PIM-SM, 4.9.1), W and R (4.9.5.1) set: 0x07.
+        assert_eq!(packet[28], 0x07);
+        assert_eq!(packet[29], 32); // Mask length
+        assert_eq!(&packet[30..34], rp.octets());
+    }
+
+    #[test]
+    fn test_pim_join_prune_builder_prune_flags() {
+        let upstream: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let rp: Ipv4Addr = "10.0.0.9".parse().unwrap();
+        let source: Ipv4Addr = "192.168.1.100".parse().unwrap();
+
+        // (*,G) Prune: same encoding as a (*,G) Join, in the pruned list.
+        let mut builder = PimJoinPruneBuilder::new(upstream, 210);
+        builder.add_group(JoinPruneGroup::star_g_prune(group, rp));
+        let packet = builder.build();
+        assert_eq!(u16::from_be_bytes([packet[22], packet[23]]), 0);
+        assert_eq!(u16::from_be_bytes([packet[24], packet[25]]), 1);
+        assert_eq!(packet[28], 0x07); // S=1, W=1, R=1
+        assert_eq!(&packet[30..34], rp.octets());
+
+        // (S,G) Prune: S bit only.
+        let mut builder = PimJoinPruneBuilder::new(upstream, 210);
+        builder.add_group(JoinPruneGroup::sg_prune(group, source));
+        let packet = builder.build();
+        assert_eq!(u16::from_be_bytes([packet[24], packet[25]]), 1);
+        assert_eq!(packet[28], 0x04); // S=1, W=0, R=0
+        assert_eq!(&packet[30..34], source.octets());
     }
 
     #[test]
@@ -1542,13 +1658,69 @@ mod tests {
         assert!(state.has_downstream());
     }
 
+    /// The static RP lookup is a longest-prefix match. Prefixes with the
+    /// same first octet do not match each other's groups.
+    #[test]
+    fn static_rp_lookup_uses_longest_prefix() {
+        let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
+        let mut config = PimConfig::default();
+        config.set_static_rp(ip("239.2.0.0"), 16, ip("10.1.0.2"));
+        config.set_static_rp(ip("239.1.0.0"), 16, ip("10.1.0.1"));
+        config.set_static_rp(ip("239.0.0.0"), 8, ip("10.1.0.8"));
+        config.set_static_rp(ip("239.1.2.0"), 24, ip("10.1.0.24"));
+        config.set_static_rp(ip("239.1.2.3"), 32, ip("10.1.0.32"));
+        // The host bits of a prefix are cleared.
+        config.set_static_rp(ip("238.1.2.3"), 16, ip("10.2.0.1"));
+
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.1.1")),
+            Some(ip("10.1.0.1"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.2.9.9")),
+            Some(ip("10.1.0.2"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.3.1.1")),
+            Some(ip("10.1.0.8"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.2.9")),
+            Some(ip("10.1.0.24"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.2.3")),
+            Some(ip("10.1.0.32"))
+        );
+        assert_eq!(
+            config.get_rp_for_group(ip("238.1.9.9")),
+            Some(ip("10.2.0.1"))
+        );
+        // No entry contains these groups.
+        assert_eq!(config.get_rp_for_group(ip("238.2.0.1")), None);
+        assert_eq!(config.get_rp_for_group(ip("224.1.1.1")), None);
+    }
+
+    /// A /32 entry matches only its own group.
+    #[test]
+    fn static_rp_host_prefix_matches_only_its_group() {
+        let ip = |s: &str| -> Ipv4Addr { s.parse().unwrap() };
+        let mut config = PimConfig::default();
+        config.set_static_rp(ip("239.1.1.1"), 32, ip("10.0.0.1"));
+        assert_eq!(
+            config.get_rp_for_group(ip("239.1.1.1")),
+            Some(ip("10.0.0.1"))
+        );
+        assert_eq!(config.get_rp_for_group(ip("239.1.1.2")), None);
+        assert_eq!(config.get_rp_for_group(ip("239.9.9.9")), None);
+    }
+
     #[test]
     fn test_process_join_prune() {
         let mut state = PimState::new();
         state
             .config
-            .static_rp
-            .insert("239.0.0.0".parse().unwrap(), "10.0.0.1".parse().unwrap());
+            .set_static_rp("239.0.0.0".parse().unwrap(), 8, "10.0.0.1".parse().unwrap());
 
         // Process a (*,G) Join
         let joins = vec![(None, "239.1.1.1".parse().unwrap())];
@@ -1936,13 +2108,8 @@ mod tests {
         state.set_rpf_provider(RpfProvider::Static);
         assert!(matches!(state.config.rpf_provider, RpfProvider::Static));
 
-        state.set_rpf_provider(RpfProvider::External {
-            socket_path: "/tmp/rpf.sock".to_string(),
-        });
-        assert!(matches!(
-            state.config.rpf_provider,
-            RpfProvider::External { .. }
-        ));
+        state.set_rpf_provider(RpfProvider::Disabled);
+        assert!(matches!(state.config.rpf_provider, RpfProvider::Disabled));
     }
 
     #[test]
@@ -2103,26 +2270,8 @@ mod tests {
     }
 
     #[test]
-    fn test_check_rpf_external_no_entry() {
-        let mut state = PimState::new();
-        state.set_rpf_provider(RpfProvider::External {
-            socket_path: "/tmp/rpf.sock".to_string(),
-        });
-
-        // With external provider and no cached entry, allow (pending lookup)
-        assert!(state.check_rpf("10.1.0.1".parse().unwrap(), "eth0"));
-    }
-
-    #[test]
     fn test_rpf_provider_display() {
         assert_eq!(RpfProvider::Disabled.to_string(), "disabled");
         assert_eq!(RpfProvider::Static.to_string(), "static");
-        assert_eq!(
-            RpfProvider::External {
-                socket_path: "/tmp/rpf.sock".to_string()
-            }
-            .to_string(),
-            "external:/tmp/rpf.sock"
-        );
     }
 }

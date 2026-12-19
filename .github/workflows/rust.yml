@@ -47,6 +47,17 @@ jobs:
     - name: Install rumdl
       run: command -v rumdl >/dev/null || cargo install rumdl
 
+    # The #[ignore] unit tests need a network namespace, and two of them
+    # need root in the initial user namespace (SO_RCVBUFFORCE and the
+    # task_delayacct sysctl). Run all of them as root in a new network
+    # namespace. sudo avoids the AppArmor limit on unprivileged user
+    # namespaces on Ubuntu runners.
+    - name: Run ignored unit tests in a network namespace
+      run: |
+        TEST_BINARY=$(cargo test --lib --no-run --message-format=json 2>/dev/null | jq -r 'select(.target.kind[0] == "lib" and .executable != null) | .executable')
+        test -n "$TEST_BINARY"
+        sudo unshare --net sh -c 'ip link set lo up && exec "$0" --ignored --test-threads=1' "$TEST_BINARY"
+
     - name: Install socat (for topology tests)
       run: sudo apt-get update && sudo apt-get install -y socat
 
@@ -97,7 +108,10 @@ jobs:
       run: rumdl check --config .markdownlint.json
 
     - name: Run Clippy linter
-      run: cargo clippy --all-targets --features integration_test -- -D warnings
+      run: cargo clippy --all-targets -- -D warnings
+
+    - name: Check unsafe code count
+      run: ./scripts/check_unsafe.sh
 
     - name: Install cargo-audit
       run: command -v cargo-audit >/dev/null || cargo install cargo-audit

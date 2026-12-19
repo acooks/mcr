@@ -226,7 +226,8 @@ pub enum Command {
         #[clap(long, default_value = "lo")]
         interface: String,
 
-        /// Number of data plane workers to spawn. Defaults to number of CPU cores.
+        /// Workers for each interface that the startup configuration names
+        /// and does not pin. Defaults to the number of CPUs.
         #[arg(long)]
         num_workers: Option<usize>,
     },
@@ -459,7 +460,7 @@ pub enum SupervisorCommand {
         interface: Option<String>,
     },
     // --- RPF Commands ---
-    /// Set the RPF provider (disabled, static, or external socket)
+    /// Set the RPF provider (disabled or static)
     SetRpfProvider {
         provider: RpfProvider,
     },
@@ -643,11 +644,6 @@ pub enum RpfProvider {
     Disabled,
     /// Use static RPF entries only
     Static,
-    /// Query external Unix socket for RPF information
-    External {
-        /// Path to the external RPF provider socket
-        socket_path: String,
-    },
 }
 
 impl std::fmt::Display for RpfProvider {
@@ -655,7 +651,6 @@ impl std::fmt::Display for RpfProvider {
         match self {
             RpfProvider::Disabled => write!(f, "disabled"),
             RpfProvider::Static => write!(f, "static"),
-            RpfProvider::External { socket_path } => write!(f, "external:{}", socket_path),
         }
     }
 }
@@ -1078,6 +1073,12 @@ pub enum RelayCommand {
     },
     /// Synchronize the complete ruleset - used when workers start to ensure they have all existing rules
     SyncRules(Vec<ForwardingRule>),
+    /// The decap listener for UDP `port` on the worker's interface. The
+    /// supervisor binds it and sends the socket with this frame as
+    /// SCM_RIGHTS, before the rules that name the port.
+    DecapListener {
+        port: u16,
+    },
     Shutdown,
     /// Ping command for readiness check - workers should respond when fully initialized
     Ping,
@@ -1109,6 +1110,7 @@ impl RelayCommand {
             RelayCommand::AddRule(rule) => Some(rule.rule_id.clone()),
             RelayCommand::RemoveRule { rule_id } => Some(rule_id.clone()),
             RelayCommand::SyncRules(_) => None,
+            RelayCommand::DecapListener { .. } => None,
             RelayCommand::Shutdown => None,
             RelayCommand::Ping => None,
             RelayCommand::SetLogLevel { .. } => None,

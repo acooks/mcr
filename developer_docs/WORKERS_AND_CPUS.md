@@ -16,8 +16,8 @@ This document tells how MCR assigns workers to interfaces and CPUs, how the kern
 ```mermaid
 flowchart LR
     S[Supervisor]
-    E0[eth0] --> G0["Fanout group N"]
-    E1[eth1] --> G1["Fanout group N+1"]
+    E0[eth0] --> G0["Fanout group A"]
+    E1[eth1] --> G1["Fanout group B"]
     G0 --> W0["Worker: eth0, core 0"]
     G0 --> W1["Worker: eth0, core 1"]
     G1 --> W2["Worker: eth1, core 0"]
@@ -40,11 +40,12 @@ To keep the number of workers low on a host with many interfaces, give each inte
 
 ## Fanout Groups
 
-- **Group ID:** At startup, the supervisor sets a base ID. The base is the low 16 bits of its PID when the worker count (`--num-workers` or its default) is more than 1. Otherwise the base is 0. Each new interface takes the next ID (`next_fanout_group_id`). An interface keeps its ID until the supervisor stops, so a restarted worker joins the same group.
-- **ID 0:** A socket with group ID 0 joins no fanout group.
+- **Each interface has a group:** Every capture socket joins a fanout group, also when the interface has only one worker. The workers of one interface share one group. Different interfaces, and different supervisors, have different groups.
+- **Group ID:** The kernel selects the ID. The first socket of an interface joins with `PACKET_FANOUT_FLAG_UNIQUEID`. The kernel then makes a group with an ID that no other group in the network namespace has. The supervisor reads the ID with `getsockopt(PACKET_FANOUT)`, and the next sockets of the interface join with that ID (`WorkerManager::open_capture_socket` in `src/supervisor/worker_manager.rs`). The ID can be any 16-bit value, 0 included.
+- **Group lifetime:** The kernel keeps a group while one of its sockets is open. The supervisor keeps its copy of each capture socket until it reaps the worker. Thus the group of an interface stays open while the supervisor knows of one of its workers, and a restarted worker joins it. When the supervisor has reaped all the workers of an interface, the group is closed, and the next worker makes a new group with a new ID. The supervisor opens the sockets of an interface one at a time, so two workers that start together cannot make two groups.
 - **Mode:** `PACKET_FANOUT_CPU` with `PACKET_FANOUT_FLAG_IGNORE_OUTGOING`. MCR does not set `PACKET_FANOUT_FLAG_ROLLOVER`. Thus a worker with a full ring drops frames, also when the other workers of the interface are idle. The worker counts these frames in `capture_dropped`.
 - **Selection:** The kernel gives frames from CPU c to member c mod n, for n members numbered in the order that they joined. If the receiving CPUs do not give all values from 0 to n−1, some workers get no frames. For example, with 4 workers and frames on CPUs 0 and 1 only, two workers stay idle.
-- **Worker exit:** When a worker exits, the kernel removes its socket from the group. The other workers of the interface then receive all frames until the replacement joins.
+- **Worker exit:** When the supervisor reaps a worker that exited, the kernel removes its socket from the group. The other workers of the interface then receive all frames until the replacement joins. The supervisor reaps workers on its health check, every 250 ms. Until then the socket stays in the group, and the frames that the kernel gives it are lost.
 
 ## Path of a Frame
 
@@ -120,14 +121,13 @@ For the worker count and the `pinning` entry, see [REFERENCE.md](../user_docs/RE
 
 ## Interface Re-create
 
-When an interface is deleted and created again, the supervisor stops its workers and starts new ones on the new interface. The new workers join the same group ID. For the checks and the order of events, see [ARCHITECTURE.md](./ARCHITECTURE.md#interface-re-create).
+When an interface is deleted and created again, the supervisor stops its workers and starts new ones on the new interface. When the supervisor has reaped all the old workers, their group is closed. The new workers make a new group, with a new ID. For the checks and the order of events, see [ARCHITECTURE.md](./ARCHITECTURE.md#interface-re-create).
 
 ## Limits
 
 - The design (D21, D23) has one worker for each CPU core and assigns rules to cores. The code does not assign rules to cores.
 - A worker captures on only one interface. No worker serves more than one interface.
-- **Base ID 0:** The base ID is 0 with `--num-workers 1`, on a host with one CPU, or when the low 16 bits of the PID are 0. The first interface then has no fanout group. If that interface has a `pinning` entry with two or more cores, each of its workers receives every frame. Each packet is then relayed more than one time. A later interface whose ID wraps to 0 has the same problem.
-- **Two supervisors:** Group IDs are unique only in one supervisor. The kernel matches a group ID against all sockets in the network namespace. Two supervisors in one namespace can use the same ID. A worker of the second supervisor then joins the group of the first on the same interface, or fails to start on a different interface.
+- **Other programs:** The kernel selects a free ID when MCR makes a group. A different program that joins groups with IDs that it selects itself can select the ID of an MCR group. If it uses the same fanout mode on the same interface, it then shares the frames of that group.
 
 ## References
 

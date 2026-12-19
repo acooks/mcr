@@ -4,13 +4,19 @@
 // This module provides abstractions for integration testing of the multicast relay.
 // All tests require root privileges to create network namespaces and veth interfaces.
 
-/// Check if running as root; if not, fail the test with a clear message.
+/// Skip the test when the process is not root.
 ///
 /// Integration tests require root privileges for creating network namespaces
 /// and veth pairs (CAP_SYS_ADMIN). This is different from mcrd runtime which
 /// only needs CAP_NET_RAW, CAP_SETUID, CAP_SETGID.
 ///
-/// Use this macro at the start of every test function:
+/// Without root, the macro writes a `SKIPPED` line to stderr and returns
+/// from the test, so the test passes without running. The line goes to
+/// the stderr file descriptor, not through `eprintln!`, so the test
+/// harness does not capture it: each skip is visible.
+///
+/// Use this macro at the start of every test function. The function must
+/// return `()` or `Result<(), E>`:
 ///
 /// ```rust,ignore
 /// #[test]
@@ -23,13 +29,38 @@
 macro_rules! require_root {
     () => {
         if !nix::unistd::geteuid().is_root() {
-            panic!(
-                "This test requires root privileges for network namespace creation.\n\
-                 Run with: sudo -E cargo test --test integration -- --test-threads=1\n\
-                 Or:       just test-integration"
-            );
+            $crate::common::report_skip("needs root for network namespaces and veth pairs");
+            return $crate::common::Skipped::skipped();
         }
     };
+}
+
+/// The value that a test function returns when `require_root!` skips it.
+pub trait Skipped {
+    fn skipped() -> Self;
+}
+
+impl Skipped for () {
+    fn skipped() -> Self {}
+}
+
+impl<E> Skipped for Result<(), E> {
+    fn skipped() -> Self {
+        Ok(())
+    }
+}
+
+/// Write a `SKIPPED` line for the current test to the stderr file
+/// descriptor. The test harness captures `eprintln!` output, but not a
+/// direct write to `std::io::stderr()`.
+pub fn report_skip(reason: &str) {
+    use std::io::Write;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("<unknown test>");
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED {test}: {reason}. Run: just test-integration"
+    );
 }
 
 pub mod control_client;

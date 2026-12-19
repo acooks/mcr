@@ -3,13 +3,18 @@
 # Tunnel Interface Multicast Capability Test
 #
 # This test validates:
-# - Multicast capability detection for different tunnel types
-# - MCR warnings for non-multicast-capable interfaces
-# - Multicast forwarding over GRE tunnels (which support multicast)
+# - The IFF_MULTICAST flag of a GRE tunnel, an IPIP tunnel and a veth pair
+# - MCR warns when IGMP or PIM is enabled on an interface without
+#   IFF_MULTICAST (the IPIP tunnel)
+# - MCR continues to run after the warning
 #
-# Tunnel types tested:
-# - GRE with multicast mode: Should support multicast (IFF_MULTICAST set)
-# - IPIP (point-to-point): Does NOT support multicast (no IFF_MULTICAST)
+# It does not send packets. It does not test forwarding over a tunnel.
+#
+# Interfaces tested:
+# - GRE: the flag is logged only; it depends on the kernel and the
+#   tunnel configuration
+# - IPIP (point-to-point): expected without IFF_MULTICAST
+# - veth: expected with IFF_MULTICAST
 #
 # Network isolation: Runs in isolated network namespace (unshare --net)
 #

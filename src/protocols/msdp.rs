@@ -34,8 +34,9 @@
 //! | Hold | 75s | Peer dead if no message received |
 //! | SA Cache | ~60s | Entry expiry |
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::{PacketBuilder, TimerRequest, TimerType};
@@ -54,6 +55,38 @@ pub const DEFAULT_SA_CACHE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// MSDP well-known port
 pub const MSDP_PORT: u16 = 639;
+
+/// The addresses of the configured MSDP peers.
+///
+/// `MsdpState` changes the set when it adds or removes a peer. The TCP
+/// runner reads it to close a connection from an address that is not a
+/// configured peer.
+#[derive(Debug, Clone, Default)]
+pub struct MsdpPeerSet(Arc<RwLock<HashSet<Ipv4Addr>>>);
+
+impl MsdpPeerSet {
+    /// Return true if `addr` is a configured peer.
+    pub fn contains(&self, addr: Ipv4Addr) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&addr)
+    }
+
+    fn insert(&self, addr: Ipv4Addr) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(addr);
+    }
+
+    fn remove(&self, addr: Ipv4Addr) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&addr);
+    }
+}
 
 /// SA flood request - returned by state machine methods when SA needs to be flooded
 #[derive(Debug, Clone)]
@@ -428,6 +461,8 @@ pub struct MsdpState {
     pub sa_cache: HashMap<(Ipv4Addr, Ipv4Addr, Ipv4Addr), SaCacheEntry>,
     /// Mesh groups, keyed by group name
     pub mesh_groups: HashMap<String, Vec<Ipv4Addr>>,
+    /// Addresses of the peers in `peers`, shared with the TCP runner
+    configured_peers: MsdpPeerSet,
 }
 
 impl Default for MsdpState {
@@ -444,7 +479,14 @@ impl MsdpState {
             peers: HashMap::new(),
             sa_cache: HashMap::new(),
             mesh_groups: HashMap::new(),
+            configured_peers: MsdpPeerSet::default(),
         }
+    }
+
+    /// Return a handle to the set of configured peer addresses. The set
+    /// follows later calls to `add_peer` and `remove_peer`.
+    pub fn configured_peers(&self) -> MsdpPeerSet {
+        self.configured_peers.clone()
     }
 
     /// Add a peer
@@ -462,6 +504,7 @@ impl MsdpState {
 
         let peer = MsdpPeer::new(config);
         self.peers.insert(peer_addr, peer);
+        self.configured_peers.insert(peer_addr);
 
         // If MSDP is enabled, schedule connection attempt
         if self.config.enabled {
@@ -477,6 +520,7 @@ impl MsdpState {
 
     /// Remove a peer
     pub fn remove_peer(&mut self, peer_addr: Ipv4Addr) {
+        self.configured_peers.remove(peer_addr);
         if let Some(peer) = self.peers.remove(&peer_addr) {
             // Remove from mesh group
             if let Some(ref group_name) = peer.config.mesh_group {
@@ -1175,6 +1219,22 @@ mod tests {
 
         assert!(!state.peers.contains_key(&"10.0.0.1".parse().unwrap()));
         assert!(state.sa_cache.is_empty()); // SA should be removed
+    }
+
+    #[test]
+    fn test_configured_peer_set_follows_add_and_remove() {
+        let mut state = MsdpState::new();
+        // The handle is taken before the peer is added, as the TCP
+        // runner takes it at start.
+        let set = state.configured_peers();
+        let peer: Ipv4Addr = "10.0.0.1".parse().unwrap();
+
+        assert!(!set.contains(peer));
+        state.add_peer(MsdpPeerConfig::new(peer));
+        assert!(set.contains(peer));
+        assert!(!set.contains("10.0.0.9".parse().unwrap()));
+        state.remove_peer(peer);
+        assert!(!set.contains(peer));
     }
 
     #[test]

@@ -5,7 +5,7 @@ Cargo builds one test binary, `integration`, from `tests/integration.rs` and the
 
 ## Requirements
 
-- Root. Each test calls `require_root!()`, which panics without root, so the test fails.
+- Root. Each test calls `require_root!()`. Without root, the macro writes a `SKIPPED <test>` line to stderr and the test passes without running. The harness does not capture this line.
 - The release binaries in `target/release/`. Build them as your own user.
 - One test thread (`--test-threads=1`).
 
@@ -49,7 +49,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `multi_interface` | Workers for each input interface, rule names, removal of a rule by name. |
 | `layerless_capture` | Capture on an interface without a link-layer header (`ARPHRD_NONE`, a TUN interface). |
 | `cli_functional` | `mcrctl` commands with a supervisor that runs. |
-| `supervisor_resilience` | Worker restart after a kill. Recovery after an interface is deleted, made again, renamed or set down. |
+| `supervisor_resilience` | Worker restart after a kill. The supervisor keeps running after SIGHUP. Recovery after an interface is deleted, made again, renamed or set down. |
 | `supervisor_death` | The workers exit when the supervisor dies. |
 | `control_socket_responsiveness` | The control socket answers during worker restarts. |
 | `protocol_igmp` | IGMP reports, leaves and the querier. |

@@ -10,7 +10,7 @@ MCR needs. To report a vulnerability, see the
 | Process | Privileges | Function |
 | --- | --- | --- |
 | Supervisor (`mcrd supervisor`) | Root, or the capabilities below | Creates the capture sockets, starts the workers, holds the rules, serves the control socket. |
-| Worker (`mcrd worker`) | User `nobody` with `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` | Relays packets. |
+| Worker (`mcrd worker`) | User `nobody` with `CAP_NET_RAW` | Relays packets. |
 | `mcrctl` | Access to the control socket | Sends commands to the supervisor. |
 
 The supervisor does not relay packets. But with IGMP, PIM-SM or MSDP
@@ -23,13 +23,18 @@ full privileges.
    interface. This needs `CAP_NET_RAW`.
 2. The supervisor starts the worker process. The worker gets a socket pair as
    file descriptor 3, a pipe for its log and a pipe for its statistics.
-3. The supervisor sends the command socket and the capture socket to the
-   worker with `SCM_RIGHTS`.
-4. The worker creates the UDP socket that it uses for decap rules.
-5. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
+3. The worker changes to UID 65534 and GID 65534 (`nobody`). This needs
    `CAP_SETUID` and `CAP_SETGID`.
-6. The worker keeps `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` and drops all
-   other capabilities.
+4. The worker keeps `CAP_NET_RAW` and drops all other capabilities. It does
+   this before it starts other threads, because a thread keeps the
+   capabilities that it had when it started.
+5. The worker receives the command socket and the capture socket from the
+   supervisor with `SCM_RIGHTS`.
+
+The supervisor also opens the UDP listener of each decap rule. It binds the
+listener to the input interface and the port, and sends it to the workers of
+the interface on the command socket with `SCM_RIGHTS`. Thus a decap rule can
+use a port below 1024, which needs `CAP_NET_BIND_SERVICE`.
 
 The channels between the supervisor and a worker are socket pairs and pipes.
 They have no path in the filesystem, thus other processes cannot open them.
@@ -49,7 +54,8 @@ can do these things:
   not only on the interfaces in its rules.
 - Read all files that the user `nobody` can read.
 
-The worker does not have `CAP_SETUID`, `CAP_SETGID` or `CAP_NET_ADMIN`.
+The worker does not have `CAP_SETUID`, `CAP_SETGID`, `CAP_NET_ADMIN` or
+`CAP_NET_BIND_SERVICE`.
 
 ## Capabilities
 
@@ -57,12 +63,12 @@ The worker does not have `CAP_SETUID`, `CAP_SETGID` or `CAP_NET_ADMIN`.
 | --- | --- | --- |
 | `CAP_NET_RAW` | Yes | The supervisor creates capture sockets, and the raw sockets for IGMP and PIM-SM. The worker creates Forward and ESP egress sockets. |
 | `CAP_SETUID`, `CAP_SETGID` | Yes | The worker changes to the user `nobody`. |
-| `CAP_NET_BIND_SERVICE` | Yes | The worker keeps it. The supervisor also needs it for MSDP, which listens on TCP port 639. |
+| `CAP_NET_BIND_SERVICE` | No | The supervisor needs it for MSDP, which listens on TCP port 639, and for a decap rule on a UDP port below 1024. |
 | `CAP_NET_ADMIN` | No | The supervisor sets the queue of a capture socket above `net.core.rmem_max`. The IGMP querier sets its interface to receive all multicast. |
 
 A worker can keep only a capability that the supervisor has. If the
-supervisor does not have `CAP_NET_BIND_SERVICE`, the worker stops with
-`capset failure`.
+supervisor does not have `CAP_NET_RAW`, `CAP_SETUID` and `CAP_SETGID`, the
+worker stops when it drops its privileges.
 
 Without `CAP_NET_ADMIN`, the kernel limits the queue of a capture socket to
 `net.core.rmem_max`. See [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
@@ -80,8 +86,10 @@ There are three methods:
 - Set file capabilities on `mcrd` with `setcap`, or with `just set-caps` in
   the source tree.
 
-The unit file and `just set-caps` give `CAP_NET_RAW`, `CAP_SETUID` and
-`CAP_SETGID`. Add the other capabilities from the table.
+The unit file and `just set-caps` give the necessary capabilities:
+`CAP_NET_RAW`, `CAP_SETUID` and `CAP_SETGID`. Add the other capabilities
+from the table if you use their functions. `just test-caps` starts the
+supervisor without root and examines the workers.
 
 In a container, give the container the same capabilities.
 
@@ -121,6 +129,22 @@ sudo mcrd supervisor --control-socket-path /run/mcr/mcrd.sock
   `MemoryDenyWriteExecute` and `LockPersonality` are on.
 
 `packaging/systemd/mcrd.sysusers` creates the user `mcr`.
+
+The unit gives only the necessary capabilities. MSDP, a decap rule on a port
+below 1024, and the other uses of `CAP_NET_ADMIN` in [Capabilities](#capabilities)
+need more. Add them with a drop-in, in both lines:
+
+```bash
+sudo systemctl edit mcrd
+```
+
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_NET_BIND_SERVICE
+```
+
+The workers do not get the added capabilities.
 
 ## Scope
 

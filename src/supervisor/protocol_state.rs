@@ -25,7 +25,7 @@ use crate::{log_debug, log_info, log_warning, ForwardingRule};
 use super::actions::{MribAction, OutgoingPacket, ProtocolHandlerResult, ProtocolType};
 use super::socket_helpers;
 use super::{
-    get_interface_ipv4, lookup_rpf_interface, parse_group_prefix, parse_pim_join_prune,
+    get_interface_ipv4, lookup_rpf_route, parse_group_prefix, parse_pim_join_prune,
     EventSubscriptionManager,
 };
 
@@ -263,8 +263,10 @@ impl ProtocolState {
 
         // Add static RP mappings
         for rp_config in &config.static_rp {
-            if let Ok(group) = parse_group_prefix(&rp_config.group) {
-                self.pim_state.config.static_rp.insert(group, rp_config.rp);
+            if let Ok((group, prefix_len)) = parse_group_prefix(&rp_config.group) {
+                self.pim_state
+                    .config
+                    .set_static_rp(group, prefix_len, rp_config.rp);
             }
         }
 
@@ -407,163 +409,13 @@ impl ProtocolState {
                                     },
                                 );
 
-                                // If PIM is enabled, create (*,G) route towards RP
-                                if self.pim_enabled {
-                                    // Check if we already have a (*,G) route for this group
-                                    if !self.pim_state.star_g.contains_key(&group) {
-                                        // Look up RP for this group
-                                        if let Some(rp) =
-                                            self.pim_state.config.get_rp_for_group(group)
-                                        {
-                                            // Do RPF lookup towards RP to get upstream interface
-                                            let upstream_interface = lookup_rpf_interface(rp);
-
-                                            if let Some(ref upstream) = upstream_interface {
-                                                log_info!(
-                                                    self.logger,
-                                                    Facility::Supervisor,
-                                                    &format!(
-                                                        "IGMP triggered (*,{}) route creation: RP={}, upstream={}",
-                                                        group, rp, upstream
-                                                    )
-                                                );
-                                            }
-
-                                            // Create (*,G) state in PIM
-                                            let mut star_g_state =
-                                                crate::protocols::pim::StarGState::new(group, rp);
-                                            star_g_state.upstream_interface =
-                                                upstream_interface.clone();
-                                            // The IGMP interface is a downstream
-                                            star_g_state
-                                                .downstream_interfaces
-                                                .insert(interface.clone());
-                                            star_g_state.expires_at =
-                                                Some(now + Duration::from_secs(210)); // Default PIM holdtime
-
-                                            // Add route to MRIB
-                                            let route =
-                                                crate::mroute::StarGRoute::from(&star_g_state);
-                                            result.add_action(MribAction::AddStarGRoute(route));
-
-                                            // Store in PIM state
-                                            self.pim_state.star_g.insert(group, star_g_state);
-
-                                            result.notify(
-                                                crate::ProtocolEventNotification::PimRouteChange {
-                                                    route_type: crate::PimTreeType::StarG,
-                                                    group,
-                                                    source: None,
-                                                    action: crate::RouteAction::Add,
-                                                    timestamp: unix_timestamp(),
-                                                },
-                                            );
-
-                                            // Send PIM Join towards RP on the upstream interface
-                                            if let Some(ref upstream_iface) = upstream_interface {
-                                                // Check if we have PIM enabled on the upstream interface
-                                                if let Some(upstream_state) =
-                                                    self.pim_state.get_interface(upstream_iface)
-                                                {
-                                                    use crate::protocols::pim::{
-                                                        PimJoinPruneBuilder, ALL_PIM_ROUTERS,
-                                                    };
-                                                    use crate::protocols::PacketBuilder;
-
-                                                    // The upstream neighbor is the RPF neighbor towards the RP
-                                                    // For directly connected RPs, this is the RP itself
-                                                    // For non-directly-connected RPs, use any neighbor as next-hop
-                                                    // Note: DO NOT use designated_router - that could be ourselves!
-                                                    let upstream_neighbor = if upstream_state
-                                                        .neighbors
-                                                        .contains_key(&rp)
-                                                    {
-                                                        rp // RP is directly connected
-                                                    } else {
-                                                        upstream_state
-                                                            .neighbors
-                                                            .keys()
-                                                            .next()
-                                                            .copied()
-                                                            .unwrap_or(rp)
-                                                    };
-
-                                                    let builder = PimJoinPruneBuilder::star_g_join(
-                                                        upstream_neighbor,
-                                                        group,
-                                                        rp,
-                                                    );
-                                                    let packet_data = builder.build();
-
-                                                    result.send_packet(OutgoingPacket {
-                                                        protocol: ProtocolType::Pim,
-                                                        interface: upstream_iface.clone(),
-                                                        destination: ALL_PIM_ROUTERS,
-                                                        source: Some(upstream_state.address),
-                                                        data: packet_data,
-                                                    });
-
-                                                    log_info!(
-                                                        self.logger,
-                                                        Facility::Supervisor,
-                                                        &format!(
-                                                            "PIM: Sending (*,{}) Join to {} on {}",
-                                                            group,
-                                                            upstream_neighbor,
-                                                            upstream_iface
-                                                        )
-                                                    );
-
-                                                    // Schedule Join/Prune refresh timer
-                                                    result.add_timers(vec![TimerRequest {
-                                                        timer_type: TimerType::PimJoinPrune {
-                                                            interface: upstream_iface.clone(),
-                                                            group,
-                                                        },
-                                                        fire_at: now
-                                                            + crate::protocols::pim::DEFAULT_JOIN_PRUNE_PERIOD,
-                                                        replace_existing: true,
-                                                    }]);
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        // Route exists - add this interface as downstream
-                                        if let Some(star_g_state) =
-                                            self.pim_state.star_g.get_mut(&group)
-                                        {
-                                            if !star_g_state
-                                                .downstream_interfaces
-                                                .contains(&interface)
-                                            {
-                                                star_g_state
-                                                    .downstream_interfaces
-                                                    .insert(interface.clone());
-                                                // Update MRIB with new downstream
-                                                let route = crate::mroute::StarGRoute::from(
-                                                    star_g_state as &_,
-                                                );
-                                                result.add_action(MribAction::AddStarGRoute(route));
-
-                                                // H4.1 fix: Ensure Join/Prune refresh timer is active
-                                                // when adding downstream to existing route
-                                                if let Some(ref upstream_iface) =
-                                                    star_g_state.upstream_interface
-                                                {
-                                                    result.add_timers(vec![TimerRequest {
-                                                        timer_type: TimerType::PimJoinPrune {
-                                                            interface: upstream_iface.clone(),
-                                                            group,
-                                                        },
-                                                        fire_at: now
-                                                            + crate::protocols::pim::DEFAULT_JOIN_PRUNE_PERIOD,
-                                                        replace_existing: true,
-                                                    }]);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                self.add_igmp_downstream_to_pim(
+                                    &interface,
+                                    group,
+                                    now,
+                                    false,
+                                    &mut result,
+                                );
                             }
                         }
                         0x17 => {
@@ -624,142 +476,13 @@ impl ProtocolState {
                                 timestamp: unix_timestamp(),
                             });
 
-                            // If PIM is enabled, create (*,G) route towards RP
-                            if self.pim_enabled && !self.pim_state.star_g.contains_key(&group) {
-                                if let Some(rp) = self.pim_state.config.get_rp_for_group(group) {
-                                    let upstream_interface = lookup_rpf_interface(rp);
-
-                                    if let Some(ref upstream) = upstream_interface {
-                                        log_info!(
-                                                self.logger,
-                                                Facility::Supervisor,
-                                                &format!(
-                                                    "IGMP (passive) triggered (*,{}) route creation: RP={}, upstream={}",
-                                                    group, rp, upstream
-                                                )
-                                            );
-                                    }
-
-                                    // Create (*,G) state in PIM
-                                    let mut star_g_state =
-                                        crate::protocols::pim::StarGState::new(group, rp);
-                                    star_g_state.upstream_interface = upstream_interface.clone();
-                                    star_g_state.downstream_interfaces.insert(interface.clone());
-                                    star_g_state.expires_at = Some(now + Duration::from_secs(210));
-
-                                    // Add route to MRIB
-                                    let route = crate::mroute::StarGRoute::from(&star_g_state);
-                                    result.add_action(MribAction::AddStarGRoute(route));
-
-                                    // Store in PIM state
-                                    self.pim_state.star_g.insert(group, star_g_state);
-
-                                    result.notify(
-                                        crate::ProtocolEventNotification::PimRouteChange {
-                                            route_type: crate::PimTreeType::StarG,
-                                            group,
-                                            source: None,
-                                            action: crate::RouteAction::Add,
-                                            timestamp: unix_timestamp(),
-                                        },
-                                    );
-
-                                    // Send PIM Join towards RP on the upstream interface
-                                    if let Some(ref upstream_iface) = upstream_interface {
-                                        if let Some(upstream_state) =
-                                            self.pim_state.get_interface(upstream_iface)
-                                        {
-                                            use crate::protocols::pim::{
-                                                PimJoinPruneBuilder, ALL_PIM_ROUTERS,
-                                            };
-                                            use crate::protocols::PacketBuilder;
-
-                                            // The upstream neighbor should be:
-                                            // 1. The RP if it's a neighbor on this interface (directly connected)
-                                            // 2. Any neighbor on this interface (as RPF next-hop)
-                                            // 3. Fallback to RP address (won't reach if not directly connected)
-                                            // Note: DO NOT use designated_router - that could be ourselves!
-                                            let upstream_neighbor =
-                                                if upstream_state.neighbors.contains_key(&rp) {
-                                                    rp // RP is directly connected
-                                                } else {
-                                                    // Use first neighbor as RPF next-hop, or fallback to RP
-                                                    upstream_state
-                                                        .neighbors
-                                                        .keys()
-                                                        .next()
-                                                        .copied()
-                                                        .unwrap_or(rp)
-                                                };
-
-                                            let builder = PimJoinPruneBuilder::star_g_join(
-                                                upstream_neighbor,
-                                                group,
-                                                rp,
-                                            );
-                                            let packet_data = builder.build();
-
-                                            result.send_packet(OutgoingPacket {
-                                                protocol: ProtocolType::Pim,
-                                                interface: upstream_iface.clone(),
-                                                destination: ALL_PIM_ROUTERS,
-                                                source: Some(upstream_state.address),
-                                                data: packet_data,
-                                            });
-
-                                            log_info!(
-                                                    self.logger,
-                                                    Facility::Supervisor,
-                                                    &format!(
-                                                        "PIM: Sending (*,{}) Join to {} on {} (passive IGMP trigger)",
-                                                        group, upstream_neighbor, upstream_iface
-                                                    )
-                                                );
-
-                                            // Schedule Join/Prune refresh timer
-                                            result.add_timers(vec![TimerRequest {
-                                                    timer_type: TimerType::PimJoinPrune {
-                                                        interface: upstream_iface.clone(),
-                                                        group,
-                                                    },
-                                                    fire_at: now
-                                                        + crate::protocols::pim::DEFAULT_JOIN_PRUNE_PERIOD,
-                                                    replace_existing: true,
-                                                }]);
-                                        }
-                                    }
-                                }
-                            } else if self.pim_enabled {
-                                // H4.2 fix: Route exists - add this interface as downstream
-                                // (mirrors active IGMP path at lines 536-577)
-                                if let Some(star_g_state) = self.pim_state.star_g.get_mut(&group) {
-                                    if !star_g_state.downstream_interfaces.contains(&interface) {
-                                        star_g_state
-                                            .downstream_interfaces
-                                            .insert(interface.clone());
-
-                                        // Update MRIB with new downstream
-                                        let route =
-                                            crate::mroute::StarGRoute::from(star_g_state as &_);
-                                        result.add_action(MribAction::AddStarGRoute(route));
-
-                                        // Ensure Join/Prune refresh timer is active
-                                        if let Some(ref upstream_iface) =
-                                            star_g_state.upstream_interface
-                                        {
-                                            result.add_timers(vec![TimerRequest {
-                                                timer_type: TimerType::PimJoinPrune {
-                                                    interface: upstream_iface.clone(),
-                                                    group,
-                                                },
-                                                fire_at: now
-                                                    + crate::protocols::pim::DEFAULT_JOIN_PRUNE_PERIOD,
-                                                replace_existing: true,
-                                            }]);
-                                        }
-                                    }
-                                }
-                            }
+                            self.add_igmp_downstream_to_pim(
+                                &interface,
+                                group,
+                                now,
+                                true,
+                                &mut result,
+                            );
 
                             // Store the passive IGMP state
                             self.igmp_state.insert(interface.clone(), passive_state);
@@ -805,40 +528,85 @@ impl ProtocolState {
             IgmpEvent::GroupExpired { interface, group } => {
                 if let Some(igmp_state) = self.igmp_state.get_mut(&interface) {
                     igmp_state.group_expired(group, now);
-                    result.add_action(MribAction::RemoveIgmpMembership {
-                        interface: interface.clone(),
-                        group,
-                    });
-                    result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
-                        interface: interface.clone(),
-                        group,
-                        action: crate::MembershipAction::Leave,
-                        reporter: None,
-                        timestamp: unix_timestamp(),
-                    });
+                    self.end_igmp_membership(&interface, group, &mut result);
                 }
             }
-            IgmpEvent::GroupQueryExpired { interface, group } => {
-                if let Some(igmp_state) = self.igmp_state.get_mut(&interface) {
-                    let (timers, expired) = igmp_state.group_query_expired(group, now);
-                    result.add_timers(timers);
-                    if expired {
-                        result.add_action(MribAction::RemoveIgmpMembership {
-                            interface: interface.clone(),
-                            group,
-                        });
-                        result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
-                            interface: interface.clone(),
-                            group,
-                            action: crate::MembershipAction::Leave,
-                            reporter: None,
-                            timestamp: unix_timestamp(),
-                        });
-                    }
-                }
+            IgmpEvent::SendGroupQuery { interface, group } => {
+                self.handle_igmp_group_query_timer(&interface, group, now, &mut result);
             }
         }
         result
+    }
+
+    /// Make `interface` a downstream of the (*,G) route for `group` after an
+    /// IGMP report for a new group there. If PIM has no (*,G) route for the
+    /// group, make one towards the RP. Then run the upstream (*,G) state
+    /// machine, which sends the first (*,G) Join (`update_upstream`).
+    /// `passive` tells which IGMP path called: the querier path or the
+    /// passive (auto-enabled) path. It changes only the log text.
+    fn add_igmp_downstream_to_pim(
+        &mut self,
+        interface: &str,
+        group: Ipv4Addr,
+        now: Instant,
+        passive: bool,
+        result: &mut ProtocolHandlerResult,
+    ) {
+        if !self.pim_enabled {
+            return;
+        }
+
+        if let Some(star_g_state) = self.pim_state.star_g.get_mut(&group) {
+            // The route is there: add this interface as a downstream.
+            if star_g_state.downstream_interfaces.contains(interface) {
+                return;
+            }
+            star_g_state
+                .downstream_interfaces
+                .insert(interface.to_string());
+            let route = crate::mroute::StarGRoute::from(star_g_state as &_);
+            result.add_action(MribAction::AddStarGRoute(route));
+        } else {
+            // No route: make one towards the RP.
+            let Some(rp) = self.pim_state.config.get_rp_for_group(group) else {
+                return;
+            };
+            let rpf = lookup_rpf_route(rp);
+            if let Some(ref upstream) = rpf {
+                let trigger = if passive { "IGMP (passive)" } else { "IGMP" };
+                log_info!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!(
+                        "{} triggered (*,{}) route creation: RP={}, upstream={}",
+                        trigger, group, rp, upstream.interface
+                    )
+                );
+            }
+
+            let mut star_g_state = crate::protocols::pim::StarGState::new(group, rp);
+            if let Some(rpf) = rpf {
+                star_g_state.upstream_interface = Some(rpf.interface);
+                star_g_state.rpf_gateway = rpf.gateway;
+            }
+            star_g_state
+                .downstream_interfaces
+                .insert(interface.to_string());
+            star_g_state.expires_at = Some(now + Duration::from_secs(210)); // Default PIM holdtime
+
+            let route = crate::mroute::StarGRoute::from(&star_g_state);
+            result.add_action(MribAction::AddStarGRoute(route));
+            self.pim_state.star_g.insert(group, star_g_state);
+            result.notify(crate::ProtocolEventNotification::PimRouteChange {
+                route_type: crate::PimTreeType::StarG,
+                group,
+                source: None,
+                action: crate::RouteAction::Add,
+                timestamp: unix_timestamp(),
+            });
+        }
+
+        self.update_upstream(None, group, now, result);
     }
 
     fn handle_pim_event(
@@ -869,6 +637,7 @@ impl ProtocolState {
             }
             PimEvent::DisableInterface { interface } => {
                 self.pim_state.disable_interface(&interface);
+                self.update_upstream_all(Instant::now(), &mut result);
             }
             PimEvent::PacketReceived {
                 interface: reported_interface,
@@ -978,6 +747,9 @@ impl ProtocolState {
                                 source: crate::NeighborSource::PimHello,
                                 timestamp: unix_timestamp(),
                             });
+                            // The new neighbor can be the RPF neighbor of an
+                            // entry that has none yet.
+                            self.update_upstream_all(Instant::now(), &mut result);
                         }
 
                         if dr_changed {
@@ -1065,13 +837,11 @@ impl ProtocolState {
                         // Then for each group: encoded group, num_joins, num_prunes, sources
                         if let Some(jp) = parse_pim_join_prune(&payload) {
                             // Ignore our own Join/Prune messages (can happen due to multicast loopback)
-                            let is_own_message = if let Some(iface_state) =
-                                self.pim_state.get_interface(&reported_interface)
-                            {
-                                src_ip == iface_state.address
-                            } else {
-                                false
-                            };
+                            let primary_address = self
+                                .pim_state
+                                .get_interface(&reported_interface)
+                                .map(|iface_state| iface_state.address);
+                            let is_own_message = primary_address == Some(src_ip);
 
                             if is_own_message {
                                 log_debug!(
@@ -1080,6 +850,20 @@ impl ProtocolState {
                                     &format!(
                                         "PIM: Ignoring own Join/Prune on {}",
                                         reported_interface
+                                    )
+                                );
+                            } else if primary_address != Some(jp.upstream) {
+                                // RFC 7761 §4.5.1, §4.5.2: the downstream
+                                // state machines act on a Join or Prune "with
+                                // its Upstream Neighbor Address set to the
+                                // router's primary IP address on I". A message
+                                // for another router changes nothing here.
+                                log_debug!(
+                                    self.logger,
+                                    Facility::Supervisor,
+                                    &format!(
+                                        "PIM: Ignoring Join/Prune from {} on {} for upstream neighbor {}",
+                                        src_ip, reported_interface, jp.upstream
                                     )
                                 );
                             } else {
@@ -1095,17 +879,13 @@ impl ProtocolState {
                                 )
                                 );
 
-                                // Track which routes exist before processing prunes
-                                // so we can detect removals
-                                let prune_targets: Vec<_> =
-                                    jp.prunes.iter().map(|(src, grp)| (*src, *grp)).collect();
-
-                                // Process joins and prunes, get timers
+                                // Process the joins, get timers. The prunes are
+                                // ended below, after the joins.
                                 let timers = self.pim_state.process_join_prune(
                                     &reported_interface,
                                     jp.upstream,
                                     &jp.joins,
-                                    &jp.prunes,
+                                    &[],
                                     Duration::from_secs(jp.holdtime_secs as u64),
                                 );
                                 result.add_timers(timers);
@@ -1119,8 +899,11 @@ impl ProtocolState {
                                                 self.pim_state.star_g.get_mut(group)
                                             {
                                                 if star_g_state.upstream_interface.is_none() {
+                                                    let rpf = lookup_rpf_route(star_g_state.rp);
+                                                    star_g_state.rpf_gateway =
+                                                        rpf.as_ref().and_then(|r| r.gateway);
                                                     star_g_state.upstream_interface =
-                                                        lookup_rpf_interface(star_g_state.rp);
+                                                        rpf.map(|r| r.interface);
                                                     if let Some(ref iface) =
                                                         star_g_state.upstream_interface
                                                     {
@@ -1142,8 +925,11 @@ impl ProtocolState {
                                                 self.pim_state.sg.get_mut(&(*src, *group))
                                             {
                                                 if sg_state.upstream_interface.is_none() {
+                                                    let rpf = lookup_rpf_route(*src);
+                                                    sg_state.rpf_gateway =
+                                                        rpf.as_ref().and_then(|r| r.gateway);
                                                     sg_state.upstream_interface =
-                                                        lookup_rpf_interface(*src);
+                                                        rpf.map(|r| r.interface);
                                                     if let Some(ref iface) =
                                                         sg_state.upstream_interface
                                                     {
@@ -1205,45 +991,26 @@ impl ProtocolState {
                                     }
                                 }
 
-                                // Check for routes removed by prunes
-                                for (source, group) in prune_targets {
-                                    match source {
-                                        None => {
-                                            // (*,G) prune - check if route was removed
-                                            if !self.pim_state.star_g.contains_key(&group) {
-                                                result.add_action(MribAction::RemoveStarGRoute {
-                                                    group,
-                                                });
-                                                result.notify(
-                                                crate::ProtocolEventNotification::PimRouteChange {
-                                                    route_type: crate::PimTreeType::StarG,
-                                                    group,
-                                                    source: None,
-                                                    action: crate::RouteAction::Remove,
-                                                    timestamp: unix_timestamp(),
-                                                },
-                                            );
-                                            }
-                                        }
-                                        Some(src) => {
-                                            // (S,G) prune - check if route was removed
-                                            if !self.pim_state.sg.contains_key(&(src, group)) {
-                                                result.add_action(MribAction::RemoveSgRoute {
-                                                    source: src,
-                                                    group,
-                                                });
-                                                result.notify(
-                                                crate::ProtocolEventNotification::PimRouteChange {
-                                                    route_type: crate::PimTreeType::SG,
-                                                    group,
-                                                    source: Some(src),
-                                                    action: crate::RouteAction::Remove,
-                                                    timestamp: unix_timestamp(),
-                                                },
-                                            );
-                                            }
-                                        }
-                                    }
+                                // A Prune ends the Join at once: there is no
+                                // Prune-Pending wait for an override.
+                                for (source, group) in &jp.prunes {
+                                    self.end_pim_join(
+                                        &reported_interface,
+                                        *source,
+                                        *group,
+                                        &mut result,
+                                    );
+                                }
+
+                                // A Join can make JoinDesired true: send the
+                                // Join upstream (end_pim_join does this for
+                                // the Prunes).
+                                let mut groups: Vec<Ipv4Addr> =
+                                    jp.joins.iter().map(|(_, g)| *g).collect();
+                                groups.sort();
+                                groups.dedup();
+                                for group in groups {
+                                    self.update_upstream_group(group, Instant::now(), &mut result);
                                 }
                             } // end else (not own message)
                         }
@@ -1316,12 +1083,19 @@ impl ProtocolState {
                         timestamp: unix_timestamp(),
                     });
                 }
+                self.update_upstream(source, group, Instant::now(), &mut result);
             }
-            PimEvent::SetStaticRp { group, rp } => {
-                self.pim_state.config.static_rp.insert(group, rp);
+            PimEvent::SetStaticRp {
+                group,
+                prefix_len,
+                rp,
+            } => {
+                self.pim_state.config.set_static_rp(group, prefix_len, rp);
             }
             PimEvent::SetRpAddress { rp } => {
                 self.pim_state.config.rp_address = Some(rp);
+                // At the RP, RPF'(*,G) is NULL: MCR sends no (*,G) Join.
+                self.update_upstream_all(Instant::now(), &mut result);
             }
             PimEvent::DirectSourceDetected {
                 interface,
@@ -1400,7 +1174,9 @@ impl ProtocolState {
                         source,
                         group,
                         upstream_interface: Some(interface.clone()), // Source is directly connected
+                        rpf_gateway: None,
                         downstream_interfaces: inherited_downstream.clone(),
+                        pim_joined: std::collections::HashMap::new(),
                         spt_bit: true, // We're on the SPT since source is direct
                         created_at: now,
                         expires_at: Some(now + Duration::from_secs(210)), // PIM holdtime
@@ -1756,7 +1532,7 @@ impl ProtocolState {
                     Facility::Supervisor,
                     &format!("MSDP: removing peer {}", peer)
                 );
-                self.msdp_state.remove_peer(peer);
+                self.remove_msdp_peer(peer);
             }
             MsdpEvent::Enable => {
                 log_info!(self.logger, Facility::Supervisor, "MSDP: enabled");
@@ -1901,65 +1677,22 @@ impl ProtocolState {
         }
     }
 
-    /// Handle PIM Join/Prune timer expiration - refresh (*,G) joins
-    fn handle_pim_join_prune_timer(
-        &mut self,
-        interface: &str,
-        group: Ipv4Addr,
-        now: Instant,
-        result: &mut ProtocolHandlerResult,
-    ) {
-        // Send periodic Join/Prune refresh for (*,G) routes
-        if let Some(star_g_state) = self.pim_state.star_g.get(&group) {
-            // Only refresh if the route is still valid and has downstream interest
-            if star_g_state.has_downstream() {
-                if let Some(upstream_state) = self.pim_state.get_interface(interface) {
-                    use crate::protocols::pim::{PimJoinPruneBuilder, ALL_PIM_ROUTERS};
-                    use crate::protocols::PacketBuilder;
+    /// Remove an MSDP peer and close its TCP session.
+    ///
+    /// RFC 3618 §11.2, A8: "Close the TCP connection. Release resources
+    /// allocated for peering with P". The runner then sends no SA to the
+    /// peer and accepts no new connection from it.
+    pub fn remove_msdp_peer(&mut self, peer: Ipv4Addr) {
+        use crate::protocols::msdp_tcp::MsdpTcpCommand;
 
-                    let rp = star_g_state.rp;
-                    // Use RPF neighbor, not DR (DR could be ourselves)
-                    let upstream_neighbor = if upstream_state.neighbors.contains_key(&rp) {
-                        rp // RP is directly connected
-                    } else {
-                        upstream_state
-                            .neighbors
-                            .keys()
-                            .next()
-                            .copied()
-                            .unwrap_or(rp)
-                    };
-
-                    let builder = PimJoinPruneBuilder::star_g_join(upstream_neighbor, group, rp);
-                    let packet_data = builder.build();
-
-                    result.send_packet(OutgoingPacket {
-                        protocol: ProtocolType::Pim,
-                        interface: interface.to_string(),
-                        destination: ALL_PIM_ROUTERS,
-                        source: Some(upstream_state.address),
-                        data: packet_data,
-                    });
-
-                    log_debug!(
-                        self.logger,
-                        Facility::Supervisor,
-                        &format!(
-                            "PIM: Refreshing (*,{}) Join to {} on {}",
-                            group, upstream_neighbor, interface
-                        )
-                    );
-
-                    // Reschedule the refresh timer
-                    result.add_timers(vec![TimerRequest {
-                        timer_type: TimerType::PimJoinPrune {
-                            interface: interface.to_string(),
-                            group,
-                        },
-                        fire_at: now + crate::protocols::pim::DEFAULT_JOIN_PRUNE_PERIOD,
-                        replace_existing: true,
-                    }]);
-                }
+        self.msdp_state.remove_peer(peer);
+        if let Some(ref tcp_tx) = self.msdp_tcp_tx {
+            if let Err(e) = tcp_tx.try_send(MsdpTcpCommand::Disconnect { peer }) {
+                log_warning!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!("MSDP: failed to send disconnect for {}: {}", peer, e)
+                );
             }
         }
     }
@@ -1979,12 +1712,14 @@ impl ProtocolState {
             &format!("MSDP: connect retry timer expired for {}", peer)
         );
 
-        // Update peer state to Connecting
-        if let Some(msdp_peer) = self.msdp_state.get_peer_mut(peer) {
-            // Only transition to Connecting if currently Disabled
-            if msdp_peer.state == crate::protocols::msdp::MsdpPeerState::Disabled {
-                msdp_peer.state = crate::protocols::msdp::MsdpPeerState::Connecting;
-            }
+        // Update peer state to Connecting. A removed peer has no state:
+        // stop its timer and do not connect.
+        let Some(msdp_peer) = self.msdp_state.get_peer_mut(peer) else {
+            return;
+        };
+        // Only transition to Connecting if currently Disabled
+        if msdp_peer.state == crate::protocols::msdp::MsdpPeerState::Disabled {
+            msdp_peer.state = crate::protocols::msdp::MsdpPeerState::Connecting;
         }
 
         // Send connect command to TCP runner
@@ -2101,6 +1836,194 @@ impl ProtocolState {
         }
     }
 
+    /// End the membership of `group` on `interface` when its group timer
+    /// expires: after a leave (at LMQT) or when no report came for the Group
+    /// Membership Interval.
+    ///
+    /// The MRIB membership is removed, and the interface stops being a
+    /// downstream of the group's routes. A report adds the interface to the
+    /// (*,G) route, and an (S,G) route made at the RP copies it from there.
+    /// Without this step those routes keep sending to the interface.
+    ///
+    /// A (*,G) route with no downstream left is removed, as a Prune removes
+    /// it in `process_join_prune`. The next report then makes the route again
+    /// and sends a Join at once. An (S,G) route stays, because a source makes
+    /// it, not a receiver.
+    ///
+    /// An interface that a received PIM Join also holds (`pim_joined`) stays
+    /// a downstream. A (*,G) Join holds the interface in each (S,G) of G too.
+    ///
+    /// Then the upstream state machines of G run: an entry with no output
+    /// left sends a Prune upstream.
+    fn end_igmp_membership(
+        &mut self,
+        interface: &str,
+        group: Ipv4Addr,
+        result: &mut ProtocolHandlerResult,
+    ) {
+        result.add_action(MribAction::RemoveIgmpMembership {
+            interface: interface.to_string(),
+            group,
+        });
+        result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
+            interface: interface.to_string(),
+            group,
+            action: crate::MembershipAction::Leave,
+            reporter: None,
+            timestamp: unix_timestamp(),
+        });
+        self.remove_unjoined_downstream(interface, group, result);
+        self.update_upstream_group(group, Instant::now(), result);
+    }
+
+    /// End the Join that a downstream neighbor on `interface` sent for
+    /// (*,G) (no `source`) or (S,G): after a Prune, or when the Join's
+    /// Expiry Timer runs out (RFC 7761 §4.5.1 and §4.5.2).
+    ///
+    /// The interface stops being a downstream of the group's routes, as in
+    /// `end_igmp_membership`, and the MRIB copies lose it. These stay: an
+    /// interface with IGMP members of the group, and an interface that
+    /// another Join holds. A (*,G) Join that ends also removes the interface
+    /// from each (S,G) of G that copied it, unless an (S,G) Join holds it.
+    /// An (S,G) entry with no downstream left is removed.
+    ///
+    /// Then the upstream state machines of G run: an entry with no output
+    /// left sends a Prune upstream.
+    fn end_pim_join(
+        &mut self,
+        interface: &str,
+        source: Option<Ipv4Addr>,
+        group: Ipv4Addr,
+        result: &mut ProtocolHandlerResult,
+    ) {
+        self.remove_pim_join(interface, source, group, result);
+        self.update_upstream_group(group, Instant::now(), result);
+    }
+
+    /// The downstream part of `end_pim_join`.
+    fn remove_pim_join(
+        &mut self,
+        interface: &str,
+        source: Option<Ipv4Addr>,
+        group: Ipv4Addr,
+        result: &mut ProtocolHandlerResult,
+    ) {
+        let joined = match source {
+            None => self
+                .pim_state
+                .star_g
+                .get_mut(&group)
+                .map(|s| &mut s.pim_joined),
+            Some(src) => self
+                .pim_state
+                .sg
+                .get_mut(&(src, group))
+                .map(|s| &mut s.pim_joined),
+        };
+        if let Some(joined) = joined {
+            joined.remove(interface);
+        }
+        if self
+            .mrib
+            .get_igmp_interfaces_for_group(group)
+            .iter()
+            .any(|i| i == interface)
+        {
+            return;
+        }
+        self.remove_unjoined_downstream(interface, group, result);
+
+        let Some(src) = source else { return };
+        if self
+            .pim_state
+            .sg
+            .get(&(src, group))
+            .is_some_and(|sg| !sg.has_downstream())
+        {
+            self.pim_state.sg.remove(&(src, group));
+            result.add_action(MribAction::RemoveSgRoute { source: src, group });
+            result.notify(crate::ProtocolEventNotification::PimRouteChange {
+                route_type: crate::PimTreeType::SG,
+                group,
+                source: Some(src),
+                action: crate::RouteAction::Remove,
+                timestamp: unix_timestamp(),
+            });
+        }
+    }
+
+    /// Remove `interface` from the downstream interfaces of the routes of
+    /// `group`, in the PIM state and in the MRIB, where no received PIM Join
+    /// holds it. A (*,G) route with no downstream left is removed; an (S,G)
+    /// route stays.
+    fn remove_unjoined_downstream(
+        &mut self,
+        interface: &str,
+        group: Ipv4Addr,
+        result: &mut ProtocolHandlerResult,
+    ) {
+        // A (*,G) Join on the interface also holds it in each (S,G) of G.
+        let star_g_joined = self
+            .pim_state
+            .star_g
+            .get(&group)
+            .is_some_and(|s| s.pim_joined.contains_key(interface));
+        let sg_joined = |sg: &crate::protocols::pim::SGState| {
+            star_g_joined || sg.pim_joined.contains_key(interface)
+        };
+
+        if let Some(star_g) = self.pim_state.star_g.get_mut(&group) {
+            if !star_g_joined {
+                star_g.remove_downstream(interface);
+            }
+            if !star_g.has_downstream() {
+                self.pim_state.star_g.remove(&group);
+            }
+        }
+        for sg in self.pim_state.sg.values_mut() {
+            if sg.group == group && !sg_joined(sg) {
+                sg.remove_downstream(interface);
+            }
+        }
+
+        // The MRIB copies are changed, not made again from the PIM state, so
+        // that a route the MRIB no longer has does not come back.
+        if let Some(route) = self.mrib.get_star_g_route(group) {
+            if route.downstream_interfaces.contains(interface) && !star_g_joined {
+                let mut route = route.clone();
+                route.remove_downstream(interface);
+                if route.has_downstream() {
+                    result.add_action(MribAction::AddStarGRoute(route));
+                } else {
+                    result.add_action(MribAction::RemoveStarGRoute { group });
+                    result.notify(crate::ProtocolEventNotification::PimRouteChange {
+                        route_type: crate::PimTreeType::StarG,
+                        group,
+                        source: None,
+                        action: crate::RouteAction::Remove,
+                        timestamp: unix_timestamp(),
+                    });
+                }
+            }
+        }
+        for route in self.mrib.sg_routes.values() {
+            let joined = self
+                .pim_state
+                .sg
+                .get(&(route.source, group))
+                .is_some_and(&sg_joined);
+            if route.group == group
+                && route.downstream_interfaces.contains(interface)
+                && !star_g_joined
+                && !joined
+            {
+                let mut route = route.clone();
+                route.remove_downstream(interface);
+                result.add_action(MribAction::AddSgRoute(route));
+            }
+        }
+    }
+
     fn handle_timer_expired(&mut self, timer_type: TimerType) -> ProtocolHandlerResult {
         let now = Instant::now();
         let mut result = ProtocolHandlerResult::new();
@@ -2116,17 +2039,7 @@ impl ProtocolState {
             TimerType::IgmpGroupExpiry { interface, group } => {
                 if let Some(igmp_state) = self.igmp_state.get_mut(&interface) {
                     if igmp_state.group_expired(group, now) {
-                        result.add_action(MribAction::RemoveIgmpMembership {
-                            interface: interface.clone(),
-                            group,
-                        });
-                        result.notify(crate::ProtocolEventNotification::IgmpMembershipChange {
-                            interface: interface.clone(),
-                            group,
-                            action: crate::MembershipAction::Leave,
-                            reporter: None,
-                            timestamp: unix_timestamp(),
-                        });
+                        self.end_igmp_membership(&interface, group, &mut result);
                     }
                 }
             }
@@ -2153,14 +2066,50 @@ impl ProtocolState {
                     }
                 }
             }
-            TimerType::PimJoinPrune { interface, group } => {
-                self.handle_pim_join_prune_timer(&interface, group, now, &mut result);
+            TimerType::PimJoinPrune { source, group } => {
+                self.handle_pim_join_timer(source, group, now, &mut result);
             }
             TimerType::PimStarGExpiry { group } => {
+                self.pim_state.star_g.remove(&group);
                 result.add_action(MribAction::RemoveStarGRoute { group });
+                self.update_upstream(None, group, now, &mut result);
             }
             TimerType::PimSGExpiry { source, group } => {
+                self.pim_state.sg.remove(&(source, group));
                 result.add_action(MribAction::RemoveSgRoute { source, group });
+                self.update_upstream(Some(source), group, now, &mut result);
+            }
+            TimerType::PimJoinExpiry {
+                interface,
+                source,
+                group,
+            } => {
+                // A later Join moves the expiry; then this timer is stale.
+                let expires_at = match source {
+                    None => self
+                        .pim_state
+                        .star_g
+                        .get(&group)
+                        .and_then(|s| s.pim_joined.get(&interface)),
+                    Some(src) => self
+                        .pim_state
+                        .sg
+                        .get(&(src, group))
+                        .and_then(|s| s.pim_joined.get(&interface)),
+                };
+                if expires_at.is_some_and(|t| *t <= now) {
+                    log_info!(
+                        self.logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "PIM Join ({},{}) on {} expired",
+                            source.map_or("*".to_string(), |s| s.to_string()),
+                            group,
+                            interface
+                        )
+                    );
+                    self.end_pim_join(&interface, source, group, &mut result);
+                }
             }
             // MSDP timer handling
             TimerType::MsdpConnectRetry { peer } => {
@@ -2380,15 +2329,11 @@ impl ProtocolState {
     /// Apply control plane integration configuration
     fn apply_control_plane_config(&mut self, config: &crate::config::ControlPlaneConfig) {
         // Set RPF provider
-        let rpf_provider = if config.rpf_provider == "disabled" {
-            crate::RpfProvider::Disabled
-        } else if config.rpf_provider == "static" {
+        // Config validation accepts only "disabled" and "static".
+        let rpf_provider = if config.rpf_provider == "static" {
             crate::RpfProvider::Static
         } else {
-            // Treat as external socket path
-            crate::RpfProvider::External {
-                socket_path: config.rpf_provider.clone(),
-            }
+            crate::RpfProvider::Disabled
         };
         self.pim_state.set_rpf_provider(rpf_provider);
 
@@ -3488,9 +3433,27 @@ fn parse_igmp_packet(
     let interface = interface
         .unwrap_or_else(|| find_interface_by_ip(src_ip).unwrap_or_else(|| "unknown".to_string()));
 
-    // Parse IGMP header (after IP header)
-    let igmp = &packet[ihl..];
+    // The IGMP message is the IP payload. An AF_PACKET read can carry link
+    // padding after it, so end the message at the IP total length.
+    let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let igmp = &packet[ihl..total_len.min(packet.len()).max(ihl)];
     if igmp.len() < 8 {
+        return Vec::new();
+    }
+
+    // RFC 2236 §2.3, RFC 3376 §4.1.2 and §4.2.2: the checksum covers the
+    // whole IGMP message and MUST be verified before processing it.
+    if !internet_checksum_ok(igmp) {
+        log_warning!(
+            logger,
+            Facility::Supervisor,
+            &format!(
+                "IGMP parse: bad checksum ({} bytes from {} on {})",
+                igmp.len(),
+                src_ip,
+                interface
+            )
+        );
         return Vec::new();
     }
 
@@ -3627,6 +3590,12 @@ fn igmpv3_record_msg_type(record_type: u8, num_sources: usize) -> Option<u8> {
     }
 }
 
+/// Whether `message` carries a correct Internet checksum (RFC 1071): with
+/// the checksum field included, its one's-complement sum is all ones.
+fn internet_checksum_ok(message: &[u8]) -> bool {
+    crate::worker::packet_parser::ones_complement_sum(message) == 0xffff
+}
+
 /// Parse a raw PIM packet into a ProtocolEvent
 ///
 /// The interface parameter should be provided from IP_PKTINFO when available.
@@ -3636,7 +3605,7 @@ fn parse_pim_packet(
     interface: Option<String>,
     logger: &Logger,
 ) -> Option<ProtocolEvent> {
-    use crate::protocols::pim::PimEvent;
+    use crate::protocols::pim::{PimEvent, PIM_REGISTER};
 
     // IP header is at least 20 bytes
     if packet.len() < 24 {
@@ -3708,6 +3677,27 @@ fn parse_pim_packet(
             logger,
             Facility::Supervisor,
             &format!("PIM parse: wrong PIM version ({})", pim_version)
+        );
+        return None;
+    }
+
+    // RFC 7761 §4.9: the checksum covers the entire PIM message. §4.9.3: a
+    // Register checksums only its first 8 bytes, but one checksummed over
+    // the entire message "should also be accepted".
+    let checksum_ok =
+        (msg_type == PIM_REGISTER && pim.len() >= 8 && internet_checksum_ok(&pim[..8]))
+            || internet_checksum_ok(pim);
+    if !checksum_ok {
+        log_warning!(
+            logger,
+            Facility::Supervisor,
+            &format!(
+                "PIM parse: bad checksum (type {}, {} bytes from {} on {})",
+                msg_type,
+                pim.len(),
+                src_ip,
+                interface
+            )
         );
         return None;
     }
@@ -3791,16 +3781,25 @@ mod tests {
         ProtocolState::new(logger)
     }
 
+    /// The Internet checksum (RFC 1071) to store in a message whose
+    /// checksum field is zero.
+    fn internet_checksum(message: &[u8]) -> [u8; 2] {
+        (!crate::worker::packet_parser::ones_complement_sum(message)).to_be_bytes()
+    }
+
     /// An IPv4 + IGMPv2 membership report for `group` from 192.0.2.1: the
     /// shape `parse_igmp_packet` reads (IHL 5, protocol 2, type 0x16).
     fn igmpv2_report(group: Ipv4Addr) -> Vec<u8> {
         let mut p = vec![0u8; 28];
         p[0] = 0x45;
+        p[2..4].copy_from_slice(&28u16.to_be_bytes());
         p[9] = 2;
         p[12..16].copy_from_slice(&[192, 0, 2, 1]);
         p[16..20].copy_from_slice(&group.octets());
         p[20] = 0x16;
         p[24..28].copy_from_slice(&group.octets());
+        let checksum = internet_checksum(&p[20..]);
+        p[22..24].copy_from_slice(&checksum);
         p
     }
 
@@ -3956,63 +3955,41 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_pim_join_prune_timer_no_route() {
-        let mut state = create_test_state();
-        let now = Instant::now();
-        let mut result = ProtocolHandlerResult::new();
-
-        // No (*,G) route - should do nothing
-        let group = Ipv4Addr::new(239, 1, 1, 1);
-        state.handle_pim_join_prune_timer("eth0", group, now, &mut result);
-
-        assert!(result.mrib_actions.is_empty());
-        assert!(result.packets.is_empty());
-        assert!(result.timers.is_empty());
-    }
-
-    #[test]
-    fn test_handle_pim_join_prune_timer_no_downstream() {
-        let mut state = create_test_state();
-        let now = Instant::now();
-        let mut result = ProtocolHandlerResult::new();
-
-        // Add (*,G) route without downstream - should not send refresh
-        let group = Ipv4Addr::new(239, 1, 1, 1);
-        let rp = Ipv4Addr::new(10, 0, 0, 1);
-        state.pim_state.star_g.insert(
-            group,
-            StarGState {
-                group,
-                rp,
-                upstream_interface: Some("eth0".to_string()),
-                downstream_interfaces: std::collections::HashSet::new(), // Empty downstream
-                created_at: Instant::now(),
-                expires_at: Some(Instant::now() + Duration::from_secs(180)),
-            },
-        );
-
-        state.handle_pim_join_prune_timer("eth0", group, now, &mut result);
-
-        // No downstream interest - should not send packet
-        assert!(result.packets.is_empty());
-        assert!(result.timers.is_empty());
-    }
-
-    #[test]
     fn test_handle_msdp_connect_retry_timer_no_peer() {
         let mut state = create_test_state();
+        let (tcp_tx, mut tcp_rx) = mpsc::channel(16);
+        state.msdp_tcp_tx = Some(tcp_tx);
         let now = Instant::now();
         let mut result = ProtocolHandlerResult::new();
 
-        // No peer configured - should still reschedule timer
+        // No peer configured (for example, it was removed): no connect
+        // attempt, and the timer stops.
         let peer = Ipv4Addr::new(10, 0, 0, 2);
         state.handle_msdp_connect_retry_timer(peer, now, &mut result);
 
-        // Should reschedule connect retry timer
-        assert_eq!(result.timers.len(), 1);
-        match &result.timers[0].timer_type {
-            TimerType::MsdpConnectRetry { peer: p } => assert_eq!(*p, peer),
-            _ => panic!("Wrong timer type"),
+        assert!(result.timers.is_empty());
+        assert!(tcp_rx.try_recv().is_err(), "no connect command expected");
+    }
+
+    #[test]
+    fn test_remove_msdp_peer_closes_tcp_session() {
+        use crate::protocols::msdp::MsdpPeerConfig;
+        use crate::protocols::msdp_tcp::MsdpTcpCommand;
+
+        let mut state = create_test_state();
+        let (tcp_tx, mut tcp_rx) = mpsc::channel(16);
+        state.msdp_tcp_tx = Some(tcp_tx);
+        let peer = Ipv4Addr::new(10, 0, 0, 2);
+        let peers = state.msdp_state.configured_peers();
+        state.msdp_state.add_peer(MsdpPeerConfig::new(peer));
+
+        state.remove_msdp_peer(peer);
+
+        assert!(state.msdp_state.get_peer(peer).is_none());
+        assert!(!peers.contains(peer));
+        match tcp_rx.try_recv() {
+            Ok(MsdpTcpCommand::Disconnect { peer: p }) => assert_eq!(p, peer),
+            other => panic!("expected Disconnect, got {:?}", other),
         }
     }
 
@@ -4052,8 +4029,7 @@ mod tests {
 
     /// Build an IGMPv3 report (RFC 3376 §4.2) from 10.9.1.2 carrying one
     /// group record per (record type, group, sources) entry, inside an IPv4
-    /// header with the Router Alert option. The IGMP checksum is left zero:
-    /// the parser does not verify it.
+    /// header with the Router Alert option.
     fn build_igmpv3_report(records: &[(u8, Ipv4Addr, &[Ipv4Addr])]) -> Vec<u8> {
         let mut igmp = vec![0x22, 0, 0, 0, 0, 0];
         igmp.extend_from_slice(&(records.len() as u16).to_be_bytes());
@@ -4065,6 +4041,8 @@ mod tests {
                 igmp.extend_from_slice(&source.octets());
             }
         }
+        let checksum = internet_checksum(&igmp);
+        igmp[2..4].copy_from_slice(&checksum);
         let total_len = (24 + igmp.len()) as u16;
         let mut packet = vec![0x46, 0xc0];
         packet.extend_from_slice(&total_len.to_be_bytes());
@@ -4152,5 +4130,1213 @@ mod tests {
         assert_eq!(igmp_events(&block), vec![]);
         let is_in_empty = build_igmpv3_report(&[(IGMPV3_MODE_IS_INCLUDE, group, &[])]);
         assert_eq!(igmp_events(&is_in_empty), vec![]);
+    }
+
+    #[test]
+    fn igmp_report_with_a_bad_checksum_is_dropped() {
+        let mut report = LINUX_V3_REPORT_THREE_RECORDS;
+        report[26] ^= 0x01; // IGMP checksum, after the 24-byte IP header
+        assert_eq!(igmp_events(&report), vec![]);
+
+        let mut report = igmpv2_report(Ipv4Addr::new(239, 1, 1, 1));
+        report[27] ^= 0x01; // a group address byte
+        assert_eq!(igmp_events(&report), vec![]);
+    }
+
+    /// An AF_PACKET read can end with link padding after the IP datagram.
+    /// The checksum covers the IP payload only, so the padding is not part
+    /// of the message.
+    #[test]
+    fn igmp_checksum_ignores_link_padding() {
+        let group = Ipv4Addr::new(239, 1, 1, 1);
+        let mut report = igmpv2_report(group);
+        report.extend_from_slice(&[0xa5; 18]);
+        assert_eq!(igmp_events(&report), vec![(0x16, group)]);
+    }
+
+    /// An IPv4 datagram from 10.9.1.2 to ALL-PIM-ROUTERS carrying `pim`.
+    fn pim_datagram(pim: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x45, 0xc0];
+        packet.extend_from_slice(&((20 + pim.len()) as u16).to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0x40, 0, 1, 103, 0, 0]);
+        packet.extend_from_slice(&[10, 9, 1, 2, 224, 0, 0, 13]);
+        packet.extend_from_slice(pim);
+        packet
+    }
+
+    fn pim_parses(pim: &[u8]) -> bool {
+        parse_pim_packet(
+            &pim_datagram(pim),
+            Some("eth0".to_string()),
+            &create_test_logger(),
+        )
+        .is_some()
+    }
+
+    /// A Hello with a Holdtime option.
+    fn pim_hello() -> Vec<u8> {
+        let mut hello = vec![0x20, 0, 0, 0, 0, 1, 0, 2, 0, 105];
+        let checksum = internet_checksum(&hello);
+        hello[2..4].copy_from_slice(&checksum);
+        hello
+    }
+
+    #[test]
+    fn pim_message_with_a_bad_checksum_is_dropped() {
+        let hello = pim_hello();
+        assert!(pim_parses(&hello));
+
+        let mut bad = hello.clone();
+        bad[9] ^= 0x01;
+        assert!(!pim_parses(&bad));
+    }
+
+    /// RFC 7761 §4.9.3: a Register checksums its first 8 bytes only, and one
+    /// checksummed over the whole message is also accepted.
+    #[test]
+    fn pim_register_checksum_covers_the_header_or_the_whole_message() {
+        let mut register = vec![0x21, 0, 0, 0, 0, 0, 0, 0];
+        register.extend_from_slice(&pim_datagram(&pim_hello())); // the data packet
+        let header_only = internet_checksum(&register[..8]);
+        let whole = internet_checksum(&register);
+        assert_ne!(header_only, whole);
+
+        register[2..4].copy_from_slice(&header_only);
+        assert!(pim_parses(&register), "header-only checksum");
+
+        register[2..4].copy_from_slice(&whole);
+        assert!(pim_parses(&register), "whole-message checksum");
+
+        register[2] ^= 0x01;
+        assert!(!pim_parses(&register), "bad checksum");
+    }
+
+    /// When the (*,G) expiry timer fires, the (*,G) entry leaves the PIM
+    /// state as well as the MRIB.
+    #[test]
+    fn star_g_expiry_removes_the_pim_state_entry() {
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        state
+            .pim_state
+            .config
+            .set_static_rp(LEAVE_GROUP, 32, Ipv4Addr::new(192, 0, 2, 100));
+        star_g_join_prune(&mut state, "eth1", true);
+        assert!(state.pim_state.star_g.contains_key(&LEAVE_GROUP));
+
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimStarGExpiry {
+            group: LEAVE_GROUP,
+        }));
+        assert!(!state.pim_state.star_g.contains_key(&LEAVE_GROUP));
+        assert!(state.mrib.get_star_g_route(LEAVE_GROUP).is_none());
+    }
+
+    /// When the (S,G) expiry timer fires, the (S,G) entry leaves the PIM
+    /// state as well as the MRIB.
+    #[test]
+    fn sg_expiry_removes_the_pim_state_entry() {
+        use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
+        use crate::protocols::PacketBuilder;
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        enable_downstream_pim(&mut state, "eth1");
+        let mut builder = PimJoinPruneBuilder::new(DOWNSTREAM_ADDRESS, 210);
+        builder.add_group(JoinPruneGroup::sg_join(LEAVE_GROUP, source));
+        state.process_event(ProtocolEvent::Pim(PimEvent::PacketReceived {
+            interface: "eth1".to_string(),
+            src_ip: Ipv4Addr::new(10, 0, 1, 2),
+            msg_type: 3,
+            payload: builder.build()[4..].to_vec(),
+        }));
+        assert!(state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimSGExpiry {
+            source,
+            group: LEAVE_GROUP,
+        }));
+        assert!(!state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+        assert!(state.mrib.get_sg_route(source, LEAVE_GROUP).is_none());
+    }
+
+    /// RFC 3376 6.6.3.1: after a Leave, the querier sends Group-Specific
+    /// Queries. SendGroupQuery sends one and keeps the membership; only
+    /// the group timer ends it.
+    #[test]
+    fn send_group_query_sends_a_query_and_keeps_the_membership() {
+        use crate::protocols::igmp::IgmpEvent;
+        let mut state = state_with_two_receivers();
+        igmp_packet(&mut state, "eth1", 0x17);
+
+        let result = state.handle_igmp_event(IgmpEvent::SendGroupQuery {
+            interface: "eth1".to_string(),
+            group: LEAVE_GROUP,
+        });
+        assert_eq!(result.packets.len(), 1);
+        assert_eq!(result.packets[0].destination, LEAVE_GROUP);
+        assert!(result.mrib_actions.is_empty());
+        assert!(result.notifications.is_empty());
+        assert!(state.igmp_state["eth1"].groups.contains_key(&LEAVE_GROUP));
+    }
+
+    // ===========================================
+    // IGMP membership end → downstream removal
+    // ===========================================
+
+    const LEAVE_GROUP: Ipv4Addr = Ipv4Addr::new(239, 5, 5, 5);
+
+    fn igmp_packet(state: &mut ProtocolState, interface: &str, msg_type: u8) {
+        use crate::protocols::igmp::IgmpEvent;
+        state.process_event(ProtocolEvent::Igmp(IgmpEvent::PacketReceived {
+            interface: interface.to_string(),
+            src_ip: Ipv4Addr::new(10, 0, 9, 9),
+            msg_type,
+            max_resp_time: 0,
+            group: LEAVE_GROUP,
+        }));
+    }
+
+    /// PIM on, IGMP querier on eth1 and eth2, and a report for LEAVE_GROUP on
+    /// each: the (*,G) route the reports make, from upstream eth0 to eth1 and
+    /// eth2. The upstream is set by hand; the RPF lookup reads the host's
+    /// routes.
+    fn state_with_two_receivers() -> ProtocolState {
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        state
+            .pim_state
+            .config
+            .set_static_rp(LEAVE_GROUP, 32, Ipv4Addr::new(192, 0, 2, 100));
+        for (iface, ip) in [("eth1", [10, 0, 1, 1]), ("eth2", [10, 0, 2, 1])] {
+            let mut igmp = InterfaceIgmpState::new(
+                iface.to_string(),
+                Ipv4Addr::from(ip),
+                IgmpConfig::default(),
+            );
+            igmp.is_querier = true;
+            state.igmp_state.insert(iface.to_string(), igmp);
+        }
+
+        igmp_packet(&mut state, "eth1", 0x16);
+        let upstream = Some("eth0".to_string());
+        state
+            .pim_state
+            .star_g
+            .get_mut(&LEAVE_GROUP)
+            .unwrap()
+            .upstream_interface = upstream.clone();
+        state
+            .mrib
+            .get_star_g_route_mut(LEAVE_GROUP)
+            .unwrap()
+            .upstream_interface = upstream;
+        igmp_packet(&mut state, "eth2", 0x16);
+        state
+    }
+
+    /// The group timer on `interface` runs out (the time passes at once).
+    fn group_timer_expires(state: &mut ProtocolState, interface: &str) {
+        let igmp = state.igmp_state.get_mut(interface).unwrap();
+        igmp.groups.get_mut(&LEAVE_GROUP).unwrap().expires_at = Instant::now();
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::IgmpGroupExpiry {
+            interface: interface.to_string(),
+            group: LEAVE_GROUP,
+        }));
+    }
+
+    /// The sorted output interfaces of the compiled rule for LEAVE_GROUP on
+    /// `input`, or None if there is no such rule.
+    fn compiled_outputs(state: &ProtocolState, input: &str) -> Option<Vec<String>> {
+        state
+            .compile_forwarding_rules()
+            .into_iter()
+            .find(|r| r.input_interface == input && r.input_group == LEAVE_GROUP)
+            .map(|r| {
+                let mut outputs: Vec<String> =
+                    r.outputs.iter().map(|o| o.interface.to_string()).collect();
+                outputs.sort();
+                outputs
+            })
+    }
+
+    /// When a group's membership on an interface ends, after a leave or when
+    /// the Group Membership Interval runs out, the interface stops being a
+    /// downstream of the (*,G) route the report made. With no downstream
+    /// left, the route goes, and a new report makes it again.
+    #[test]
+    fn igmp_membership_end_removes_the_star_g_downstream() {
+        let mut state = state_with_two_receivers();
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+
+        // eth1: a leave, then Last Member Query Time with no report
+        igmp_packet(&mut state, "eth1", 0x17);
+        group_timer_expires(&mut state, "eth1");
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth2".to_string()])
+        );
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(!star_g.downstream_interfaces.contains("eth1"));
+
+        // eth2: no report for the Group Membership Interval
+        group_timer_expires(&mut state, "eth2");
+        assert_eq!(compiled_outputs(&state, "eth0"), None);
+        assert!(!state.pim_state.star_g.contains_key(&LEAVE_GROUP));
+        assert!(state.mrib.get_star_g_route(LEAVE_GROUP).is_none());
+
+        igmp_packet(&mut state, "eth1", 0x16);
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(star_g.downstream_interfaces.contains("eth1"));
+    }
+
+    /// An (S,G) route made at the RP copies the downstream interfaces of the
+    /// (*,G) route (DirectSourceDetected). When a membership ends, the
+    /// interface leaves the (S,G) route too, but the route stays.
+    #[test]
+    fn igmp_membership_end_removes_the_sg_downstream() {
+        let mut state = state_with_two_receivers();
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        let mut sg = crate::protocols::pim::SGState::new(source, LEAVE_GROUP);
+        sg.upstream_interface = Some("eth3".to_string());
+        sg.downstream_interfaces = state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .clone();
+        state.apply_mrib_actions(vec![MribAction::AddSgRoute(crate::mroute::SGRoute::from(
+            &sg,
+        ))]);
+        state.pim_state.sg.insert((source, LEAVE_GROUP), sg);
+        assert_eq!(
+            compiled_outputs(&state, "eth3"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+
+        group_timer_expires(&mut state, "eth1");
+        assert_eq!(
+            compiled_outputs(&state, "eth3"),
+            Some(vec!["eth2".to_string()])
+        );
+        let sg = &state.pim_state.sg[&(source, LEAVE_GROUP)];
+        assert!(!sg.downstream_interfaces.contains("eth1"));
+
+        group_timer_expires(&mut state, "eth2");
+        assert_eq!(compiled_outputs(&state, "eth3"), None);
+        assert!(state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+        assert!(state.mrib.get_sg_route(source, LEAVE_GROUP).is_some());
+    }
+
+    // ===========================================
+    // IGMP report → (*,G) route and first Join
+    // ===========================================
+
+    /// A v2 Membership Report for `group` on `interface`, through the IGMP
+    /// event handler. The MRIB actions are returned, not applied.
+    fn igmp_report(
+        state: &mut ProtocolState,
+        interface: &str,
+        group: Ipv4Addr,
+    ) -> ProtocolHandlerResult {
+        state.handle_igmp_event(crate::protocols::igmp::IgmpEvent::PacketReceived {
+            interface: interface.to_string(),
+            src_ip: Ipv4Addr::new(10, 0, 9, 9),
+            msg_type: 0x16,
+            max_resp_time: 0,
+            group,
+        })
+    }
+
+    /// An IGMP querier on `interface`.
+    fn add_igmp_querier(state: &mut ProtocolState, interface: &str, ip: Ipv4Addr) {
+        let mut igmp = InterfaceIgmpState::new(interface.to_string(), ip, IgmpConfig::default());
+        igmp.is_querier = true;
+        state.igmp_state.insert(interface.to_string(), igmp);
+    }
+
+    fn has_join_prune_timer(result: &ProtocolHandlerResult, group: Ipv4Addr) -> bool {
+        result.timers.iter().any(|t| {
+            t.timer_type
+                == TimerType::PimJoinPrune {
+                    source: None,
+                    group,
+                }
+        })
+    }
+
+    fn star_g_route_action(
+        result: &ProtocolHandlerResult,
+        group: Ipv4Addr,
+    ) -> &crate::mroute::StarGRoute {
+        result
+            .mrib_actions
+            .iter()
+            .find_map(|a| match a {
+                MribAction::AddStarGRoute(r) if r.group == group => Some(r),
+                _ => None,
+            })
+            .expect("an AddStarGRoute action")
+    }
+
+    /// `result` makes a new (*,G) route for `group` from `upstream` to
+    /// `downstream`, sends one (*,G) Join for RP `rp` from `source` on
+    /// `upstream`, and sets the (*,G) Join Timer.
+    fn assert_new_star_g_and_join(
+        state: &ProtocolState,
+        result: &ProtocolHandlerResult,
+        group: Ipv4Addr,
+        rp: Ipv4Addr,
+        upstream: &str,
+        source: Ipv4Addr,
+        downstream: &str,
+    ) {
+        use crate::protocols::pim::{PimJoinPruneBuilder, ALL_PIM_ROUTERS};
+        use crate::protocols::PacketBuilder;
+
+        let star_g = &state.pim_state.star_g[&group];
+        assert_eq!(star_g.rp, rp);
+        assert_eq!(star_g.upstream_interface.as_deref(), Some(upstream));
+        assert!(star_g.downstream_interfaces.contains(downstream));
+        assert!(star_g.expires_at.is_some());
+
+        let route = star_g_route_action(result, group);
+        assert_eq!(route.upstream_interface.as_deref(), Some(upstream));
+        assert!(route.downstream_interfaces.contains(downstream));
+
+        assert!(result.notifications.iter().any(|n| matches!(
+            n,
+            crate::ProtocolEventNotification::PimRouteChange {
+                route_type: crate::PimTreeType::StarG,
+                group: g,
+                source: None,
+                action: crate::RouteAction::Add,
+                ..
+            } if *g == group
+        )));
+
+        assert_eq!(result.packets.len(), 1);
+        let join = &result.packets[0];
+        assert_eq!(join.protocol, ProtocolType::Pim);
+        assert_eq!(join.interface, upstream);
+        assert_eq!(join.destination, ALL_PIM_ROUTERS);
+        assert_eq!(join.source, Some(source));
+        // The RP is a PIM neighbor on the upstream link: the Join goes to
+        // the RP address.
+        assert_eq!(
+            join.data,
+            PimJoinPruneBuilder::star_g_join(rp, group, rp).build()
+        );
+
+        assert!(has_join_prune_timer(result, group));
+    }
+
+    /// `result` adds `downstream` to the (*,G) route for `group` that is
+    /// already there and already Joined upstream: it sends no Join and does
+    /// not move the Join Timer.
+    fn assert_downstream_added(
+        state: &ProtocolState,
+        result: &ProtocolHandlerResult,
+        group: Ipv4Addr,
+        downstream: &str,
+    ) {
+        assert!(state.pim_state.star_g[&group]
+            .downstream_interfaces
+            .contains(downstream));
+        assert!(star_g_route_action(result, group)
+            .downstream_interfaces
+            .contains(downstream));
+        assert!(result.packets.is_empty());
+        assert!(!has_join_prune_timer(result, group));
+    }
+
+    /// A report on an IGMP querier interface makes the (*,G) route towards
+    /// the RP and sends the first Join upstream. The RP is 127.0.0.1, so the
+    /// RPF lookup finds `lo`, with no gateway, on any host. The RP is a
+    /// PIM neighbor on `lo`.
+    #[test]
+    fn igmp_report_on_querier_makes_star_g_and_sends_join() {
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        let rp = Ipv4Addr::LOCALHOST;
+        let pim_address = Ipv4Addr::new(127, 0, 0, 1);
+        state.pim_state.config.set_static_rp(LEAVE_GROUP, 32, rp);
+        let _ = state
+            .pim_state
+            .enable_interface("lo", pim_address, PimInterfaceConfig::default());
+        let _ = state
+            .pim_state
+            .get_interface_mut("lo")
+            .unwrap()
+            .received_hello(rp, Duration::from_secs(105), 1, 1, Instant::now());
+        add_igmp_querier(&mut state, "eth1", Ipv4Addr::new(10, 0, 1, 1));
+
+        let result = igmp_report(&mut state, "eth1", LEAVE_GROUP);
+        assert_new_star_g_and_join(&state, &result, LEAVE_GROUP, rp, "lo", pim_address, "eth1");
+    }
+
+    /// Both IGMP paths, active (querier) and passive (no IGMP state on the
+    /// interface), make the (*,G) route and send the first Join, or add a
+    /// downstream to the route that is already there.
+    ///
+    /// The passive path needs a real IPv4 address on the interface, so this
+    /// test makes dummy interfaces in a private network namespace. Needs
+    /// CAP_NET_ADMIN and CAP_SYS_ADMIN: `unshare -Urn <test binary>
+    /// --ignored <name>`, or root.
+    #[test]
+    #[ignore]
+    fn igmp_reports_on_active_and_passive_interfaces_make_star_g_and_join() {
+        std::thread::spawn(|| {
+            // SAFETY: unshare(2) with a flag constant; this thread only.
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+            assert_eq!(rc, 0, "unshare: {}", std::io::Error::last_os_error());
+            for (iface, addr) in [
+                ("up0", "10.79.0.1/24"),
+                ("rx0", "10.79.1.1/24"),
+                ("rx1", "10.79.2.1/24"),
+                ("rx2", "10.79.3.1/24"),
+            ] {
+                for cmd in [
+                    format!("ip link add {iface} type dummy"),
+                    format!("ip addr add {addr} dev {iface}"),
+                    format!("ip link set {iface} up"),
+                ] {
+                    let ok = std::process::Command::new("sh")
+                        .args(["-c", &cmd])
+                        .status()
+                        .unwrap();
+                    assert!(ok.success(), "{cmd}");
+                }
+            }
+
+            let group_a = Ipv4Addr::new(239, 7, 7, 1);
+            let group_b = Ipv4Addr::new(239, 7, 7, 2);
+            let rp = Ipv4Addr::new(10, 79, 0, 100);
+            let up0 = Ipv4Addr::new(10, 79, 0, 1);
+
+            let mut state = create_test_state();
+            state.pim_enabled = true;
+            state.pim_state.config.set_static_rp(group_a, 32, rp);
+            state.pim_state.config.set_static_rp(group_b, 32, rp);
+            let _ = state
+                .pim_state
+                .enable_interface("up0", up0, PimInterfaceConfig::default());
+            // The RP is on the up0 link and is a PIM neighbor there.
+            let _ = state
+                .pim_state
+                .get_interface_mut("up0")
+                .unwrap()
+                .received_hello(rp, Duration::from_secs(105), 1, 1, Instant::now());
+            // rx1 is an IGMP querier; rx0 and rx2 have no IGMP state.
+            add_igmp_querier(&mut state, "rx1", Ipv4Addr::new(10, 79, 2, 1));
+
+            // Passive path, new route.
+            let result = igmp_report(&mut state, "rx0", group_a);
+            assert_new_star_g_and_join(&state, &result, group_a, rp, "up0", up0, "rx0");
+            assert!(!state.igmp_state["rx0"].is_querier);
+            assert!(state.igmp_enabled);
+
+            // Active path, route already there.
+            let result = igmp_report(&mut state, "rx1", group_a);
+            assert_downstream_added(&state, &result, group_a, "rx1");
+
+            // Active path, new route.
+            let result = igmp_report(&mut state, "rx1", group_b);
+            assert_new_star_g_and_join(&state, &result, group_b, rp, "up0", up0, "rx1");
+
+            // Passive path, route already there.
+            let result = igmp_report(&mut state, "rx2", group_b);
+            assert_downstream_added(&state, &result, group_b, "rx2");
+            assert!(!state.igmp_state["rx2"].is_querier);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A (*,G) Join or Prune for LEAVE_GROUP from a PIM neighbor on
+    /// `interface`, through the PIM packet path.
+    fn star_g_join_prune(state: &mut ProtocolState, interface: &str, join: bool) {
+        pim_join_prune(state, interface, None, join);
+    }
+
+    /// The address of this router on the downstream interfaces of the
+    /// tests: a received Join/Prune names it as its upstream neighbor.
+    const DOWNSTREAM_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
+
+    /// Turn PIM on for `interface`, with address DOWNSTREAM_ADDRESS, if it
+    /// is off.
+    fn enable_downstream_pim(state: &mut ProtocolState, interface: &str) {
+        if state.pim_state.get_interface(interface).is_none() {
+            let _ = state.pim_state.enable_interface(
+                interface,
+                DOWNSTREAM_ADDRESS,
+                PimInterfaceConfig::default(),
+            );
+        }
+    }
+
+    /// A (*,G) (no `source`) or (S,G) Join or Prune for LEAVE_GROUP from a
+    /// PIM neighbor on `interface`, through the PIM packet path. Returns the
+    /// timer requests.
+    fn pim_join_prune(
+        state: &mut ProtocolState,
+        interface: &str,
+        source: Option<Ipv4Addr>,
+        join: bool,
+    ) -> Vec<TimerRequest> {
+        use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
+        use crate::protocols::PacketBuilder;
+        enable_downstream_pim(state, interface);
+        let mut builder = PimJoinPruneBuilder::new(DOWNSTREAM_ADDRESS, 210);
+        builder.add_group(JoinPruneGroup {
+            group: LEAVE_GROUP,
+            joins: if join { vec![source] } else { vec![] },
+            prunes: if join { vec![] } else { vec![source] },
+            rp: Some(Ipv4Addr::new(192, 0, 2, 100)),
+        });
+        state.process_event(ProtocolEvent::Pim(PimEvent::PacketReceived {
+            interface: interface.to_string(),
+            src_ip: Ipv4Addr::new(10, 0, 1, 2),
+            msg_type: 3,
+            payload: builder.build()[4..].to_vec(),
+        }))
+    }
+
+    /// The Expiry Timer of the Join for LEAVE_GROUP on `interface` runs out
+    /// (the time passes at once).
+    fn join_timer_expires(state: &mut ProtocolState, interface: &str, source: Option<Ipv4Addr>) {
+        let joined = match source {
+            None => {
+                &mut state
+                    .pim_state
+                    .star_g
+                    .get_mut(&LEAVE_GROUP)
+                    .unwrap()
+                    .pim_joined
+            }
+            Some(src) => {
+                &mut state
+                    .pim_state
+                    .sg
+                    .get_mut(&(src, LEAVE_GROUP))
+                    .unwrap()
+                    .pim_joined
+            }
+        };
+        *joined.get_mut(interface).unwrap() = Instant::now();
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimJoinExpiry {
+            interface: interface.to_string(),
+            source,
+            group: LEAVE_GROUP,
+        }));
+    }
+
+    /// On an interface with IGMP members and a downstream PIM neighbor that
+    /// sent a (*,G) Join, the end of the IGMP membership keeps the output,
+    /// for the (*,G) route and for an (S,G) route of the group.
+    #[test]
+    fn igmp_membership_end_keeps_an_interface_a_pim_join_holds() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth1", true);
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        let mut sg = crate::protocols::pim::SGState::new(source, LEAVE_GROUP);
+        sg.upstream_interface = Some("eth3".to_string());
+        sg.downstream_interfaces = state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .clone();
+        state.apply_mrib_actions(vec![MribAction::AddSgRoute(crate::mroute::SGRoute::from(
+            &sg,
+        ))]);
+        state.pim_state.sg.insert((source, LEAVE_GROUP), sg);
+
+        group_timer_expires(&mut state, "eth1");
+        group_timer_expires(&mut state, "eth2");
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string()])
+        );
+        assert_eq!(
+            compiled_outputs(&state, "eth3"),
+            Some(vec!["eth1".to_string()])
+        );
+        assert!(state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .contains("eth1"));
+    }
+
+    /// A Prune on an interface with IGMP members ends the Join but keeps
+    /// the output. A later IGMP membership end then removes it.
+    #[test]
+    fn a_prune_keeps_an_interface_with_igmp_members() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth1", true);
+        star_g_join_prune(&mut state, "eth1", false);
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(star_g.downstream_interfaces.contains("eth1"));
+        assert!(!star_g.pim_joined.contains_key("eth1"));
+
+        group_timer_expires(&mut state, "eth1");
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth2".to_string()])
+        );
+    }
+
+    /// RFC 7761 §4.5.1: a Join(*,G) starts an Expiry Timer for the
+    /// interface. When it runs out with no new Join and no Prune, the
+    /// interface stops being an output. A timer that a later Join made
+    /// stale changes nothing.
+    #[test]
+    fn a_star_g_join_expires_without_a_prune() {
+        let mut state = state_with_two_receivers();
+        let timers = pim_join_prune(&mut state, "eth3", None, true);
+        assert!(timers.iter().any(|t| t.timer_type
+            == TimerType::PimJoinExpiry {
+                interface: "eth3".to_string(),
+                source: None,
+                group: LEAVE_GROUP,
+            }
+            && t.fire_at > Instant::now() + Duration::from_secs(200)));
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec![
+                "eth1".to_string(),
+                "eth2".to_string(),
+                "eth3".to_string()
+            ])
+        );
+
+        // A stale timer: the Join still holds the interface.
+        state.process_event(ProtocolEvent::TimerExpired(TimerType::PimJoinExpiry {
+            interface: "eth3".to_string(),
+            source: None,
+            group: LEAVE_GROUP,
+        }));
+        assert_eq!(compiled_outputs(&state, "eth0").unwrap().len(), 3);
+
+        join_timer_expires(&mut state, "eth3", None);
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(!star_g.downstream_interfaces.contains("eth3"));
+        assert!(!star_g.pim_joined.contains_key("eth3"));
+    }
+
+    /// When the Join on an interface with IGMP members expires, the
+    /// interface stays an output.
+    #[test]
+    fn a_join_expiry_keeps_an_interface_with_igmp_members() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth1", true);
+        join_timer_expires(&mut state, "eth1", None);
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+        let star_g = &state.pim_state.star_g[&LEAVE_GROUP];
+        assert!(star_g.downstream_interfaces.contains("eth1"));
+        assert!(!star_g.pim_joined.contains_key("eth1"));
+    }
+
+    /// A Prune that leaves other outputs updates the MRIB, so the compiled
+    /// rule loses the pruned interface at once.
+    #[test]
+    fn a_prune_that_leaves_other_outputs_removes_the_output() {
+        let mut state = state_with_two_receivers();
+        star_g_join_prune(&mut state, "eth3", true);
+        star_g_join_prune(&mut state, "eth3", false);
+        assert_eq!(
+            compiled_outputs(&state, "eth0"),
+            Some(vec!["eth1".to_string(), "eth2".to_string()])
+        );
+        assert!(!state.pim_state.star_g[&LEAVE_GROUP]
+            .downstream_interfaces
+            .contains("eth3"));
+    }
+
+    /// RFC 7761 §4.5.2: the same for a Join(S,G). When the last Join of an
+    /// (S,G) expires, the route goes, as after a Prune. When a (*,G) Join
+    /// expires, the (S,G) routes of G lose the interface they copied from
+    /// the (*,G) route, unless an (S,G) Join holds it.
+    #[test]
+    fn an_sg_join_expires_without_a_prune() {
+        let mut state = state_with_two_receivers();
+        let source = Ipv4Addr::new(10, 0, 3, 7);
+        let other = Ipv4Addr::new(10, 0, 3, 8);
+        for src in [source, other] {
+            pim_join_prune(&mut state, "eth3", Some(src), true);
+            // The upstream is set by hand; the RPF lookup reads the host's routes.
+            let upstream = Some("eth4".to_string());
+            state
+                .pim_state
+                .sg
+                .get_mut(&(src, LEAVE_GROUP))
+                .unwrap()
+                .upstream_interface = upstream.clone();
+            state
+                .mrib
+                .get_sg_route_mut(src, LEAVE_GROUP)
+                .unwrap()
+                .upstream_interface = upstream;
+        }
+        let sg_outputs = |state: &ProtocolState, src: Ipv4Addr| {
+            state
+                .mrib
+                .get_sg_route(src, LEAVE_GROUP)
+                .map(|r| r.downstream_interfaces.contains("eth5"))
+        };
+
+        // A (*,G) Join on eth5, copied into each (S,G) of G.
+        star_g_join_prune(&mut state, "eth5", true);
+        for src in [source, other] {
+            let mut route = state.mrib.get_sg_route(src, LEAVE_GROUP).unwrap().clone();
+            route.add_downstream("eth5");
+            state.apply_mrib_actions(vec![MribAction::AddSgRoute(route)]);
+            let sg = state.pim_state.sg.get_mut(&(src, LEAVE_GROUP)).unwrap();
+            sg.downstream_interfaces.insert("eth5".to_string());
+        }
+        // An (S,G) Join on eth5 for `other` only.
+        pim_join_prune(&mut state, "eth5", Some(other), true);
+
+        join_timer_expires(&mut state, "eth5", None);
+        assert_eq!(sg_outputs(&state, source), Some(false));
+        assert_eq!(sg_outputs(&state, other), Some(true));
+        assert!(!state.pim_state.sg[&(source, LEAVE_GROUP)]
+            .downstream_interfaces
+            .contains("eth5"));
+
+        join_timer_expires(&mut state, "eth3", Some(source));
+        assert!(!state.pim_state.sg.contains_key(&(source, LEAVE_GROUP)));
+        assert!(state.mrib.get_sg_route(source, LEAVE_GROUP).is_none());
+
+        join_timer_expires(&mut state, "eth3", Some(other));
+        assert_eq!(sg_outputs(&state, other), Some(true));
+        assert!(!state
+            .mrib
+            .get_sg_route(other, LEAVE_GROUP)
+            .unwrap()
+            .downstream_interfaces
+            .contains("eth3"));
+    }
+
+    // ===========================================
+    // Upstream Join/Prune (RFC 7761 §4.5.4, §4.5.5)
+    // ===========================================
+
+    const TRANSIT_RP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 100);
+    const TRANSIT_SOURCE: Ipv4Addr = Ipv4Addr::new(10, 78, 0, 7);
+    const UPSTREAM_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+    const UPSTREAM_NEIGHBOR: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+
+    /// A transit router for LEAVE_GROUP, with static RP TRANSIT_RP. PIM is
+    /// on `up0`, which has the neighbor UPSTREAM_NEIGHBOR, and on `dn0` and
+    /// `dn1`. These interfaces are not on the host.
+    fn transit_state() -> ProtocolState {
+        let mut state = create_test_state();
+        state.pim_enabled = true;
+        state
+            .pim_state
+            .config
+            .set_static_rp(LEAVE_GROUP, 32, TRANSIT_RP);
+        for (iface, ip) in [
+            ("up0", UPSTREAM_ADDRESS),
+            ("dn0", Ipv4Addr::new(10, 77, 1, 1)),
+            ("dn1", Ipv4Addr::new(10, 77, 2, 1)),
+        ] {
+            let _ = state
+                .pim_state
+                .enable_interface(iface, ip, PimInterfaceConfig::default());
+        }
+        add_upstream_neighbor(&mut state, UPSTREAM_NEIGHBOR);
+        state
+    }
+
+    fn add_upstream_neighbor(state: &mut ProtocolState, neighbor: Ipv4Addr) {
+        let _ = state
+            .pim_state
+            .get_interface_mut("up0")
+            .unwrap()
+            .received_hello(neighbor, Duration::from_secs(105), 1, 1, Instant::now());
+    }
+
+    /// Make the (*,G) (no `source`) or (S,G) entry for LEAVE_GROUP with
+    /// upstream interface `up0`, kernel route gateway UPSTREAM_NEIGHBOR,
+    /// and no downstream. A received Join keeps the upstream interface and
+    /// gateway; the RPF lookup reads the host's routes.
+    fn with_upstream(state: &mut ProtocolState, source: Option<Ipv4Addr>) {
+        with_upstream_via(state, source, Some(UPSTREAM_NEIGHBOR));
+    }
+
+    /// As `with_upstream`, with the kernel route gateway `gateway`.
+    fn with_upstream_via(
+        state: &mut ProtocolState,
+        source: Option<Ipv4Addr>,
+        gateway: Option<Ipv4Addr>,
+    ) {
+        match source {
+            None => {
+                let mut star_g = StarGState::new(LEAVE_GROUP, TRANSIT_RP);
+                star_g.upstream_interface = Some("up0".to_string());
+                star_g.rpf_gateway = gateway;
+                state.pim_state.star_g.insert(LEAVE_GROUP, star_g);
+            }
+            Some(src) => {
+                let mut sg = crate::protocols::pim::SGState::new(src, LEAVE_GROUP);
+                sg.upstream_interface = Some("up0".to_string());
+                sg.rpf_gateway = gateway;
+                state.pim_state.sg.insert((src, LEAVE_GROUP), sg);
+            }
+        }
+    }
+
+    /// A (*,G) or (S,G) Join or Prune for LEAVE_GROUP from a downstream
+    /// neighbor on `interface`, addressed to this router. The MRIB actions
+    /// are applied; the packets that MCR sends are returned in the result.
+    fn receive_join_prune(
+        state: &mut ProtocolState,
+        interface: &str,
+        source: Option<Ipv4Addr>,
+        join: bool,
+    ) -> ProtocolHandlerResult {
+        let primary = state.pim_state.get_interface(interface).unwrap().address;
+        receive_join_prune_for(state, interface, primary, source, join)
+    }
+
+    /// As `receive_join_prune`, with `upstream` as the Upstream Neighbor
+    /// Address of the message.
+    fn receive_join_prune_for(
+        state: &mut ProtocolState,
+        interface: &str,
+        upstream: Ipv4Addr,
+        source: Option<Ipv4Addr>,
+        join: bool,
+    ) -> ProtocolHandlerResult {
+        use crate::protocols::pim::{JoinPruneGroup, PimEvent, PimJoinPruneBuilder};
+        use crate::protocols::PacketBuilder;
+        let mut builder = PimJoinPruneBuilder::new(upstream, 210);
+        builder.add_group(JoinPruneGroup {
+            group: LEAVE_GROUP,
+            joins: if join { vec![source] } else { vec![] },
+            prunes: if join { vec![] } else { vec![source] },
+            rp: Some(TRANSIT_RP),
+        });
+        let mut result = state.handle_pim_event(PimEvent::PacketReceived {
+            interface: interface.to_string(),
+            src_ip: Ipv4Addr::new(10, 77, 9, 2),
+            msg_type: 3,
+            payload: builder.build()[4..].to_vec(),
+        });
+        state.apply_mrib_actions(std::mem::take(&mut result.mrib_actions));
+        result
+    }
+
+    /// A timer for the transit router expires. The MRIB actions are applied.
+    fn transit_timer(state: &mut ProtocolState, timer: TimerType) -> ProtocolHandlerResult {
+        let mut result = state.handle_timer_expired(timer);
+        state.apply_mrib_actions(std::mem::take(&mut result.mrib_actions));
+        result
+    }
+
+    fn join_timer(source: Option<Ipv4Addr>) -> TimerType {
+        TimerType::PimJoinPrune {
+            source,
+            group: LEAVE_GROUP,
+        }
+    }
+
+    /// The (*,G) or (S,G) Join (`join`) or Prune for LEAVE_GROUP that MCR
+    /// sends on `up0` to `neighbor`.
+    fn upstream_message(
+        source: Option<Ipv4Addr>,
+        join: bool,
+        neighbor: Ipv4Addr,
+    ) -> OutgoingPacket {
+        use crate::protocols::pim::{JoinPruneGroup, PimJoinPruneBuilder, ALL_PIM_ROUTERS};
+        use crate::protocols::PacketBuilder;
+        let entry = match (source, join) {
+            (None, true) => JoinPruneGroup::star_g_join(LEAVE_GROUP, TRANSIT_RP),
+            (None, false) => JoinPruneGroup::star_g_prune(LEAVE_GROUP, TRANSIT_RP),
+            (Some(src), true) => JoinPruneGroup::sg_join(LEAVE_GROUP, src),
+            (Some(src), false) => JoinPruneGroup::sg_prune(LEAVE_GROUP, src),
+        };
+        let mut builder = PimJoinPruneBuilder::new(neighbor, 210);
+        builder.add_group(entry);
+        OutgoingPacket {
+            protocol: ProtocolType::Pim,
+            interface: "up0".to_string(),
+            destination: ALL_PIM_ROUTERS,
+            source: Some(UPSTREAM_ADDRESS),
+            data: builder.build(),
+        }
+    }
+
+    /// `result` sends exactly the one Join or Prune upstream to
+    /// UPSTREAM_NEIGHBOR.
+    fn assert_sent_upstream(result: &ProtocolHandlerResult, source: Option<Ipv4Addr>, join: bool) {
+        assert_eq!(
+            result.packets,
+            vec![upstream_message(source, join, UPSTREAM_NEIGHBOR)]
+        );
+    }
+
+    /// `result` sets the Join Timer to t_periodic (60 s).
+    fn sets_join_timer(result: &ProtocolHandlerResult, source: Option<Ipv4Addr>) -> bool {
+        result.timers.iter().any(|t| {
+            t.timer_type == join_timer(source)
+                && t.replace_existing
+                && t.fire_at > Instant::now() + Duration::from_secs(55)
+                && t.fire_at <= Instant::now() + Duration::from_secs(60)
+        })
+    }
+
+    /// RFC 7761 §4.5.4: a received Join(*,G) makes JoinDesired(*,G) true.
+    /// The transit router sends a Join(*,G) to RPF'(*,G) and sets the Join
+    /// Timer. A second downstream sends nothing. When the Join Timer
+    /// expires, the router sends the Join again and sets the timer again.
+    #[test]
+    fn a_star_g_join_is_sent_upstream_and_refreshed() {
+        let mut state = transit_state();
+        with_upstream(&mut state, None);
+
+        let result = receive_join_prune(&mut state, "dn0", None, true);
+        assert_sent_upstream(&result, None, true);
+        assert!(sets_join_timer(&result, None));
+
+        let result = receive_join_prune(&mut state, "dn1", None, true);
+        assert!(result.packets.is_empty());
+        assert!(!sets_join_timer(&result, None));
+
+        let result = transit_timer(&mut state, join_timer(None));
+        assert_sent_upstream(&result, None, true);
+        assert!(sets_join_timer(&result, None));
+    }
+
+    /// RFC 7761 §4.5.4: when the last downstream Join(*,G) goes,
+    /// JoinDesired(*,G) becomes false. The router sends a Prune(*,G) and
+    /// cancels the Join Timer: the timer then sends nothing.
+    #[test]
+    fn the_last_star_g_downstream_sends_a_prune() {
+        let mut state = transit_state();
+        with_upstream(&mut state, None);
+        receive_join_prune(&mut state, "dn0", None, true);
+        receive_join_prune(&mut state, "dn1", None, true);
+
+        let result = receive_join_prune(&mut state, "dn0", None, false);
+        assert!(result.packets.is_empty());
+
+        let result = receive_join_prune(&mut state, "dn1", None, false);
+        assert_sent_upstream(&result, None, false);
+        assert!(!state.pim_state.star_g.contains_key(&LEAVE_GROUP));
+        assert!(state.pim_state.upstream_joins.is_empty());
+
+        let result = transit_timer(&mut state, join_timer(None));
+        assert!(result.packets.is_empty());
+        assert!(result.timers.is_empty());
+    }
+
+    /// IGMP members count in JoinDesired(*,G) as well as received Joins.
+    /// When the downstream Join expires, the members keep the upstream
+    /// Join. When their membership ends too, the router sends the Prune.
+    #[test]
+    fn the_end_of_igmp_and_pim_interest_sends_a_prune() {
+        let mut state = transit_state();
+        with_upstream(&mut state, None);
+        add_igmp_querier(&mut state, "dn1", Ipv4Addr::new(10, 77, 2, 1));
+        receive_join_prune(&mut state, "dn0", None, true);
+        let mut result = igmp_report(&mut state, "dn1", LEAVE_GROUP);
+        state.apply_mrib_actions(std::mem::take(&mut result.mrib_actions));
+        assert!(result.packets.is_empty());
+
+        *state
+            .pim_state
+            .star_g
+            .get_mut(&LEAVE_GROUP)
+            .unwrap()
+            .pim_joined
+            .get_mut("dn0")
+            .unwrap() = Instant::now();
+        let result = transit_timer(
+            &mut state,
+            TimerType::PimJoinExpiry {
+                interface: "dn0".to_string(),
+                source: None,
+                group: LEAVE_GROUP,
+            },
+        );
+        assert!(result.packets.is_empty());
+        assert!(state
+            .pim_state
+            .upstream_joins
+            .contains_key(&(None, LEAVE_GROUP)));
+
+        let igmp = state.igmp_state.get_mut("dn1").unwrap();
+        igmp.groups.get_mut(&LEAVE_GROUP).unwrap().expires_at = Instant::now();
+        let result = transit_timer(
+            &mut state,
+            TimerType::IgmpGroupExpiry {
+                interface: "dn1".to_string(),
+                group: LEAVE_GROUP,
+            },
+        );
+        assert_sent_upstream(&result, None, false);
+    }
+
+    /// RFC 7761 §4.1.6: "At the RP for G, MRIB.next_hop( RP(G)) returns
+    /// NULL." The RP sends no Join(*,G) upstream, for a received Join and
+    /// for IGMP members.
+    #[test]
+    fn the_rp_sends_no_star_g_join() {
+        let mut state = transit_state();
+        state.pim_state.config.rp_address = Some(TRANSIT_RP);
+        with_upstream(&mut state, None);
+        add_igmp_querier(&mut state, "dn1", Ipv4Addr::new(10, 77, 2, 1));
+
+        let result = receive_join_prune(&mut state, "dn0", None, true);
+        assert!(result.packets.is_empty());
+        let result = igmp_report(&mut state, "dn1", LEAVE_GROUP);
+        assert!(result.packets.is_empty());
+        assert!(state.pim_state.upstream_joins.is_empty());
+        assert!(state.pim_state.star_g[&LEAVE_GROUP].has_downstream());
+    }
+
+    /// RFC 7761 §4.5.5: the same for (S,G). A received Join(S,G) sends a
+    /// Join(S,G) towards the source and sets the Join Timer. The timer
+    /// sends it again. The Prune of the last downstream sends a
+    /// Prune(S,G).
+    #[test]
+    fn an_sg_join_is_sent_towards_the_source_and_pruned() {
+        let mut state = transit_state();
+        let source = Some(TRANSIT_SOURCE);
+        with_upstream(&mut state, source);
+
+        let result = receive_join_prune(&mut state, "dn0", source, true);
+        assert_sent_upstream(&result, source, true);
+        assert!(sets_join_timer(&result, source));
+
+        let result = transit_timer(&mut state, join_timer(source));
+        assert_sent_upstream(&result, source, true);
+        assert!(sets_join_timer(&result, source));
+
+        let result = receive_join_prune(&mut state, "dn0", source, false);
+        assert_sent_upstream(&result, source, false);
+        assert!(state.pim_state.upstream_joins.is_empty());
+        assert!(transit_timer(&mut state, join_timer(source))
+            .packets
+            .is_empty());
+    }
+
+    /// RFC 7761 §4.2: the upstream interface is not an output. A Join that
+    /// arrives on the upstream interface gives the entry no output, so
+    /// JoinDesired stays false and the router sends no Join.
+    #[test]
+    fn a_join_on_the_upstream_interface_sends_no_join() {
+        let mut state = transit_state();
+        with_upstream(&mut state, None);
+        let result = receive_join_prune(&mut state, "up0", None, true);
+        assert!(result.packets.is_empty());
+        assert!(state.pim_state.upstream_joins.is_empty());
+    }
+
+    /// RFC 7761 §4.1.6: RPF'(*,G) is "NBR( RPF_interface(RP(G)),
+    /// MRIB.next_hop( RP(G) ) )". The Join goes to the gateway of the kernel
+    /// route, not to another neighbor on the upstream link (here
+    /// UPSTREAM_NEIGHBOR, which has the lower address).
+    #[test]
+    fn the_join_goes_to_the_kernel_gateway() {
+        let mut state = transit_state();
+        let gateway = Ipv4Addr::new(10, 77, 0, 9);
+        add_upstream_neighbor(&mut state, gateway);
+        with_upstream_via(&mut state, None, Some(gateway));
+
+        let result = receive_join_prune(&mut state, "dn0", None, true);
+        assert_eq!(result.packets, vec![upstream_message(None, true, gateway)]);
+    }
+
+    /// When the route to the RP has no gateway, the RP itself is RPF'(*,G)
+    /// if it is a PIM neighbor. If it is not, MCR sends no Join. When the RP
+    /// becomes a neighbor (its first Hello), MCR sends the Join.
+    #[test]
+    fn a_directly_connected_rp_gets_the_join_when_it_is_a_neighbor() {
+        let mut state = transit_state();
+        with_upstream_via(&mut state, None, None);
+
+        let result = receive_join_prune(&mut state, "dn0", None, true);
+        assert!(result.packets.is_empty());
+        assert!(state.pim_state.upstream_joins.is_empty());
+        assert!(state
+            .pim_state
+            .upstream_unresolved
+            .contains(&(None, LEAVE_GROUP)));
+
+        let result = state.handle_pim_event(crate::protocols::pim::PimEvent::PacketReceived {
+            interface: "up0".to_string(),
+            src_ip: TRANSIT_RP,
+            msg_type: 0,
+            payload: Vec::new(),
+        });
+        assert_eq!(
+            result.packets,
+            vec![upstream_message(None, true, TRANSIT_RP)]
+        );
+        assert!(sets_join_timer(&result, None));
+        assert!(state.pim_state.upstream_unresolved.is_empty());
+    }
+
+    /// RFC 7761 §4.5.4, "RPF'(*,G) changes not due to an Assert": the
+    /// gateway of the route to the RP changes. At the next Join Timer the
+    /// router sends a Prune to the old neighbor and the Join to the new
+    /// one.
+    #[test]
+    fn a_new_gateway_gets_the_join() {
+        let mut state = transit_state();
+        with_upstream(&mut state, None);
+        receive_join_prune(&mut state, "dn0", None, true);
+        let new_gateway = Ipv4Addr::new(10, 77, 0, 3);
+        state
+            .pim_state
+            .star_g
+            .get_mut(&LEAVE_GROUP)
+            .unwrap()
+            .rpf_gateway = Some(new_gateway);
+
+        let result = transit_timer(&mut state, join_timer(None));
+        assert_eq!(
+            result.packets,
+            vec![
+                upstream_message(None, false, UPSTREAM_NEIGHBOR),
+                upstream_message(None, true, new_gateway),
+            ]
+        );
+        assert!(sets_join_timer(&result, None));
+    }
+
+    /// RFC 7761 §4.5.1 and §4.5.2: the downstream state machines act on a
+    /// Join or Prune "with its Upstream Neighbor Address set to the
+    /// router's primary IP address on I". A Join for another router on the
+    /// LAN makes no state, no rule and no upstream Join. A Prune for
+    /// another router does not end this router's downstream Join.
+    #[test]
+    fn a_join_prune_for_another_router_changes_nothing() {
+        let mut state = transit_state();
+        with_upstream(&mut state, None);
+        let other_router = Ipv4Addr::new(10, 77, 1, 9);
+
+        let result = receive_join_prune_for(&mut state, "dn0", other_router, None, true);
+        assert!(result.packets.is_empty());
+        assert!(!state.pim_state.star_g[&LEAVE_GROUP].has_downstream());
+        assert!(state.mrib.get_star_g_route(LEAVE_GROUP).is_none());
+        assert!(state.pim_state.upstream_joins.is_empty());
+
+        receive_join_prune(&mut state, "dn0", None, true);
+        let result = receive_join_prune_for(&mut state, "dn0", other_router, None, false);
+        assert!(result.packets.is_empty());
+        assert!(state.pim_state.star_g[&LEAVE_GROUP]
+            .pim_joined
+            .contains_key("dn0"));
+        assert!(state
+            .pim_state
+            .upstream_joins
+            .contains_key(&(None, LEAVE_GROUP)));
     }
 }

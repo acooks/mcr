@@ -34,7 +34,7 @@ fi
 
 # Run clippy
 echo "Running clippy..."
-if ! cargo clippy --all-targets --features integration_test -- -D warnings 2>/dev/null; then
+if ! cargo clippy --all-targets -- -D warnings 2>/dev/null; then
     echo "ERROR: Clippy found issues."
     echo "Fix the warnings and try again."
     exit 1
@@ -42,7 +42,7 @@ fi
 
 # Run unit tests
 echo "Running unit tests..."
-if ! cargo test --lib --features integration_test 2>/dev/null; then
+if ! cargo test --lib 2>/dev/null; then
     echo "ERROR: Unit tests failed."
     echo "Fix the failing tests and try again."
     exit 1

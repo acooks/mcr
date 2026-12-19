@@ -2,28 +2,36 @@
 //! MSDP TCP Connection Management
 //!
 //! This module handles TCP connections for MSDP (port 639).
-//! It implements the active/passive connection model where the router
-//! with the higher IP address initiates the connection.
+//! It implements the active/passive connection model of RFC 3618 §11:
+//! the peer with the lower IP address makes the active TCP open, and the
+//! peer with the higher IP address listens.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::sync::Mutex;
 
-use super::msdp::{MsdpHeader, MsdpKeepaliveBuilder, MsdpSaBuilder, MSDP_PORT};
-use super::{PacketBuilder, ProtocolEvent, TimerRequest};
+use super::msdp::{MsdpHeader, MsdpKeepaliveBuilder, MsdpPeerSet, MsdpSaBuilder, MSDP_PORT};
+use super::{PacketBuilder, ProtocolEvent};
 
 /// Maximum MSDP message size (64KB should be plenty)
 const MAX_MESSAGE_SIZE: usize = 65535;
 
 /// Buffer size for reading from TCP socket
 const READ_BUFFER_SIZE: usize = 8192;
+
+/// Return true if the local router makes the active TCP open to `peer`.
+///
+/// RFC 3618 §11: "The peer with the higher IP address will listen." Thus
+/// the peer with the lower address connects. With equal addresses, neither
+/// side connects.
+pub fn is_active_side(local: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    local < peer
+}
 
 /// Read half of an MSDP connection (used by reader task)
 pub struct MsdpConnectionReader {
@@ -156,336 +164,6 @@ fn split_connection(
     (conn_reader, conn_writer)
 }
 
-/// A single MSDP peer TCP connection
-pub struct MsdpConnection {
-    /// The peer's address
-    pub peer_addr: Ipv4Addr,
-    /// TCP stream
-    pub stream: TcpStream,
-    /// Read buffer for incomplete messages
-    pub read_buffer: Vec<u8>,
-    /// Whether we initiated this connection (active) or received it (passive)
-    pub is_active: bool,
-    /// When the connection was established
-    pub established_at: Instant,
-}
-
-impl MsdpConnection {
-    /// Create a new connection from an established TCP stream
-    pub fn new(peer_addr: Ipv4Addr, stream: TcpStream, is_active: bool) -> Self {
-        Self {
-            peer_addr,
-            stream,
-            read_buffer: Vec::with_capacity(READ_BUFFER_SIZE),
-            is_active,
-            established_at: Instant::now(),
-        }
-    }
-
-    /// Read and parse MSDP messages from the connection
-    ///
-    /// Returns a vector of (message_type, payload) tuples for complete messages
-    pub async fn read_messages(&mut self) -> io::Result<Vec<(u8, Vec<u8>)>> {
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let n = self.stream.read(&mut buf).await?;
-
-        if n == 0 {
-            // Connection closed
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "connection closed",
-            ));
-        }
-
-        // Append to read buffer
-        self.read_buffer.extend_from_slice(&buf[..n]);
-
-        // Parse complete messages
-        let mut messages = Vec::new();
-        while self.read_buffer.len() >= MsdpHeader::SIZE {
-            // Parse header
-            let header = match MsdpHeader::parse(&self.read_buffer) {
-                Some(h) => h,
-                None => break,
-            };
-
-            // Check if we have the complete message
-            let msg_len = header.length as usize;
-            if msg_len > MAX_MESSAGE_SIZE {
-                // Message too large - protocol error
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("message too large: {} bytes", msg_len),
-                ));
-            }
-
-            if self.read_buffer.len() < msg_len {
-                // Incomplete message, wait for more data
-                break;
-            }
-
-            // Extract the complete message
-            let msg_type = header.msg_type;
-            let payload = self.read_buffer[MsdpHeader::SIZE..msg_len].to_vec();
-            messages.push((msg_type, payload));
-
-            // Remove processed message from buffer
-            self.read_buffer.drain(..msg_len);
-        }
-
-        Ok(messages)
-    }
-
-    /// Send an MSDP message
-    pub async fn send_message(&mut self, data: &[u8]) -> io::Result<()> {
-        self.stream.write_all(data).await?;
-        self.stream.flush().await
-    }
-
-    /// Send a keepalive message
-    pub async fn send_keepalive(&mut self) -> io::Result<()> {
-        let builder = MsdpKeepaliveBuilder::new();
-        let packet = builder.build();
-        self.send_message(&packet).await
-    }
-
-    /// Send an SA message
-    pub async fn send_sa(
-        &mut self,
-        rp_address: Ipv4Addr,
-        entries: &[(Ipv4Addr, Ipv4Addr)],
-    ) -> io::Result<()> {
-        let mut builder = MsdpSaBuilder::new(rp_address);
-        for &(source, group) in entries {
-            builder.add_entry(source, group);
-        }
-        let packet = builder.build();
-        self.send_message(&packet).await
-    }
-}
-
-/// MSDP Connection Manager
-///
-/// Manages all TCP connections to MSDP peers, including:
-/// - Listening for incoming connections (passive)
-/// - Initiating outgoing connections (active)
-/// - Connection collision detection and resolution
-pub struct MsdpConnectionManager {
-    /// Our local address for MSDP
-    pub local_address: Ipv4Addr,
-    /// Active connections, keyed by peer address
-    pub connections: HashMap<Ipv4Addr, Arc<Mutex<MsdpConnection>>>,
-    /// Channel to send protocol events to the state machine
-    pub event_tx: mpsc::Sender<ProtocolEvent>,
-    /// Channel to request timer scheduling
-    pub timer_tx: mpsc::Sender<TimerRequest>,
-    /// Whether the manager is running
-    pub running: bool,
-}
-
-impl MsdpConnectionManager {
-    /// Create a new connection manager
-    pub fn new(
-        local_address: Ipv4Addr,
-        event_tx: mpsc::Sender<ProtocolEvent>,
-        timer_tx: mpsc::Sender<TimerRequest>,
-    ) -> Self {
-        Self {
-            local_address,
-            connections: HashMap::new(),
-            event_tx,
-            timer_tx,
-            running: false,
-        }
-    }
-
-    /// Determine if we should initiate (active) connection to a peer
-    ///
-    /// RFC 3618: The speaker with the higher IP address initiates the connection
-    pub fn should_initiate_connection(&self, peer_addr: Ipv4Addr) -> bool {
-        self.local_address > peer_addr
-    }
-
-    /// Attempt to connect to a peer (active connection)
-    pub async fn connect_to_peer(&mut self, peer_addr: Ipv4Addr) -> io::Result<()> {
-        // Check if we already have a connection
-        if self.connections.contains_key(&peer_addr) {
-            return Ok(());
-        }
-
-        // Only initiate if we have the higher IP
-        if !self.should_initiate_connection(peer_addr) {
-            // We should wait for the peer to connect to us
-            return Ok(());
-        }
-
-        let socket_addr = SocketAddr::V4(SocketAddrV4::new(peer_addr, MSDP_PORT));
-
-        match TcpStream::connect(socket_addr).await {
-            Ok(stream) => {
-                let conn = MsdpConnection::new(peer_addr, stream, true);
-                self.connections
-                    .insert(peer_addr, Arc::new(Mutex::new(conn)));
-
-                // Notify state machine
-                let _ = self
-                    .event_tx
-                    .send(ProtocolEvent::Msdp(
-                        super::msdp::MsdpEvent::TcpConnectionEstablished {
-                            peer: peer_addr,
-                            is_active: true,
-                        },
-                    ))
-                    .await;
-
-                Ok(())
-            }
-            Err(e) => {
-                // Notify state machine of failure
-                let _ = self
-                    .event_tx
-                    .send(ProtocolEvent::Msdp(
-                        super::msdp::MsdpEvent::TcpConnectionFailed {
-                            peer: peer_addr,
-                            reason: e.to_string(),
-                        },
-                    ))
-                    .await;
-
-                Err(e)
-            }
-        }
-    }
-
-    /// Handle an incoming connection
-    pub async fn handle_incoming_connection(
-        &mut self,
-        stream: TcpStream,
-        peer_socket: SocketAddr,
-    ) -> io::Result<()> {
-        let peer_addr = match peer_socket {
-            SocketAddr::V4(v4) => *v4.ip(),
-            SocketAddr::V6(_) => {
-                // MSDP doesn't support IPv6
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "MSDP does not support IPv6",
-                ));
-            }
-        };
-
-        // Check for connection collision
-        if let Some(existing) = self.connections.get(&peer_addr) {
-            let existing_conn = existing.lock().await;
-
-            // Connection collision resolution:
-            // The connection initiated by the higher IP wins
-            if self.should_initiate_connection(peer_addr) {
-                // We have higher IP, so our active connection wins
-                // Reject this incoming connection
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "connection collision - keeping active connection",
-                ));
-            } else {
-                // Peer has higher IP, so this incoming connection wins
-                // Close our existing connection
-                drop(existing_conn);
-                self.connections.remove(&peer_addr);
-            }
-        }
-
-        // Accept the incoming connection
-        let conn = MsdpConnection::new(peer_addr, stream, false);
-        self.connections
-            .insert(peer_addr, Arc::new(Mutex::new(conn)));
-
-        // Notify state machine
-        let _ = self
-            .event_tx
-            .send(ProtocolEvent::Msdp(
-                super::msdp::MsdpEvent::TcpConnectionEstablished {
-                    peer: peer_addr,
-                    is_active: false,
-                },
-            ))
-            .await;
-
-        Ok(())
-    }
-
-    /// Remove a connection
-    pub fn remove_connection(&mut self, peer_addr: Ipv4Addr) {
-        self.connections.remove(&peer_addr);
-    }
-
-    /// Get a connection to a peer
-    pub fn get_connection(&self, peer_addr: Ipv4Addr) -> Option<Arc<Mutex<MsdpConnection>>> {
-        self.connections.get(&peer_addr).cloned()
-    }
-
-    /// Send a keepalive to a peer
-    pub async fn send_keepalive(&self, peer_addr: Ipv4Addr) -> io::Result<()> {
-        if let Some(conn) = self.connections.get(&peer_addr) {
-            let mut conn = conn.lock().await;
-            conn.send_keepalive().await
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "peer not connected",
-            ))
-        }
-    }
-
-    /// Send an SA message to a peer
-    pub async fn send_sa(
-        &self,
-        peer_addr: Ipv4Addr,
-        rp_address: Ipv4Addr,
-        entries: &[(Ipv4Addr, Ipv4Addr)],
-    ) -> io::Result<()> {
-        if let Some(conn) = self.connections.get(&peer_addr) {
-            let mut conn = conn.lock().await;
-            conn.send_sa(rp_address, entries).await
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "peer not connected",
-            ))
-        }
-    }
-
-    /// Send an SA message to all connected peers (for flooding)
-    pub async fn flood_sa(
-        &self,
-        rp_address: Ipv4Addr,
-        entries: &[(Ipv4Addr, Ipv4Addr)],
-        exclude_peer: Option<Ipv4Addr>,
-    ) -> Vec<io::Result<Ipv4Addr>> {
-        let mut results = Vec::new();
-
-        for (&peer_addr, conn) in &self.connections {
-            // Don't flood back to the peer we learned from
-            if Some(peer_addr) == exclude_peer {
-                continue;
-            }
-
-            let mut conn = conn.lock().await;
-            match conn.send_sa(rp_address, entries).await {
-                Ok(()) => results.push(Ok(peer_addr)),
-                Err(e) => results.push(Err(e)),
-            }
-        }
-
-        results
-    }
-
-    /// Get list of connected peer addresses
-    pub fn connected_peers(&self) -> Vec<Ipv4Addr> {
-        self.connections.keys().copied().collect()
-    }
-}
-
 /// Start the MSDP TCP listener
 ///
 /// This function starts listening on port 639 for incoming MSDP connections.
@@ -603,6 +281,8 @@ pub enum MsdpTcpCommand {
 pub struct MsdpTcpRunner {
     /// Local address for MSDP
     local_address: Ipv4Addr,
+    /// Addresses of the configured peers
+    configured_peers: MsdpPeerSet,
     /// Channel to receive commands
     cmd_rx: mpsc::Receiver<MsdpTcpCommand>,
     /// Channel to send protocol events
@@ -617,11 +297,13 @@ impl MsdpTcpRunner {
     /// Create a new MSDP TCP runner
     pub fn new(
         local_address: Ipv4Addr,
+        configured_peers: MsdpPeerSet,
         cmd_rx: mpsc::Receiver<MsdpTcpCommand>,
         event_tx: mpsc::Sender<ProtocolEvent>,
     ) -> Self {
         Self {
             local_address,
+            configured_peers,
             cmd_rx,
             event_tx,
             writers: HashMap::new(),
@@ -629,9 +311,9 @@ impl MsdpTcpRunner {
         }
     }
 
-    /// Determine if we should initiate connection to a peer
+    /// Determine if we should initiate connection to a peer (RFC 3618 §11)
     fn should_initiate_connection(&self, peer_addr: Ipv4Addr) -> bool {
-        self.local_address > peer_addr
+        is_active_side(self.local_address, peer_addr)
     }
 
     /// Run the MSDP TCP runner
@@ -685,8 +367,13 @@ impl MsdpTcpRunner {
             return;
         }
 
-        // Only initiate if we have the higher IP
+        // Only initiate if we have the lower IP
         if !self.should_initiate_connection(peer) {
+            return;
+        }
+
+        // A Connect command can arrive after the peer was removed.
+        if !self.configured_peers.contains(peer) {
             return;
         }
 
@@ -767,20 +454,26 @@ impl MsdpTcpRunner {
             SocketAddr::V6(_) => return, // MSDP doesn't support IPv6
         };
 
-        // Check for connection collision
-        if self.writers.contains_key(&peer) {
-            // Connection collision resolution: higher IP initiates
-            if self.should_initiate_connection(peer) {
-                // We have higher IP, our active connection wins - reject incoming
-                return;
-            } else {
-                // Peer has higher IP, incoming connection wins - close existing
-                if let Some(handle) = self.reader_tasks.remove(&peer) {
-                    handle.abort();
-                }
-                self.writers.remove(&peer);
-            }
+        // Accept only configured peers. Drop the stream to close the
+        // connection before any state is made for the address.
+        if !self.configured_peers.contains(peer) {
+            return;
         }
+
+        // RFC 3618 §11: the peer with the higher address listens. If the
+        // peer has the higher address, it must not connect to us. Drop the
+        // stream to close its connection; we make the active open. RFC 3618
+        // has no call collision procedure.
+        if self.should_initiate_connection(peer) {
+            return;
+        }
+
+        // We are the passive side. A new connection from the peer replaces
+        // the old one: the peer opened it again.
+        if let Some(handle) = self.reader_tasks.remove(&peer) {
+            handle.abort();
+        }
+        self.writers.remove(&peer);
 
         // Accept the connection
         // Split the connection into reader and writer
@@ -896,12 +589,16 @@ impl MsdpTcpRunner {
 
 /// Start the MSDP TCP subsystem
 ///
+/// The runner accepts a connection only from an address in
+/// `configured_peers`.
+///
 /// Returns:
 /// - A channel sender for commands to the TCP runner
 /// - A future that runs the TCP listener
 /// - A future that runs the TCP runner
 pub async fn start_msdp_tcp(
     local_address: Ipv4Addr,
+    configured_peers: MsdpPeerSet,
     event_tx: mpsc::Sender<ProtocolEvent>,
 ) -> io::Result<(
     mpsc::Sender<MsdpTcpCommand>,
@@ -937,7 +634,7 @@ pub async fn start_msdp_tcp(
     };
 
     // Runner task
-    let runner = MsdpTcpRunner::new(local_address, cmd_rx, event_tx);
+    let runner = MsdpTcpRunner::new(local_address, configured_peers, cmd_rx, event_tx);
     let runner_task = async move {
         runner.run(incoming_rx).await;
     };
@@ -948,23 +645,199 @@ pub async fn start_msdp_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::msdp::{MSDP_KEEPALIVE, MSDP_SA};
+    use crate::protocols::msdp::{MsdpEvent, MSDP_KEEPALIVE, MSDP_SA};
 
     #[test]
-    fn test_should_initiate_connection() {
-        let (event_tx, _event_rx) = mpsc::channel(16);
-        let (timer_tx, _timer_rx) = mpsc::channel(16);
+    fn test_is_active_side_uses_numeric_address_order() {
+        // The lower address connects. The order is numeric, not textual.
+        let a: Ipv4Addr = "10.0.0.9".parse().unwrap();
+        let b: Ipv4Addr = "10.0.0.10".parse().unwrap();
+        assert!(is_active_side(a, b));
+        assert!(!is_active_side(b, a));
+        assert!(is_active_side(
+            "9.255.255.255".parse().unwrap(),
+            "10.0.0.0".parse().unwrap()
+        ));
+        assert!(!is_active_side(a, a));
+    }
 
-        let manager = MsdpConnectionManager::new("10.0.0.2".parse().unwrap(), event_tx, timer_tx);
+    /// Make a connected loopback TCP pair. Return (server side, client side).
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
 
-        // We have higher IP, should initiate
-        assert!(manager.should_initiate_connection("10.0.0.1".parse().unwrap()));
+    /// Make a runner at `local` with the configured peers `peers`.
+    fn test_runner(
+        local: &str,
+        peers: &[&str],
+    ) -> (
+        MsdpTcpRunner,
+        mpsc::Receiver<ProtocolEvent>,
+        mpsc::Sender<MsdpTcpCommand>,
+    ) {
+        let mut state = crate::protocols::msdp::MsdpState::new();
+        for peer in peers {
+            state.add_peer(crate::protocols::msdp::MsdpPeerConfig::new(
+                peer.parse().unwrap(),
+            ));
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let runner = MsdpTcpRunner::new(
+            local.parse().unwrap(),
+            state.configured_peers(),
+            cmd_rx,
+            event_tx,
+        );
+        (runner, event_rx, cmd_tx)
+    }
 
-        // Peer has higher IP, should not initiate
-        assert!(!manager.should_initiate_connection("10.0.0.3".parse().unwrap()));
+    /// Return true if the peer end of a connection reads end of stream.
+    async fn peer_sees_close(client: &mut TcpStream) -> bool {
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("peer connection was not closed")
+            .unwrap_or(0);
+        n == 0
+    }
 
-        // Equal IPs (edge case) - should not initiate
-        assert!(!manager.should_initiate_connection("10.0.0.2".parse().unwrap()));
+    #[tokio::test]
+    async fn runner_closes_incoming_connection_from_unknown_peer() {
+        // 192.0.2.1 has the lower address, so it may connect, but it is
+        // not a configured peer.
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.3"]);
+        let (server, mut client) = loopback_pair().await;
+
+        runner
+            .handle_incoming_connection(server, "192.0.2.1:40000".parse().unwrap())
+            .await;
+
+        assert!(runner.writers.is_empty());
+        assert!(runner.reader_tasks.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no event expected");
+        assert!(peer_sees_close(&mut client).await);
+    }
+
+    #[tokio::test]
+    async fn runner_closes_incoming_connection_from_higher_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.3"]);
+        let (server, mut client) = loopback_pair().await;
+
+        // The peer has the higher address. It must listen, not connect.
+        runner
+            .handle_incoming_connection(server, "192.0.2.3:40000".parse().unwrap())
+            .await;
+
+        assert!(runner.writers.is_empty());
+        assert!(runner.reader_tasks.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no event expected");
+
+        // The connection is closed: the peer reads end of stream.
+        assert!(peer_sees_close(&mut client).await);
+    }
+
+    #[tokio::test]
+    async fn runner_accepts_incoming_connection_from_lower_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.1"]);
+        let peer: Ipv4Addr = "192.0.2.1".parse().unwrap();
+        // Keep the peer ends open, so that no reader sees end of stream.
+        let mut clients = Vec::new();
+
+        for _ in 0..2 {
+            // A second connection from the same peer replaces the first.
+            let (server, client) = loopback_pair().await;
+            clients.push(client);
+            runner
+                .handle_incoming_connection(server, SocketAddr::V4(SocketAddrV4::new(peer, 40000)))
+                .await;
+
+            assert_eq!(runner.writers.len(), 1);
+            assert!(!runner.writers[&peer].is_active);
+            match event_rx.try_recv() {
+                Ok(ProtocolEvent::Msdp(MsdpEvent::TcpConnectionEstablished {
+                    peer: p,
+                    is_active,
+                })) => {
+                    assert_eq!(p, peer);
+                    assert!(!is_active);
+                }
+                other => panic!("unexpected event: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_disconnect_closes_session_and_stops_floods() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("192.0.2.2", &["192.0.2.1"]);
+        let peer: Ipv4Addr = "192.0.2.1".parse().unwrap();
+        let (server, mut client) = loopback_pair().await;
+        runner
+            .handle_incoming_connection(server, SocketAddr::V4(SocketAddrV4::new(peer, 40000)))
+            .await;
+        assert!(runner.writers.contains_key(&peer));
+        let _ = event_rx.try_recv();
+
+        // The supervisor sends Disconnect when the peer is removed.
+        runner.handle_disconnect(peer).await;
+        assert!(runner.writers.is_empty());
+        assert!(runner.reader_tasks.is_empty());
+
+        // A flood after the removal does not reach the peer: it reads end
+        // of stream, not an SA.
+        runner
+            .handle_flood_sa(
+                "192.0.2.2".parse().unwrap(),
+                &[("10.0.0.5".parse().unwrap(), "239.1.1.1".parse().unwrap())],
+                None,
+            )
+            .await;
+        assert!(peer_sees_close(&mut client).await);
+    }
+
+    #[tokio::test]
+    async fn runner_does_not_connect_to_unconfigured_peer() {
+        // A Connect command that arrives after the peer was removed.
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.2", &[]);
+
+        runner.handle_connect("127.0.0.3".parse().unwrap()).await;
+
+        assert!(runner.writers.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no connect attempt expected");
+    }
+
+    #[tokio::test]
+    async fn runner_does_not_connect_to_lower_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.3", &["127.0.0.2"]);
+
+        // We have the higher address, so we listen and make no attempt.
+        runner.handle_connect("127.0.0.2".parse().unwrap()).await;
+
+        assert!(runner.writers.is_empty());
+        assert!(event_rx.try_recv().is_err(), "no connect attempt expected");
+    }
+
+    #[tokio::test]
+    async fn runner_connects_to_higher_address_peer() {
+        let (mut runner, mut event_rx, _cmd_tx) = test_runner("127.0.0.2", &["127.0.0.3"]);
+        let peer: Ipv4Addr = "127.0.0.3".parse().unwrap();
+
+        // We have the lower address, so we make the active open. Nothing
+        // listens on 127.0.0.3:639, so the attempt fails. The failure event
+        // shows that an attempt was made.
+        runner.handle_connect(peer).await;
+
+        match event_rx.try_recv() {
+            Ok(ProtocolEvent::Msdp(
+                MsdpEvent::TcpConnectionFailed { peer: p, .. }
+                | MsdpEvent::TcpConnectionEstablished { peer: p, .. },
+            )) => assert_eq!(p, peer),
+            other => panic!("expected a connect attempt, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]
@@ -984,20 +857,5 @@ mod tests {
         // Too short
         let data = [0x01, 0x00];
         assert!(MsdpHeader::parse(&data).is_none());
-    }
-
-    #[tokio::test]
-    async fn test_connection_manager_creation() {
-        let (event_tx, _event_rx) = mpsc::channel(16);
-        let (timer_tx, _timer_rx) = mpsc::channel(16);
-
-        let manager = MsdpConnectionManager::new("10.0.0.1".parse().unwrap(), event_tx, timer_tx);
-
-        assert!(manager.connections.is_empty());
-        assert_eq!(
-            manager.local_address,
-            "10.0.0.1".parse::<Ipv4Addr>().unwrap()
-        );
-        assert!(!manager.running);
     }
 }

@@ -33,8 +33,6 @@ pub struct IngressChannelSet {
     /// This socket is created and configured (bound, fanout set) by the supervisor
     /// with CAP_NET_RAW privileges, allowing the worker to drop all privileges.
     pub af_packet_fd: OwnedFd,
-    /// The decap listener, sized before the worker dropped privileges.
-    pub decap_listener: Option<OwnedFd>,
 }
 
 // ... other code ...
@@ -78,6 +76,14 @@ async fn recv_fd(sock: &UnixStream) -> Result<RawFd> {
         }
     }
 }
+
+/// The capabilities a worker keeps when it drops to `nobody`. Forward
+/// and ESP egress sockets are raw sockets, which need CAP_NET_RAW. A
+/// worker can keep only a capability the supervisor gives it, so each
+/// one here must also be in the systemd unit and the `just set-caps`
+/// recipe.
+const WORKER_CAPABILITIES: [Capability; 1] = [Capability::CAP_NET_RAW];
+
 fn drop_privileges(uid: Uid, gid: Gid, caps_to_keep: Option<&HashSet<Capability>>) -> Result<()> {
     let current_uid = nix::unistd::getuid();
     let current_gid = nix::unistd::getgid();
@@ -113,9 +119,11 @@ fn drop_privileges(uid: Uid, gid: Gid, caps_to_keep: Option<&HashSet<Capability>
         nix::unistd::setuid(uid).context("Failed to set UID")?;
 
         // Now restrict capabilities to only what we need.
-        // After setuid, Effective is cleared but Permitted is kept (due to keepcaps).
-        caps::set(None, CapSet::Permitted, caps)?;
+        // Permitted is kept (due to keepcaps). Effective is cleared only
+        // when the old UID was root, and Effective must stay a subset of
+        // Permitted, so reduce Effective first.
         caps::set(None, CapSet::Effective, caps)?;
+        caps::set(None, CapSet::Permitted, caps)?;
         caps::set(None, CapSet::Inheritable, caps)?;
 
         for cap in caps {
@@ -211,8 +219,8 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     lifecycle: T,
 ) -> Result<()> {
     // AF_PACKET socket is created by the supervisor and passed to us via SCM_RIGHTS.
-    // This allows workers to drop ALL privileges after receiving the pre-configured socket.
-    // Privilege dropping happens after we receive all FDs from the supervisor.
+    // This allows workers to drop ALL privileges before they receive the
+    // pre-configured socket: receiving a file descriptor needs no capability.
 
     let core_id = config
         .core_id
@@ -220,6 +228,26 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     if config.pin_cpu {
         lifecycle.set_cpu_affinity(core_id as usize)?;
     }
+
+    // Always drop privileges to nobody:nobody (uid=65534, gid=65534)
+    // This is a standard Linux pattern for unprivileged daemons.
+    const NOBODY_UID: u32 = 65534;
+    const NOBODY_GID: u32 = 65534;
+
+    // Drop privileges but retain CAP_NET_RAW — needed for ESP egress sockets
+    // (create_raw_esp_socket creates SOCK_RAW for protocol 50 on demand).
+    // The pre-configured AF_PACKET ingress socket doesn't need capabilities,
+    // but ESP rules require creating new raw sockets at runtime.
+    //
+    // This must come before the logger, which starts a thread: capset
+    // changes only the calling thread, so a thread made earlier keeps the
+    // supervisor's CAP_SETUID and CAP_SETGID when the supervisor is not root.
+    let caps_to_keep: HashSet<Capability> = WORKER_CAPABILITIES.into_iter().collect();
+    lifecycle.drop_privileges(
+        Uid::from_raw(NOBODY_UID),
+        Gid::from_raw(NOBODY_GID),
+        Some(&caps_to_keep),
+    )?;
 
     // For testing, use MPSC ring buffer logging
     #[cfg(feature = "testing")]
@@ -241,6 +269,8 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
         &format!("Worker started on core {}", core_id),
     );
 
+    logger.debug(Facility::DataPlane, "Privileges dropped");
+
     // Get FD 3 from supervisor and set it to non-blocking before wrapping in tokio UnixStream
     let supervisor_sock = unsafe {
         let std_sock = std::os::unix::net::UnixStream::from_raw_fd(3);
@@ -252,50 +282,6 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     let ingress_cmd_fd = recv_fd(&supervisor_sock).await?;
     let af_packet_fd = recv_fd(&supervisor_sock).await?;
 
-    // Now that we have the pre-configured AF_PACKET socket from the supervisor,
-    // we can safely drop all privileges. The socket is already bound to the
-    // interface and has PACKET_FANOUT configured.
-    //
-    // Always drop privileges to nobody:nobody (uid=65534, gid=65534)
-    // This is a standard Linux pattern for unprivileged daemons.
-    const NOBODY_UID: u32 = 65534;
-    const NOBODY_GID: u32 = 65534;
-
-    // The decap listener's queue must be forced past rmem_max, which needs
-    // CAP_NET_ADMIN, so it is made now; the worker binds it when a decap
-    // rule names a port.
-    let decap_listener = crate::supervisor::socket_helpers::decap_listener_socket()
-        .map_err(|e| {
-            logger.error(Facility::DataPlane, &format!("decap listener: {e}"));
-        })
-        .ok();
-    if let Some(fd) = &decap_listener {
-        let queue = socket2::SockRef::from(fd).recv_buffer_size().unwrap_or(0);
-        let wanted = 2 * crate::supervisor::socket_helpers::RECV_BUFFER_SIZE as usize;
-        let msg = format!("decap listener queue: {queue} bytes (wanted {wanted})");
-        if queue < wanted {
-            logger.warning(Facility::DataPlane, &msg);
-        } else {
-            logger.info(Facility::DataPlane, &msg);
-        }
-    }
-
-    // Drop privileges but retain CAP_NET_RAW — needed for ESP egress sockets
-    // (create_raw_esp_socket creates SOCK_RAW for protocol 50 on demand).
-    // The pre-configured AF_PACKET ingress socket doesn't need capabilities,
-    // but ESP rules require creating new raw sockets at runtime.
-    let caps_to_keep: HashSet<Capability> =
-        [Capability::CAP_NET_RAW, Capability::CAP_NET_BIND_SERVICE]
-            .into_iter()
-            .collect();
-    lifecycle.drop_privileges(
-        Uid::from_raw(NOBODY_UID),
-        Gid::from_raw(NOBODY_GID),
-        Some(&caps_to_keep),
-    )?;
-
-    logger.debug(Facility::DataPlane, "Privileges dropped");
-
     // Convert raw FDs to OwnedFd for channel sets
     let ingress_cmd_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(ingress_cmd_fd) };
     let af_packet_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(af_packet_fd) };
@@ -304,7 +290,6 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     let ingress_channels = IngressChannelSet {
         cmd_stream_fd: ingress_cmd_owned,
         af_packet_fd: af_packet_owned,
-        decap_listener,
     };
 
     // Call run_data_plane_task directly - synchronous and blocking (io_uring-based design)
@@ -317,6 +302,116 @@ mod tests {
     use crate::{ForwardingRule, RelayCommand};
 
     use tokio::io::AsyncReadExt;
+
+    /// The capabilities on the `<key>=` line of the systemd unit.
+    fn unit_capabilities(key: &str) -> HashSet<Capability> {
+        let unit = include_str!("../../packaging/systemd/mcrd.service");
+        let line = unit
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("mcrd.service has no {key}= line"));
+        line.split_whitespace()
+            .map(|c| c.parse().unwrap())
+            .collect()
+    }
+
+    /// The capabilities that the `just set-caps` recipe gives.
+    fn set_caps_capabilities() -> HashSet<Capability> {
+        let justfile = include_str!("../../justfile");
+        let spec = justfile
+            .lines()
+            .find_map(|l| l.split("setcap '").nth(1))
+            .expect("justfile has no setcap '...' line");
+        let names = spec.split('=').next().unwrap();
+        names
+            .split(',')
+            .map(|c| c.to_uppercase().parse().unwrap())
+            .collect()
+    }
+
+    /// A worker can keep only the capabilities that the supervisor has, and
+    /// it needs CAP_SETUID and CAP_SETGID to change to `nobody`. Thus each
+    /// way to start mcrd without root must give all of them.
+    #[test]
+    fn each_capability_method_gives_what_the_worker_needs() {
+        let mut needed: HashSet<Capability> = WORKER_CAPABILITIES.into_iter().collect();
+        needed.insert(Capability::CAP_SETUID);
+        needed.insert(Capability::CAP_SETGID);
+        for (method, given) in [
+            (
+                "mcrd.service AmbientCapabilities",
+                unit_capabilities("AmbientCapabilities"),
+            ),
+            (
+                "mcrd.service CapabilityBoundingSet",
+                unit_capabilities("CapabilityBoundingSet"),
+            ),
+            ("just set-caps", set_caps_capabilities()),
+        ] {
+            let missing: Vec<_> = needed.difference(&given).collect();
+            assert!(missing.is_empty(), "{method} does not give {missing:?}");
+        }
+    }
+
+    /// The worker drops its privileges when the supervisor runs as the
+    /// unit's user, not root, with only the unit's capabilities.
+    ///
+    /// UID 65534 must exist in the namespace. Run it as
+    /// `unshare --map-auto --map-root-user <test binary> --ignored
+    /// worker_drops_privileges_as_the_unit_user`.
+    #[test]
+    #[ignore = "needs a user namespace that maps UID 65534"]
+    fn worker_drops_privileges_as_the_unit_user() {
+        use nix::sys::wait::{waitpid, WaitStatus};
+        use nix::unistd::{fork, ForkResult};
+
+        // glibc sends a UID or group change to each thread of the process
+        // and aborts if one thread cannot make it. The test harness has
+        // other threads, so the steps run in a child with one thread.
+        match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                let ok = std::panic::catch_unwind(drop_privileges_as_the_unit_user).is_ok();
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+            }
+            ForkResult::Parent { child } => {
+                assert_eq!(waitpid(child, None).unwrap(), WaitStatus::Exited(child, 0));
+            }
+        }
+    }
+
+    fn drop_privileges_as_the_unit_user() {
+        use nix::unistd::{getgid, getuid, setresgid, setresuid};
+        const UNIT_USER: u32 = 1;
+
+        // Become what systemd starts: a user that is not root, with the
+        // unit's bounding set and the unit's ambient capabilities.
+        let unit = unit_capabilities("AmbientCapabilities");
+        for cap in caps::all().difference(&unit_capabilities("CapabilityBoundingSet")) {
+            caps::drop(None, CapSet::Bounding, *cap).unwrap();
+        }
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 1) }, 0);
+        let gid = Gid::from_raw(UNIT_USER);
+        setresgid(gid, gid, gid).unwrap();
+        let uid = Uid::from_raw(UNIT_USER);
+        setresuid(uid, uid, uid).unwrap();
+        caps::set(None, CapSet::Permitted, &unit).unwrap();
+        caps::set(None, CapSet::Effective, &unit).unwrap();
+        caps::set(None, CapSet::Inheritable, &unit).unwrap();
+        for cap in &unit {
+            caps::raise(None, CapSet::Ambient, *cap).unwrap();
+        }
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 0) }, 0);
+
+        let keep: HashSet<Capability> = WORKER_CAPABILITIES.into_iter().collect();
+        drop_privileges(Uid::from_raw(65534), Gid::from_raw(65534), Some(&keep))
+            .expect("worker privilege drop as the unit user");
+
+        assert_eq!(getuid().as_raw(), 65534);
+        assert_eq!(getgid().as_raw(), 65534);
+        assert_eq!(caps::read(None, CapSet::Permitted).unwrap(), keep);
+        assert_eq!(caps::read(None, CapSet::Effective).unwrap(), keep);
+        assert_eq!(caps::read(None, CapSet::Ambient).unwrap(), keep);
+    }
 
     /// **Tier 1 Unit Test**
     ///

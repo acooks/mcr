@@ -207,7 +207,8 @@ logs the reason:
 A Forward output does not fragment. If a packet is larger than the MTU of
 the output interface, the send fails.
 
-These Forward failures are logged but do not count in `tx_err`:
+These Forward failures are logged. The worker drops the copy and counts it
+in `tx_err`:
 
 - `Forward egress: no dst_mac for unicast 10.0.0.2 on 'eth1'`: a Forward
   output with a unicast destination has no destination MAC address.
