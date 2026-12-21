@@ -470,6 +470,9 @@ pub struct UnifiedDataPlane {
     // descriptor and ifindex, searched before it: comparing a few keys costs
     // less than hashing one with SipHash. Emptied whenever the map changes.
     sock_cache: Vec<(EgressSocketKey, RawFd, i32)>,
+    // Where in `sock_cache` the next copy's key is looked for first. Only a
+    // hint: the key there is compared, and may be past the end.
+    sock_next: usize,
     // Per-output AF_PACKET sockets for Forward-mode sends (keyed by ifindex).
     // Each socket is bound to its output interface so send() targets that interface.
     forward_sockets: FastMap<i32, OwnedFd>,
@@ -679,6 +682,7 @@ impl UnifiedDataPlane {
             queued_before_ring: false,
             flow_pending: None,
             sock_cache: Vec::with_capacity(SOCK_CACHE_LEN),
+            sock_next: 0,
             interface_name: interface_name.to_string(),
             bound_ifindex,
             capture_down: false,
