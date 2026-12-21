@@ -479,6 +479,11 @@ pub struct UnifiedDataPlane {
     // Count Forward ESP packets per (SPI, src_ip, dst_ip) for diagnostics.
     // SipHash: packets alone choose these keys.
     forward_esp_counts: HashMap<(u32, u32, u32), u64>,
+    // The last such key and its copies not yet added to
+    // `forward_esp_counts`, as `flow_pending` is for `flow_counters`: the
+    // copies of a packet share the key. Read through
+    // `settle_forward_esp_counts`.
+    forward_esp_pending: Option<((u32, u32, u32), u64)>,
 
     // Control
     shutdown_requested: bool,
@@ -701,6 +706,7 @@ impl UnifiedDataPlane {
             egress_sockets: SeededMap::default(),
             forward_sockets: FastMap::default(),
             forward_esp_counts: HashMap::new(),
+            forward_esp_pending: None,
             shutdown_requested: false,
             cmd_stream_fd,
             cmd_buffer: vec![0u8; 4096],

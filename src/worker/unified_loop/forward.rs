@@ -127,6 +127,13 @@ fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
 }
 
 impl UnifiedDataPlane {
+    /// Add the copies held in `forward_esp_pending` to the map.
+    pub(super) fn settle_forward_esp_counts(&mut self) {
+        if let Some((key, copies)) = self.forward_esp_pending.take() {
+            *self.forward_esp_counts.entry(key).or_insert(0) += copies;
+        }
+    }
+
     /// Resolve output interface name to (ifindex, MAC address).
     /// Caches results to avoid repeated ioctl syscalls.
     fn resolve_output_interface(&mut self, iface: IfaceId) -> Result<(i32, [u8; 6])> {
@@ -314,10 +321,14 @@ impl UnifiedDataPlane {
             let spi = u32::from_be_bytes([ip[ihl], ip[ihl + 1], ip[ihl + 2], ip[ihl + 3]]);
             let src_ip = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
             let dst_ip = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
-            *self
-                .forward_esp_counts
-                .entry((spi, src_ip, dst_ip))
-                .or_insert(0) += 1;
+            let key = (spi, src_ip, dst_ip);
+            match &mut self.forward_esp_pending {
+                Some((last, copies)) if *last == key => *copies += 1,
+                _ => {
+                    self.settle_forward_esp_counts();
+                    self.forward_esp_pending = Some((key, 1));
+                }
+            }
         }
         self.count_send(sent, target.iface, out_ifindex)
     }
@@ -759,12 +770,14 @@ mod tests {
         dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
             .unwrap();
         assert_eq!(dp.stats.ttl_expired_dropped, 1);
+        dp.settle_forward_esp_counts();
         assert!(dp.forward_esp_counts.is_empty(), "TTL drop counted");
 
         target.ttl_policy = crate::TtlPolicy::Preserve;
         dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
             .unwrap();
         assert_eq!(dp.stats.send_errors, 1);
+        dp.settle_forward_esp_counts();
         assert!(dp.forward_esp_counts.is_empty(), "socket failure counted");
     }
 
@@ -786,17 +799,18 @@ mod tests {
                 dp.send_forward(&udp[ETHERNET_HEADER_LEN..], &target)
                     .unwrap();
                 let esp = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 1]);
-                for _ in 0..2 {
-                    dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
-                        .unwrap();
+                let other = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 2]);
+                for p in [&esp, &esp, &other, &esp] {
+                    dp.send_forward(&p[ETHERNET_HEADER_LEN..], &target).unwrap();
                 }
+                dp.settle_forward_esp_counts();
                 (dp.stats, dp.forward_esp_counts)
             },
         );
-        assert_eq!(stats.packets_sent, 3, "{stats:?}");
+        assert_eq!(stats.packets_sent, 5, "{stats:?}");
         let key = (256, 0x0a00_0001, 0xef01_0101);
-        assert_eq!(counts.len(), 1, "{counts:?}");
-        assert_eq!(counts.get(&key), Some(&2));
+        let other = (256, 0x0a00_0002, 0xef01_0101);
+        assert_eq!(counts, HashMap::from([(key, 3), (other, 1)]));
     }
 
     /// Two Forward/Decrement outputs and an encap output of one captured
