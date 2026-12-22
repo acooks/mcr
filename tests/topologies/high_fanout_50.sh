@@ -6,7 +6,8 @@
 #
 # This test validates:
 # - High fanout ratio (1 input → 50 outputs)
-# - Sending 50 copies of every packet
+# - 50 copies of every packet that MCR captures
+# - A drop counter for every packet or copy that is lost
 #
 # Network isolation: Runs in isolated network namespace (unshare --net)
 #
@@ -24,7 +25,7 @@ source "$SCRIPT_DIR/common.sh"
 # Test parameters
 PACKET_SIZE=1400
 PACKET_COUNT=10000
-SEND_RATE=10000      # 10k pps input → 500k pps output
+SEND_RATE=${SEND_RATE:-10000}      # 10k pps input → 500k pps output
 FANOUT=50
 
 # --- Check for root ---
@@ -120,12 +121,27 @@ log_section 'Validating Results'
 
 VALIDATION_PASSED=0
 
-# Validate matched packets (expect ~60% on CI runners due to resource constraints)
-validate_stat /tmp/mcr_fanout.log 'STATS:Ingress' 'matched' $((PACKET_COUNT * 60 / 100)) 'MCR ingress matched' || VALIDATION_PASSED=1
+# How many packets a machine relays at this rate depends on the machine, and is
+# measured in tests/performance. On each machine, MCR must account for every
+# packet and for every copy: it is relayed, or it is in a drop counter.
+final() { grep -F \"[STATS:\$1 FINAL]\" /tmp/mcr_fanout.log | tail -1 | grep -oP \"\\b\$2=\\K[0-9]+\"; }
+MATCHED=\$(final Ingress matched)
+CAPTURE_DROPS=\$(final Drop capture)
+SENT=\$(final Egress sent)
+EGRESS_DROPS=\$((\$(final Drop egress_full) + \$(final Egress errors)))
 
-# Validate TX count (should be FANOUT × matched, proportionally scaled)
-# Using 60% of expected total to match ingress threshold
-validate_stat /tmp/mcr_fanout.log 'STATS:Egress' 'sent' $((PACKET_COUNT * FANOUT * 60 / 100)) 'MCR egress TX (${FANOUT}x amplification)' || VALIDATION_PASSED=1
+check_equal() {
+    if [ \"\$2\" -eq \"\$3\" ]; then
+        log_info \"✅ \$1: \$2\"
+    else
+        log_error \"❌ \$1: \$2 (expected \$3)\"
+        VALIDATION_PASSED=1
+    fi
+}
+log_info \"Matched \$MATCHED, dropped at capture \$CAPTURE_DROPS, sent \$SENT, dropped at egress \$EGRESS_DROPS\"
+[ \"\$MATCHED\" -gt 0 ] || { log_error '❌ No packet was relayed'; VALIDATION_PASSED=1; }
+check_equal 'Packets matched or dropped at capture' \$((MATCHED + CAPTURE_DROPS)) $PACKET_COUNT
+check_equal 'Copies sent or dropped at egress' \$((SENT + EGRESS_DROPS)) \$((MATCHED * $FANOUT))
 
 # Validate no oversize drops
 validate_stat_max /tmp/mcr_fanout.log 'STATS:Ingress' 'oversize' 0 'Oversize drop count' || VALIDATION_PASSED=1
