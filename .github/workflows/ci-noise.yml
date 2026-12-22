@@ -31,6 +31,7 @@ jobs:
         path: |
           target/release/mcrd
           target/release/mcrgen
+          target/release/mcrctl
 
   measure:
     name: Measure
@@ -53,7 +54,7 @@ jobs:
       run: |
         sudo apt-get update -q && sudo apt-get install -yq strace
         lscpu | grep -E 'Model name|Thread|^CPU\(s\)'
-        chmod +x A/mcrd A/mcrgen
+        chmod +x A/*
         mkdir B && cp A/mcrd B/
         sudo python3 tests/performance/ci_noise/measure.py A B "$ROUNDS" "machine-${{ matrix.machine }}.csv"
     - uses: actions/upload-artifact@v4

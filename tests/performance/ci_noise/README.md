@@ -15,7 +15,7 @@ To run it on your own machine:
 ```bash
 cargo build --release --bins
 mkdir -p target/A target/B
-cp target/release/mcrd target/release/mcrgen target/A/
+cp target/release/{mcrd,mcrgen,mcrctl} target/A/
 cp target/release/mcrd target/B/
 sudo python3 tests/performance/ci_noise/measure.py target/A target/B 10 target/local.csv
 python3 tests/performance/ci_noise/report.py target/local.csv

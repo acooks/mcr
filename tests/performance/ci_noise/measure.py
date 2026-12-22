@@ -18,7 +18,7 @@ Measures:    for 1 and for 50 outputs, with more packets offered than MCR can
 Not checked: the content of the copies, and lost packets.
 
 usage (root):  measure.py <dir of A> <dir of B> <rounds> <out.csv> [--no-calls]
-The directories have mcrd; mcrgen is taken from A. Each round takes about 20 s.
+The directories have mcrd; mcrgen and mcrctl are taken from A. Each round takes about 20 s.
 Needs iproute, taskset and strace.
 Each run has a network namespace of its own. report.py reads the CSV file.
 """
@@ -91,21 +91,22 @@ class Relay:
         ip('-n', NS, 'addr', 'add', '10.0.0.1/24', 'dev', 'gen0')
         for dev in 'in0', 'gen0':
             ip('-n', NS, 'link', 'set', dev, 'up')
-        rule = {'name': 'noise', 'input': {'interface': 'in0', 'group': '239.1.1.1', 'port': 5001},
-                'outputs': [{'interface': 'lo', 'group': f'239.10.10.{i}', 'port': 5000 + i} for i in range(1, fan + 1)]}
-        config, self.log = f'{self.tmp.name}/c.json5', open(f'{self.tmp.name}/log', 'w+')
-        with open(config, 'w') as f:
-            json.dump({'rules': [rule]}, f)
-        self.proc = start(RELAY, [f'{directory}/mcrd', 'supervisor', '--config', config, '--num-workers', '1',
-                                  '--control-socket-path', f'{self.tmp.name}/s'],
+        sock, self.log = f'{self.tmp.name}/s', open(f'{self.tmp.name}/log', 'w+')
+        self.proc = start(RELAY, [f'{directory}/mcrd', 'supervisor', '--control-socket-path', sock],
                           stdout=self.log, stderr=subprocess.STDOUT)
-        # Only an interface that a rule reads from has a worker with this line.
+        wait_for('control socket', lambda: os.path.exists(sock))
+        # Not from a configuration file: mcrd then starts a worker for the
+        # output interface too. It gets every copy from lo and halves the rate.
+        outputs = ','.join(f'239.10.10.{i}:{5000 + i}:lo' for i in range(1, fan + 1))
+        start(RELAY, [f'{A}/mcrctl', '--socket-path', sock, 'add', '--input-interface', 'in0', '--input-group', '239.1.1.1',
+                      '--input-port', '5001', '--outputs', outputs], stdout=subprocess.DEVNULL).wait()
         self.worker = wait_for('capture', self.capturing)
 
     def capturing(self):
-        text = open(self.log.name).read()
-        found = re.search(r'\[Worker (\d+)\][^\n]*capture: receive ring', text)
-        return found and int(found[1])
+        found = re.findall(r'\[Worker (\d+)\][^\n]*capture: receive ring', open(self.log.name).read())
+        if len(found) > 1:
+            raise RuntimeError(f'{len(found)} workers, not 1')
+        return found and int(found[0])
 
     def __enter__(self):
         return self
