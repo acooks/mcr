@@ -9,7 +9,7 @@ set -euo pipefail
 # "unsafe {". A new unsafe block makes the check fail. To add one, raise
 # this value and the value in developer_docs/UNSAFE_CODE_POLICY.md in the
 # same commit, and give the reason in the commit message.
-MAX_UNSAFE_BLOCKS=158       # Maximum allowed unsafe blocks in src/
+MAX_UNSAFE_BLOCKS=151       # Maximum allowed unsafe blocks in src/
 MAX_UNSAFE_PERCENTAGE=0.5   # Maximum percentage of codebase with unsafe
 
 # Colors
