@@ -2565,6 +2565,7 @@ impl ProtocolState {
             .context("Failed to create socket for ALLMULTI")?;
 
         // Get current flags
+        // SAFETY: all-zero bytes are a valid `ifreq`.
         let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
         let name_bytes = iface_cstr.as_bytes_with_nul();
         let copy_len = std::cmp::min(name_bytes.len(), ifr.ifr_name.len());
@@ -2572,6 +2573,8 @@ impl ProtocolState {
             ifr.ifr_name[i] = b as libc::c_char;
         }
 
+        // SAFETY: `ifr` is a valid `ifreq` that outlives the call, and SIOCGIFFLAGS
+        // writes only in it.
         let result = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut ifr) };
         if result < 0 {
             return Err(anyhow::anyhow!(
@@ -2582,6 +2585,8 @@ impl ProtocolState {
         }
 
         // Set ALLMULTI flag
+        // SAFETY: SIOCGIFFLAGS succeeded, so the kernel set `ifru_flags`. Any
+        // bytes are a valid `c_short`.
         let flags = unsafe { ifr.ifr_ifru.ifru_flags };
         if flags & (libc::IFF_ALLMULTI as i16) != 0 {
             // Already set
@@ -2589,6 +2594,8 @@ impl ProtocolState {
         }
 
         ifr.ifr_ifru.ifru_flags = flags | (libc::IFF_ALLMULTI as i16);
+        // SAFETY: `ifr` is a valid `ifreq` that outlives the call, and SIOCSIFFLAGS
+        // only reads it.
         let result = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS as _, &ifr) };
 
         if result < 0 {
@@ -2925,6 +2932,8 @@ impl ProtocolState {
         };
 
         // Send the packet
+        // SAFETY: `ip_packet` and `dest_addr` outlive the call, which only reads
+        // them, and their sizes are passed.
         let result = unsafe {
             libc::sendto(
                 fd,
@@ -3022,45 +3031,29 @@ impl AsyncRawSocket {
 
     /// Read a packet from the socket with IP_PKTINFO to get interface index
     fn try_read_with_pktinfo(&self, buf: &mut [u8]) -> std::io::Result<RecvResult> {
-        // Control message buffer for IP_PKTINFO
-        // IP_PKTINFO is struct in_pktinfo (12 bytes) plus cmsg header
-        let mut cmsg_buf = [0u8; 64];
+        use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
 
-        let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-            iov_len: buf.len(),
-        };
-
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1 as _;
-        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cmsg_buf.len() as _;
-
-        let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &mut msg, 0) };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-
-        // Extract interface index from IP_PKTINFO control message
-        let mut iface_index: i32 = 0;
-
-        // Walk through control messages
-        let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-        while !cmsg.is_null() {
-            let cmsg_ref = unsafe { &*cmsg };
-            if cmsg_ref.cmsg_level == libc::IPPROTO_IP && cmsg_ref.cmsg_type == libc::IP_PKTINFO {
-                // struct in_pktinfo { int ipi_ifindex; struct in_addr ipi_spec_dst; struct in_addr ipi_addr; }
-                let data = unsafe { libc::CMSG_DATA(cmsg) };
-                // ipi_ifindex is the first field (4 bytes)
-                iface_index = unsafe { *(data as *const i32) };
-                break;
-            }
-            cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
-        }
+        // The kernel puts a cmsghdr at the start of this buffer, so it must
+        // be aligned for one. A byte array on the stack need not be; memory
+        // from the allocator, which this macro uses, is.
+        let mut cmsg_buf = nix::cmsg_space!(libc::in_pktinfo);
+        let mut iov = [std::io::IoSliceMut::new(buf)];
+        let msg = recvmsg::<()>(
+            self.fd.as_raw_fd(),
+            &mut iov,
+            Some(&mut cmsg_buf),
+            MsgFlags::empty(),
+        )?;
+        let iface_index = msg
+            .cmsgs()?
+            .find_map(|c| match c {
+                ControlMessageOwned::Ipv4PacketInfo(info) => Some(info.ipi_ifindex),
+                _ => None,
+            })
+            .unwrap_or(0);
 
         Ok(RecvResult {
-            len: n as usize,
+            len: msg.bytes,
             iface_index,
         })
     }
@@ -3070,10 +3063,13 @@ impl AsyncRawSocket {
     /// AF_PACKET with SOCK_DGRAM returns IP packets (no ethernet header).
     /// The interface index comes from sockaddr_ll.sll_ifindex.
     fn try_read_af_packet(&self, buf: &mut [u8]) -> std::io::Result<RecvResult> {
+        // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
         let mut sockaddr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         let mut sockaddr_len: libc::socklen_t =
             std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
 
+        // SAFETY: the kernel writes at most `buf.len()` bytes into `buf` and at most
+        // `sockaddr_len` bytes, the size of `sockaddr`, into `sockaddr`.
         let n = unsafe {
             libc::recvfrom(
                 self.fd.as_raw_fd(),
@@ -3841,6 +3837,27 @@ mod tests {
         }
         receiver.abort();
         groups
+    }
+
+    /// A datagram is read together with the index of the interface it came
+    /// from, by which the supervisor knows on which link a PIM neighbour is.
+    /// An empty socket gives `WouldBlock`, which ends the read loop.
+    #[test]
+    fn a_datagram_is_read_with_its_interface_index() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        socket_helpers::set_ip_pktinfo(rx.as_raw_fd()).unwrap();
+        rx.send_to(b"hello", rx.local_addr().unwrap()).unwrap();
+        let sock = AsyncRawSocket::new(OwnedFd::from(rx));
+        let mut buf = [0u8; 64];
+
+        let recv = sock.try_read_with_pktinfo(&mut buf).unwrap();
+        assert_eq!(&buf[..recv.len], b"hello");
+        let lo = socket_helpers::get_interface_index("lo").unwrap();
+        assert_eq!(recv.iface_index, lo);
+
+        let empty = sock.try_read_with_pktinfo(&mut buf).err().unwrap();
+        assert_eq!(empty.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     fn groups_239_9_9(n: u8) -> Vec<Ipv4Addr> {
