@@ -470,12 +470,20 @@ pub struct UnifiedDataPlane {
     // descriptor and ifindex, searched before it: comparing a few keys costs
     // less than hashing one with SipHash. Emptied whenever the map changes.
     sock_cache: Vec<(EgressSocketKey, RawFd, i32)>,
+    // Where in `sock_cache` the next copy's key is looked for first. Only a
+    // hint: the key there is compared, and may be past the end.
+    sock_next: usize,
     // Per-output AF_PACKET sockets for Forward-mode sends (keyed by ifindex).
     // Each socket is bound to its output interface so send() targets that interface.
     forward_sockets: FastMap<i32, OwnedFd>,
     // Count Forward ESP packets per (SPI, src_ip, dst_ip) for diagnostics.
     // SipHash: packets alone choose these keys.
     forward_esp_counts: HashMap<(u32, u32, u32), u64>,
+    // The last such key and its copies not yet added to
+    // `forward_esp_counts`, as `flow_pending` is for `flow_counters`: the
+    // copies of a packet share the key. Read through
+    // `settle_forward_esp_counts`.
+    forward_esp_pending: Option<((u32, u32, u32), u64)>,
 
     // Control
     shutdown_requested: bool,
@@ -679,6 +687,7 @@ impl UnifiedDataPlane {
             queued_before_ring: false,
             flow_pending: None,
             sock_cache: Vec::with_capacity(SOCK_CACHE_LEN),
+            sock_next: 0,
             interface_name: interface_name.to_string(),
             bound_ifindex,
             capture_down: false,
@@ -697,6 +706,7 @@ impl UnifiedDataPlane {
             egress_sockets: SeededMap::default(),
             forward_sockets: FastMap::default(),
             forward_esp_counts: HashMap::new(),
+            forward_esp_pending: None,
             shutdown_requested: false,
             cmd_stream_fd,
             cmd_buffer: vec![0u8; 4096],

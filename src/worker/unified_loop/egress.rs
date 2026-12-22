@@ -261,11 +261,22 @@ impl UnifiedDataPlane {
             source_ip,
             target.protocol,
         );
-        let cached = self
-            .sock_cache
-            .iter()
-            .find(|(k, _, _)| *k == key)
-            .map(|&(_, fd, ifindex)| (fd, ifindex));
+        // The copies of a packet go out in rule order, so the entry after the
+        // last one used is most often the one wanted.
+        let hint = self.sock_next;
+        let at = match self.sock_cache.get(hint) {
+            Some((k, _, _)) if *k == key => Some(hint),
+            _ => self.sock_cache.iter().position(|(k, _, _)| *k == key),
+        };
+        let cached = at.map(|i| {
+            self.sock_next = if i + 1 < self.sock_cache.len() {
+                i + 1
+            } else {
+                0
+            };
+            let (_, fd, ifindex) = self.sock_cache[i];
+            (fd, ifindex)
+        });
         let found = cached.or_else(|| {
             let (socket, ifindex) = self.egress_sockets.get(&key)?;
             let entry = (socket.as_raw_fd(), *ifindex);
@@ -460,6 +471,60 @@ mod tests {
 
         assert_eq!(dp.stats.packets_sent, 1);
         assert_eq!(dp.stats.bytes_sent, 114);
+    }
+
+    /// Given two rules of three and two outputs and packets that alternate
+    /// between them out of step, so the socket looked for first is often
+    /// another output's, each output group gets each of its rule's packets
+    /// once and no other.
+    #[test]
+    #[ignore]
+    fn each_copy_goes_to_its_own_output_when_flows_alternate() {
+        let seen = in_netns(
+            &[
+                "ip link add out0 type dummy",
+                "ip addr add 10.80.0.1/24 dev out0",
+                "ip link set out0 up",
+            ],
+            || {
+                let (mut dp, _sup) = create_test_data_plane();
+                for (group, outs) in [("239.0.0.1", &[11, 12, 13][..]), ("239.0.0.2", &[21, 22])] {
+                    let mut rule = create_test_rule(group, group, 5000);
+                    rule.outputs = outs
+                        .iter()
+                        .map(|o| OutputDestination {
+                            group: Ipv4Addr::new(239, 0, 1, *o),
+                            port: 5001,
+                            interface: "out0".into(),
+                            ttl: None,
+                            source_ip: None,
+                            dst_mac: None,
+                        })
+                        .collect();
+                    dp.add_rule(rule).unwrap();
+                }
+                let tap = witness_tap("out0");
+                for flow in [1, 2, 1, 1, 2, 2, 1, 2] {
+                    let packet = make_udp_packet([239, 0, 0, flow], 5000, [10, 0, 0, flow]);
+                    recv_frame(&mut dp, &packet).unwrap();
+                }
+                assert_eq!(dp.stats.send_errors, 0);
+                let mut seen = std::collections::BTreeMap::new();
+                for f in tapped(&tap) {
+                    // Ethernet (14), IPv4 with protocol 17, to 239.0.1.x.
+                    if f.len() > 34
+                        && f[12..14] == [8, 0]
+                        && f[23] == 17
+                        && f[30..33] == [239, 0, 1]
+                    {
+                        *seen.entry(f[33]).or_insert(0) += 1;
+                    }
+                }
+                seen
+            },
+        );
+        let want = [(11, 4), (12, 4), (13, 4), (21, 4), (22, 4)];
+        assert_eq!(seen, want.into_iter().collect());
     }
 
     /// Given an output whose qdisc holds every packet (tbf at 8 kbit with a

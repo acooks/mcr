@@ -6,7 +6,7 @@
 //! where it lies and gives the slot back. No system call reads a packet and
 //! no copy to user space is made: against `recvmmsg` into a buffer, this
 //! cost 14 to 28% fewer cycles a packet, with no added delay (2026-12
-//! measurements, developer_docs/PERFORMANCE.md).
+//! measurements, developer_docs/PERFORMANCE_HISTORY.md).
 //!
 //! TPACKET_V2 hands over every frame as soon as it is written. TPACKET_V3
 //! hands over blocks of frames, when a block is full or after a timeout of

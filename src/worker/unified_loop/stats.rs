@@ -305,6 +305,7 @@ impl UnifiedDataPlane {
         }
 
         // Dump Forward ESP SPI counters then clear for next interval.
+        self.settle_forward_esp_counts();
         for ((spi, src_ip, dst_ip), count) in &self.forward_esp_counts {
             let s = src_ip.to_be_bytes();
             let d = dst_ip.to_be_bytes();
