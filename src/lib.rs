@@ -1100,6 +1100,9 @@ pub enum WorkerResponse {
         /// `compute_ruleset_hash` over the `SyncRules` rules this answers
         ruleset_hash: u64,
     },
+    /// The worker has the rule of an `AddRule`, and its capture accepts the
+    /// packets of the rule.
+    AddRuleAck { rule_id: String },
     /// Error response
     Error { message: String },
 }

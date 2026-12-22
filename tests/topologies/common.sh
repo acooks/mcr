@@ -782,33 +782,41 @@ wait_for_pim_neighbor_expiry() {
     done
 }
 
-# Wait for MSDP peer to reach Active or Established state
-# Usage: wait_for_msdp_peer_active <socket> <peer_ip> [timeout]
-# Example: wait_for_msdp_peer_active /tmp/mcr1.sock 10.3.0.2 30
-wait_for_msdp_peer_active() {
+# Print the state of an MSDP peer: disabled, connecting or established.
+# Prints nothing if there is no such peer or no reply.
+# Usage: msdp_peer_state <socket> <peer_ip>
+msdp_peer_state() {
+    "$CONTROL_CLIENT_BINARY" --socket-path "$1" msdp peers 2>/dev/null | python3 -c '
+import json, sys
+try:
+    peers = json.load(sys.stdin)["MsdpPeers"]
+except (ValueError, KeyError):
+    peers = []
+print(*(p["state"] for p in peers if p["address"] == sys.argv[1]))
+' "$2" || true
+}
+
+# Wait until the session with an MSDP peer is established
+# Usage: wait_for_msdp_peer_established <socket> <peer_ip> [timeout]
+# Example: wait_for_msdp_peer_established /tmp/mcr1.sock 10.3.0.2 30
+wait_for_msdp_peer_established() {
     local socket="$1"
     local peer_ip="$2"
     local timeout="${3:-30}"
-    local start=$(date +%s)
+    local start state
+    start=$(date +%s)
 
-    log_info "Waiting for MSDP peer $peer_ip to become Active/Established..."
+    log_info "Waiting for the session with MSDP peer $peer_ip..."
 
     while true; do
-        local peer_output
-        peer_output=$("$CONTROL_CLIENT_BINARY" --socket-path "$socket" msdp peers 2>/dev/null || echo "")
-
-        # Check if peer is in Active, Established, or connected state (case-insensitive)
-        # MSDP states: disabled -> connecting -> established -> active
-        if echo "$peer_output" | grep -q "$peer_ip"; then
-            if echo "$peer_output" | grep -qiE "(active|established)"; then
-                log_info "MSDP peer $peer_ip is Active/Established"
-                return 0
-            fi
+        state=$(msdp_peer_state "$socket" "$peer_ip")
+        if [ "$state" = "established" ]; then
+            log_info "MSDP peer $peer_ip is established after $(($(date +%s) - start)) s"
+            return 0
         fi
 
         if [ "$(($(date +%s) - start))" -gt "$timeout" ]; then
-            log_error "Timeout waiting for MSDP peer $peer_ip to become Active/Established"
-            echo "$peer_output" >&2
+            log_error "MSDP peer $peer_ip is not established after $timeout s. State: ${state:-no such peer}"
             return 1
         fi
 

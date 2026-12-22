@@ -330,17 +330,17 @@ log_section 'Phase 2: Verifying MSDP Peer Establishment'
 
 # RFC 3618 §11: the peer with the lower address connects. It starts first, so
 # its first attempt can fail. It tries again after 30 s, so wait up to 60 s.
-if wait_for_msdp_peer_active "$SOCK_RP1" "$IP_RP2_MSDP" 60; then
-    log_info "RP1: MSDP peer RP2 is Active"
+if wait_for_msdp_peer_established "$SOCK_RP1" "$IP_RP2_MSDP" 60; then
+    log_info "RP1: MSDP peer RP2 is established"
 else
-    log_error "RP1: MSDP peer RP2 failed to become Active"
+    log_error "RP1: MSDP peer RP2 is not established"
     VALIDATION_PASSED=1
 fi
 
-if wait_for_msdp_peer_active "$SOCK_RP2" "$IP_RP1_MSDP" 60; then
-    log_info "RP2: MSDP peer RP1 is Active"
+if wait_for_msdp_peer_established "$SOCK_RP2" "$IP_RP1_MSDP" 60; then
+    log_info "RP2: MSDP peer RP1 is established"
 else
-    log_error "RP2: MSDP peer RP1 failed to become Active"
+    log_error "RP2: MSDP peer RP1 is not established"
     VALIDATION_PASSED=1
 fi
 

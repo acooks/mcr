@@ -52,7 +52,8 @@ exist.
 
 - At start, the supervisor starts a worker for each interface in the
   configuration file. If an interface does not exist, the supervisor stops.
-- After start, `mcrctl add` accepts the rule. The supervisor logs
+- After start, `mcrctl add` stores the rule, and its reply says that the rule
+  is not active. The supervisor logs
   `Failed to spawn worker for 'eth0' core 0: Interface not found: eth0` and
   tries again later.
 
@@ -107,6 +108,7 @@ not want. Give each supervisor its own `--control-socket-path`.
 | `Rule rejected:` ... `is in the 224.0.0.0/24 Local Network Control Block` | MCR does not relay groups in `224.0.0.0/24` (RFC 5771). | Use a different group. |
 | `Invalid input_interface:` or `Invalid output_interface in output[0]:` | The name is empty, is longer than 15 characters, has a character that is not permitted, or starts with a digit, `-` or `.`. | Correct the interface name. |
 | `input_port cannot be 0` | A UDP port must be 1 to 65535. | Correct the port. |
+| `Rule ... is stored, but not active:` | A worker of the interface did not confirm the rule within 5 seconds, or refused it. | Read the reason in the message and the log. MCR gives the stored rule to each worker that it starts again. |
 
 ### A new rule replaces an old rule
 
