@@ -27,14 +27,15 @@ One feed with its announcement is 38,200 copies/s, so a minimum rate is a number
 | Minimum rate | Feeds to 50 sites |
 | --- | --- |
 | 100,000 copies/s | 2 |
-| 300,000 copies/s, as `high_fanout_50` needs now | 7 |
+| 300,000 copies/s, about what `high_fanout_50` needs now | 7 |
+
+The gigabit port itself has room for 2 such feeds. More feeds need more ports.
 
 The average rate is not the whole need. A key frame is 108 packets, thus 5,400 copies. The next frame comes after 33 ms.
 
 | What limits the copies | Time for one key frame |
 | --- | --- |
-| MCR at 1,240,000 copies/s | 4 ms |
-| MCR at 326,000 copies/s | 17 ms |
+| MCR at 326,000 copies/s, as on a typical GitHub machine | 17 ms |
 | MCR at 100,000 copies/s | 54 ms |
 | The gigabit port | 63 ms |
 
@@ -44,9 +45,11 @@ An announcement packet that arrives behind the key frame can wait for about this
 
 - `high_fanout_50` serves the rate only. It sends to 50 groups on `lo`, not to 50 networks.
 - `tree_fanout` sends to 3 outputs.
-- No test takes one of many outputs down and examines the others.
+- `supervisor_resilience` takes the only output down, and deletes it and makes it again. No test does this to one of many outputs and examines the others.
+
+The second case matters here. When a Forward or an encap output is deleted and made again, the tests expect MCR to restart the worker one time. One worker serves all 50 sites, so all sites can lose packets. A link that only goes down and up does not restart the worker. Nobody has measured this with many outputs.
 
 ## Not in the scenario
 
-- 50 receivers that a unicast copy each goes to
+- Unicast copies to 50 single receivers
 - Feeds that only some of the sites want
