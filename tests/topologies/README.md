@@ -24,7 +24,7 @@ The scripts use fixed namespace names and fixed socket and log paths in `/tmp`, 
 
 - Root. Each script stops if it does not run as root.
 - `ip` and `bridge` from `iproute2`, and `taskset`.
-- `python3` for `msdp_sa`, `multi_downstream`, `payload_integrity`, `pim_join`, `pim_transit` and `protocol_forward`.
+- `python3` for `msdp_peer`, `msdp_sa`, `multi_downstream`, `payload_integrity`, `pim_join`, `pim_transit`, `protocol_e2e` and `protocol_forward`.
 - `socat` for `igmp_passive`, `pim_join` and `protocol_e2e`.
 - `perf` for `baseline_test.sh --profiling`.
 
