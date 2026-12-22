@@ -1,0 +1,34 @@
+name: Install lint tools
+description: Installs the newest version of each tool that `just lint` and `just audit` use.
+
+# No version is fixed here. A new rule or advisory shows up when it is
+# released, in nightly.yml or in the next pull request.
+runs:
+  using: composite
+  steps:
+    - name: Install just
+      uses: extractions/setup-just@v2
+
+    # .crates.toml and .crates2.json record the versions in ~/.cargo/bin, so
+    # that `cargo install` replaces a tool when there is a newer one.
+    - name: Cache cargo-audit
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/bin/cargo-audit
+          ~/.cargo/.crates.toml
+          ~/.cargo/.crates2.json
+        key: ${{ runner.os }}-lint-tools-${{ github.run_id }}
+        restore-keys: ${{ runner.os }}-lint-tools-
+
+    - name: Install the tools
+      shell: bash
+      run: |
+        for tool in rumdl shellcheck-py actionlint-py; do
+          pipx install --force "$tool"
+        done
+        cargo install --locked cargo-audit
+        rumdl --version
+        shellcheck --version | sed -n 2p
+        actionlint --version
+        cargo audit --version

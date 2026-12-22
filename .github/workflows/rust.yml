@@ -84,54 +84,25 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v4
 
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-
-    # .crates.toml and .crates2.json record the versions in ~/.cargo/bin, so
-    # that `cargo install` replaces a tool when there is a newer one.
+    # rust-toolchain.toml sets the Rust version. nightly.yml runs the same
+    # checks with the newest stable Rust.
     - name: Cache Cargo dependencies
       uses: actions/cache@v4
       with:
         path: |
-          ~/.cargo/bin/
-          ~/.cargo/.crates.toml
-          ~/.cargo/.crates2.json
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
           target/
-        key: ${{ runner.os }}-cargo-lint-v2-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-lint-v3-${{ hashFiles('**/Cargo.lock') }}
 
-    # Always the newest version: a new rule shows up when it is released.
-    # If this check fails on a change that did not cause it, fix the Markdown.
-    - name: Install rumdl
-      run: |
-        pipx install --force rumdl
-        rumdl --version
+    - name: Install lint tools
+      uses: ./.github/actions/lint-tools
 
-    - name: Check formatting
-      run: cargo fmt --all -- --check
+    # The justfile defines the checks. Add a check there, not here.
+    - name: Lint
+      run: just lint
 
-    - name: Lint Markdown documentation
-      run: rumdl check --config .markdownlint.json
-
-    - name: Run Clippy linter
-      run: |
-        cargo clippy --all-targets -- -D warnings
-        cargo clippy --all-targets --features testing -- -D warnings
-
-    - name: Check unsafe code count
-      run: ./scripts/check_unsafe.sh
-
-    - name: Install cargo-audit
-      run: cargo install --locked cargo-audit
-
-    - name: Run security audit
-      run: cargo audit
-
-    - name: Install cargo-outdated
-      run: cargo install --locked cargo-outdated
-
-    - name: Check for outdated dependencies
-      continue-on-error: true
-      run: cargo outdated --root-deps-only --exit-code 0
+    - name: Audit the dependencies
+      if: ${{ !cancelled() }}
+      run: just audit
