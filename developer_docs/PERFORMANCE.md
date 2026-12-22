@@ -65,9 +65,13 @@ The median does not change with the load. At a high load, some packets wait much
    ```
 
    Give each interface a different metric. Other programs on the host can also use these routes for multicast. To limit this, use the prefix of your output groups.
+
 2. **Do not join an output group on the output interface of the same host.** Each send then costs about 16% more than without a route.
+
 3. **Give the worker a core of its own.** Pin it with a `pinning` entry (see [WORKERS_AND_CPUS.md](WORKERS_AND_CPUS.md)), and keep other programs off that core.
+
 4. **Use Forward if its conditions are acceptable.** Forward keeps the source address, and netfilter, IPsec policies and fragmentation do not apply to it (see the [reference manual](../user_docs/REFERENCE.md)).
+
 5. **Use more workers** if one core is not sufficient.
 
 ## Method and Limits
