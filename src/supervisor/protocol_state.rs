@@ -4173,6 +4173,50 @@ mod tests {
         .is_some()
     }
 
+    // The supervisor parses these packets with its full privileges. Random
+    // bytes do not get past the version, protocol and checksum checks, so
+    // each test gives its bytes a valid header and checksum.
+    proptest::proptest! {
+        #[test]
+        fn no_igmp_message_makes_the_parser_panic(
+            header_words in 0..16u8,
+            total_len in proptest::option::of(proptest::prelude::any::<u16>()),
+            msg_type in proptest::prop_oneof![
+                proptest::prelude::Just(0x11u8), proptest::prelude::Just(0x16), proptest::prelude::Just(0x17),
+                proptest::prelude::Just(0x22), proptest::prelude::any::<u8>()],
+            // Few records and small counts reach the record loop more often.
+            body in proptest::collection::vec(proptest::prop_oneof![0..4u8, proptest::prelude::any::<u8>()], 0..120),
+        ) {
+            let mut igmp = vec![msg_type, 0, 0, 0];
+            igmp.extend_from_slice(&body);
+            let checksum = internet_checksum(&igmp);
+            igmp[2..4].copy_from_slice(&checksum);
+            let ihl = usize::from(header_words) * 4;
+            let mut packet = vec![0u8; ihl.max(20)];
+            packet[0] = 0x40 | header_words;
+            packet[9] = 2;
+            packet.extend_from_slice(&igmp);
+            let len = total_len.unwrap_or(packet.len() as u16);
+            packet[2..4].copy_from_slice(&len.to_be_bytes());
+            igmp_events(&packet);
+        }
+
+        #[test]
+        fn no_pim_message_makes_the_parsers_panic(
+            msg_type in 0..16u8,
+            family in proptest::prop_oneof![proptest::prelude::Just(1u8), proptest::prelude::any::<u8>()],
+            body in proptest::collection::vec(proptest::prop_oneof![0..4u8, proptest::prelude::any::<u8>()], 0..160),
+        ) {
+            let mut pim = vec![0x20 | msg_type, 0, 0, 0, family];
+            pim.extend_from_slice(&body);
+            let checksum = internet_checksum(&pim);
+            pim[2..4].copy_from_slice(&checksum);
+            proptest::prop_assert!(pim_parses(&pim));
+            let _ = parse_pim_join_prune(&pim[4..]);
+            let _ = crate::protocols::pim::PimHelloOption::parse_all(&pim[4..]);
+        }
+    }
+
     /// A Hello with a Holdtime option.
     fn pim_hello() -> Vec<u8> {
         let mut hello = vec![0x20, 0, 0, 0, 0, 1, 0, 2, 0, 105];

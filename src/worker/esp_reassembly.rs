@@ -142,6 +142,11 @@ impl EspReassembler {
         let mut pieces = p.pieces;
         pieces.sort_by_key(|(o, _)| *o);
         let ip_len = head.len() - l2_len + total;
+        // The size check above uses the header of each fragment, and the
+        // header of the first one can be longer.
+        if ip_len > usize::from(u16::MAX) {
+            return Offer::Dropped;
+        }
         let iph = &mut head[l2_len..];
         iph[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
         iph[6..8].copy_from_slice(&0u16.to_be_bytes());
@@ -206,6 +211,24 @@ mod tests {
         };
         assert_eq!(p, frag(7, 0, &whole()));
         assert_eq!(r.pending(), 0);
+    }
+
+    /// The first fragment has a 60-byte IP header, and the last one a 20-byte
+    /// header. The payload fits behind the short header only.
+    #[test]
+    fn a_datagram_too_long_for_its_first_header_is_dropped() {
+        let total = usize::from(u16::MAX) - 20;
+        let split = 32_768;
+        let mut first = frag(7, MF, &vec![0; split]);
+        first.splice(20..20, [1u8; 40]);
+        first[0] = 0x4f;
+        let len = first.len() as u16;
+        first[2..4].copy_from_slice(&len.to_be_bytes());
+        let last = frag(7, (split / 8) as u16, &vec![0; total - split]);
+        let mut r = EspReassembler::default();
+        let now = Instant::now();
+        assert_eq!(r.offer(&first, 0, now), Offer::Held);
+        assert_eq!(r.offer(&last, 0, now), Offer::Dropped);
     }
 
     #[test]

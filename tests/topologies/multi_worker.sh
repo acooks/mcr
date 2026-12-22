@@ -29,6 +29,7 @@ PACKET_SIZE=1400
 PACKET_COUNT=100000
 SEND_RATE=100000
 NUM_WORKERS=2
+GEN_PIDS=()
 
 # Print custom header
 echo "=== Multi-Worker Mode Test ==="
@@ -54,9 +55,15 @@ rm -f /tmp/mcr.sock
 
 # Start MCR in the namespace with multiple workers
 # Note: We can't use the start_mcr helper because it hardcodes --num-workers 1
+# Only an interface that the configuration file names gets --num-workers
+# workers. A rule that is added later gets one.
+cat > /tmp/mcr-multi.json5 <<'EOF'
+{ rules: [ { name: "multi", input: { interface: "veth-mcr", group: "239.1.1.1", port: 5001 },
+             outputs: [ { interface: "lo", group: "239.2.2.2", port: 5002 } ] } ] }
+EOF
 ip netns exec "$NETNS" "$RELAY_BINARY" supervisor \
     --control-socket-path /tmp/mcr.sock \
-    --interface veth-mcr \
+    --config /tmp/mcr-multi.json5 \
     --num-workers "$NUM_WORKERS" \
     > /tmp/mcr.log 2>&1 &
 mcr_PID=$!
@@ -66,25 +73,27 @@ log_info "MCR started with PID $mcr_PID"
 wait_for_sockets /tmp/mcr.sock
 sleep 2
 
-log_section 'Configuring Forwarding Rules'
-
-# MCR: Forward 239.1.1.1:5001 -> 239.2.2.2:5002 via loopback (sink)
-add_rule /tmp/mcr.sock veth-mcr 239.1.1.1 5001 '239.2.2.2:5002:lo'
-
-sleep 2
-
 # Run traffic generator in the namespace
 log_section "Running Traffic Generator"
 log_info "Target: 239.1.1.1:5001 via 10.0.0.1"
 log_info "Parameters: $PACKET_COUNT packets @ $PACKET_SIZE bytes, rate $SEND_RATE pps"
 
-ip netns exec "$NETNS" "$TRAFFIC_GENERATOR_BINARY" \
-    --interface 10.0.0.1 \
-    --group 239.1.1.1 \
-    --port 5001 \
-    --rate "$SEND_RATE" \
-    --size "$PACKET_SIZE" \
-    --count "$PACKET_COUNT"
+# The kernel selects the worker by the CPU that receives the frame, and a veth
+# frame is received on the CPU that sent it. Send half from an even CPU and
+# half from the odd CPU next to it, so that each of the 2 workers gets half.
+CPUS=$(nproc --all)
+[ "$CPUS" -ge 2 ] || { log_error "This test needs 2 CPUs"; exit 1; }
+for cpu in 0 1; do
+    ip netns exec "$NETNS" taskset -c "$cpu" "$TRAFFIC_GENERATOR_BINARY" \
+        --interface 10.0.0.1 \
+        --group 239.1.1.1 \
+        --port 5001 \
+        --rate "$((SEND_RATE / 2))" \
+        --size "$PACKET_SIZE" \
+        --count "$((PACKET_COUNT / 2))" &
+    GEN_PIDS+=($!)
+done
+wait "${GEN_PIDS[@]}"
 
 log_info 'Traffic generation complete'
 log_info 'Waiting for pipeline to flush...'
@@ -113,8 +122,14 @@ MIN_MATCHED=$((PACKET_COUNT * EXPECTED_RATIO / 100))
 # For multi-worker, we need to SUM matched packets from all workers
 # The standard extract_stat only returns the last worker's stats
 TOTAL_MATCHED=0
+WORKERS_WITH_TRAFFIC=0
 while IFS= read -r matched; do
+    log_info "A worker matched $matched packets"
     TOTAL_MATCHED=$((TOTAL_MATCHED + matched))
+    # A fair share is half. A quarter leaves room for frames that move CPU.
+    if [ "$matched" -ge $((PACKET_COUNT / 4)) ]; then
+        WORKERS_WITH_TRAFFIC=$((WORKERS_WITH_TRAFFIC + 1))
+    fi
 done < <(grep "\[STATS:Ingress FINAL\]" /tmp/mcr.log | grep -oP "matched=\K[0-9]+")
 
 if [ "$TOTAL_MATCHED" -ge "$MIN_MATCHED" ]; then
@@ -124,28 +139,16 @@ else
     VALIDATION_PASSED=1
 fi
 
-# Check PACKET_FANOUT status (informational only - not a failure condition)
-# Note: In network namespaces, MCR may only see 1 CPU core and disable PACKET_FANOUT
-# With lazy worker spawning, we may only spawn one worker if there's one rule for one interface
-if grep -q "PACKET_FANOUT group ID" /tmp/mcr.log; then
-    FANOUT_INFO=$(grep "PACKET_FANOUT group ID" /tmp/mcr.log | head -1)
-    log_info "PACKET_FANOUT enabled: $FANOUT_INFO"
-elif grep -q "PACKET_FANOUT disabled" /tmp/mcr.log; then
-    log_info "PACKET_FANOUT disabled - expected with single worker per interface"
-else
-    log_info "PACKET_FANOUT status not logged (likely single worker mode)"
+# More than the packets sent means that two workers got the same packet.
+if [ "$TOTAL_MATCHED" -gt "$PACKET_COUNT" ]; then
+    log_error "❌ The workers matched $TOTAL_MATCHED packets of $PACKET_COUNT: some more than once"
+    VALIDATION_PASSED=1
 fi
 
-# Check how many workers actually ran by looking for unique Worker PIDs in log
-# Workers are spawned lazily when rules are added, and log as [Worker PID]
-WORKER_COUNT=$(grep -oP "\[Worker \K[0-9]+" /tmp/mcr.log | sort -u | wc -l)
-log_info "MCR ran $WORKER_COUNT data plane worker(s)"
-
-# The test passes if at least one worker started
-if [ "$WORKER_COUNT" -ge 1 ]; then
-    log_info "Worker startup successful"
+if [ "$WORKERS_WITH_TRAFFIC" -eq "$NUM_WORKERS" ]; then
+    log_info "✅ Each of the $NUM_WORKERS workers relayed at least a quarter of the packets"
 else
-    log_error "No workers started"
+    log_error "❌ $WORKERS_WITH_TRAFFIC of $NUM_WORKERS workers relayed at least a quarter of the packets"
     VALIDATION_PASSED=1
 fi
 
