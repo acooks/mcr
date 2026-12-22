@@ -12,40 +12,9 @@ set -e
 
 echo "=== Pre-commit checks ==="
 
-# Check if any markdown files are staged
 if git diff --cached --name-only --diff-filter=d | grep -q '\.md$'; then
-    echo "Checking markdown formatting..."
-    if command -v rumdl &>/dev/null; then
-        if ! rumdl check --config .markdownlint.json $(git diff --cached --name-only --diff-filter=d | grep '\.md$') 2>/dev/null; then
-            echo "ERROR: Markdown lint issues found."
-            echo "Run 'just lint-docs' to see details."
-            exit 1
-        fi
-    fi
+    just lint-docs
 fi
-
-# Check formatting
-echo "Checking formatting..."
-if ! cargo fmt --all -- --check 2>/dev/null; then
-    echo "ERROR: Code formatting issues found."
-    echo "Run 'cargo fmt' to fix."
-    exit 1
-fi
-
-# Run clippy
-echo "Running clippy..."
-if ! cargo clippy --all-targets -- -D warnings 2>/dev/null; then
-    echo "ERROR: Clippy found issues."
-    echo "Fix the warnings and try again."
-    exit 1
-fi
-
-# Run unit tests
-echo "Running unit tests..."
-if ! cargo test --lib 2>/dev/null; then
-    echo "ERROR: Unit tests failed."
-    echo "Fix the failing tests and try again."
-    exit 1
-fi
+just fmt clippy test-unit
 
 echo "=== All pre-commit checks passed ==="

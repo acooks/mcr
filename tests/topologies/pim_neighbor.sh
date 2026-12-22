@@ -149,12 +149,13 @@ log_info "MCR-2 neighbor table:"
 # Check that 10.1.0.2 is DR (higher IP wins with equal priority)
 # The neighbor output should show DR status
 NEIGHBORS_1=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK1" pim neighbors 2>/dev/null || echo "")
+# shellcheck disable=SC2034  # What this step must check is still to be decided.
 NEIGHBORS_2=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK2" pim neighbors 2>/dev/null || echo "")
 
 # MCR-2 (10.1.0.2) should be marked as DR somewhere in the output
-if echo "$NEIGHBORS_1" | grep -qiE "(DR|designated.*router).*$IP2_ADDR|$IP2_ADDR.*(DR|designated)"; then
+if grep -qiE "(DR|designated.*router).*$IP2_ADDR|$IP2_ADDR.*(DR|designated)" <<< "$NEIGHBORS_1"; then
     log_info "DR election: $IP2_ADDR is DR (higher IP wins)"
-elif echo "$NEIGHBORS_1" | grep -qi "is_dr.*true"; then
+elif grep -qi "is_dr.*true" <<< "$NEIGHBORS_1"; then
     # Alternative: check if neighbor is marked as DR
     log_info "DR election: neighbor marked as DR"
 else

@@ -1,0 +1,24 @@
+name: Install lint tools
+description: Installs the newest version of each tool that `just lint` and `just audit` use.
+
+# No version is fixed here. A new rule or advisory shows up when it is
+# released, in nightly.yml or in the next pull request.
+runs:
+  using: composite
+  steps:
+    - name: Install just
+      uses: extractions/setup-just@v2
+
+    - name: Install cargo-audit
+      uses: taiki-e/install-action@cargo-audit
+
+    - name: Install the other tools and show the versions
+      shell: bash
+      run: |
+        for tool in rumdl shellcheck-py actionlint-py; do
+          pipx install --force "$tool"
+        done
+        rumdl --version
+        shellcheck --version | sed -n 2p
+        actionlint --version
+        cargo audit --version

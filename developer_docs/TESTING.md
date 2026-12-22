@@ -134,9 +134,10 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 | Workflow and job | Trigger | Runs |
 | ---------------- | ------- | ---- |
 | `rust.yml`, `test` | Push and pull request to `main` | The ignored unit tests as root in a new network namespace, then `just test`, then uploads the coverage to Codecov |
-| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets -- -D warnings` without and with the `testing` feature, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
+| `rust.yml`, `lint` | Push and pull request to `main` | `just lint`, `just audit` |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
+| `nightly.yml`, `newest-tools` | 02:00 UTC each day | `just lint` and `just audit` with the newest stable Rust |
 | `nightly.yml`, `parser-properties` | 02:00 UTC each day | The property tests with 100000 inputs each |
 | `nightly.yml`, `topology-tests` | 02:00 UTC each day | Nine scripts, one job each (see below) |
 | `nightly.yml`, `baseline-analysis` | After `topology-tests` | Collects the metrics. Fails if a topology test failed. |
@@ -147,17 +148,18 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 The `topology-tests` job runs `baseline_test.sh --rate 50000 --packets 50000` and these scripts:
 `chain_3hop`, `tree_fanout`, `high_fanout_50`, `tree_converge`, `multi_worker`, `fault_tolerance`, `edge_cases`, `dynamic_rules`.
 
-The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so run `just clippy` before a commit.
-
 ## 10. `just` recipes
 
 | Recipe | Action | Root |
 | ------ | ------ | ---- |
 | `just` or `just dev` | `fmt`, `clippy`, `build-release`, `test-unit`. | No |
-| `just check` | `fmt`, `clippy`, `lint-docs`, `build-release`, `test-unit`. | No |
+| `just lint` | `fmt`, `clippy`, `lint-docs`, `unsafe-check`, `lint-workflows`, `lint-scripts`. | No |
+| `just check` | `lint`, `build-release`, `test-unit`. | No |
 | `just fmt` | `cargo fmt --all -- --check`. It does not change files. | No |
-| `just clippy` | Clippy on all targets with the feature `testing` and `-D warnings`. | No |
+| `just clippy` | Clippy on all targets with `-D warnings`, without and with the feature `testing`. | No |
 | `just lint-docs` / `just fix-docs` | `rumdl check` / `rumdl fmt` with `.markdownlint.json`. | No |
+| `just lint-scripts` | `shellcheck` on the shell scripts. | No |
+| `just lint-workflows` | `actionlint` on the GitHub workflows. | No |
 | `just build` | Debug build of all targets. | No |
 | `just build-release` | `scripts/build_all.sh`: `cargo build --release --bins`. | No |
 | `just test-unit` | Unit tests. See section 3. | No |

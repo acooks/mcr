@@ -12,6 +12,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # What changed outside this repository: a new Rust, a new rule in a lint
+  # tool, a new advisory for a dependency. No pull request caused a failure
+  # here.
+  newest-tools:
+    name: Lint and Audit with the newest Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable  # Overrides rust-toolchain.toml.
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Install lint tools
+      uses: ./.github/actions/lint-tools
+
+    - name: Lint
+      run: just lint
+
+    - name: Audit the dependencies
+      if: ${{ !cancelled() }}
+      run: just audit
+
   parser-properties:
     name: Parser Property Tests
     runs-on: ubuntu-latest
@@ -137,7 +165,7 @@ jobs:
           if [ -d "$dir" ]; then
             echo "=== $(basename $dir) ===" >> nightly-summary.txt
             # Use find to recursively locate metrics files (handles nested dirs)
-            if find "$dir" -name 'metrics-*.txt' -type f 2>/dev/null | grep -q .; then
+            if [ -n "$(find "$dir" -name 'metrics-*.txt' -type f 2>/dev/null)" ]; then
               find "$dir" -name 'metrics-*.txt' -type f -exec cat {} \; >> nightly-summary.txt
             else
               echo "No metrics file found in $dir" >> nightly-summary.txt
