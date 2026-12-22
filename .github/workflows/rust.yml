@@ -66,6 +66,7 @@ jobs:
 
     - name: Generate lcov report for Codecov
       run: |
+        # shellcheck source=/dev/null
         source <(cargo llvm-cov show-env --export-prefix)
         cargo llvm-cov report --release --lcov --output-path lcov.info
 

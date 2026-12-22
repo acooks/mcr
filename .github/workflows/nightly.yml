@@ -165,7 +165,7 @@ jobs:
           if [ -d "$dir" ]; then
             echo "=== $(basename $dir) ===" >> nightly-summary.txt
             # Use find to recursively locate metrics files (handles nested dirs)
-            if find "$dir" -name 'metrics-*.txt' -type f 2>/dev/null | grep -q .; then
+            if [ -n "$(find "$dir" -name 'metrics-*.txt' -type f 2>/dev/null)" ]; then
               find "$dir" -name 'metrics-*.txt' -type f -exec cat {} \; >> nightly-summary.txt
             else
               echo "No metrics file found in $dir" >> nightly-summary.txt

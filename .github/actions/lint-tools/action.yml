@@ -9,25 +9,15 @@ runs:
     - name: Install just
       uses: extractions/setup-just@v2
 
-    # .crates.toml and .crates2.json record the versions in ~/.cargo/bin, so
-    # that `cargo install` replaces a tool when there is a newer one.
-    - name: Cache cargo-audit
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/bin/cargo-audit
-          ~/.cargo/.crates.toml
-          ~/.cargo/.crates2.json
-        key: ${{ runner.os }}-lint-tools-${{ github.run_id }}
-        restore-keys: ${{ runner.os }}-lint-tools-
+    - name: Install cargo-audit
+      uses: taiki-e/install-action@cargo-audit
 
-    - name: Install the tools
+    - name: Install the other tools and show the versions
       shell: bash
       run: |
         for tool in rumdl shellcheck-py actionlint-py; do
           pipx install --force "$tool"
         done
-        cargo install --locked cargo-audit
         rumdl --version
         shellcheck --version | sed -n 2p
         actionlint --version
