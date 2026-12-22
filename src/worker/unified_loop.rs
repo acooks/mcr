@@ -1179,8 +1179,28 @@ impl UnifiedDataPlane {
                                 rule.outputs.len()
                             ),
                         );
-                        self.add_rule(rule)?;
-                        self.refresh_tap_filter();
+                        let rule_id = rule.rule_id.clone();
+                        let response = match self.add_rule(rule) {
+                            Ok(()) => {
+                                self.refresh_tap_filter();
+                                crate::WorkerResponse::AddRuleAck { rule_id }
+                            }
+                            Err(e) => {
+                                self.logger.error(
+                                    Facility::DataPlane,
+                                    &format!("Failed to add rule {}: {}", rule_id, e),
+                                );
+                                crate::WorkerResponse::Error {
+                                    message: e.to_string(),
+                                }
+                            }
+                        };
+                        if let Err(e) = self.send_response(&response) {
+                            self.logger.error(
+                                Facility::DataPlane,
+                                &format!("Failed to answer AddRule: {}", e),
+                            );
+                        }
 
                         // Log ruleset hash for drift detection
                         let ruleset_hash =

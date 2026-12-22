@@ -180,7 +180,7 @@ pub(crate) fn create_af_packet_socket(
     fanout_group_id: Option<u16>,
     logger: &Logger,
 ) -> Result<(std::os::fd::OwnedFd, i32, u16)> {
-    use socket2::{Domain, Protocol, Socket, Type};
+    use socket2::{Domain, Socket, Type};
 
     logger.debug(
         Facility::Supervisor,
@@ -190,14 +190,29 @@ pub(crate) fn create_af_packet_socket(
         ),
     );
 
-    // Create AF_PACKET socket for receiving
-    let recv_socket = Socket::new(Domain::PACKET, Type::RAW, Some(Protocol::from(0x0003)))
+    // Protocol 0: the socket receives nothing until the bind gives it a
+    // protocol and an interface (packet(7)).
+    let recv_socket = Socket::new(Domain::PACKET, Type::RAW, None)
         .context("Failed to create AF_PACKET socket")?;
 
     set_recv_buffer_size(recv_socket.as_raw_fd(), RECV_BUFFER_SIZE, Some(logger));
 
     // Get interface index
     let iface_index = get_interface_index(interface_name)?;
+
+    // Before the bind, which starts the capture: a frame that arrives before
+    // the filter is on would reach the worker unfiltered. This filter is for a
+    // worker with no rules yet: never this host's own frames (they would
+    // loop), only IPv4 multicast. The worker replaces it on every rule change
+    // (see worker::tap_filter).
+    crate::worker::tap_filter::attach(
+        recv_socket.as_raw_fd(),
+        &crate::worker::tap_filter::program(std::iter::empty()),
+    )?;
+    logger.debug(
+        Facility::Supervisor,
+        &format!("BPF tap filter attached for {}", interface_name),
+    );
 
     // Bind to interface using raw libc bind
     // SAFETY: libc::bind is safe when:
@@ -280,18 +295,6 @@ pub(crate) fn create_af_packet_socket(
             "PACKET_FANOUT configured for {} (group_id={}, mode=CPU)",
             interface_name, group_id
         ),
-    );
-
-    // The tap's BPF filter for a worker with no rules yet: never this host's
-    // own frames (they would loop), only IPv4 multicast. The worker replaces
-    // it on every rule change (see worker::tap_filter).
-    crate::worker::tap_filter::attach(
-        recv_socket.as_raw_fd(),
-        &crate::worker::tap_filter::program(std::iter::empty()),
-    )?;
-    logger.debug(
-        Facility::Supervisor,
-        &format!("BPF tap filter attached for {}", interface_name),
     );
 
     // Set non-blocking
