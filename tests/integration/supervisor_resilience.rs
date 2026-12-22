@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
+use crate::common::packet::{inject_multicast, ipv4_dst, ipv4_payload, udp_datagram, Capture};
 use crate::common::{is_process_running, ControlClient, McrInstance, NetworkNamespace, VethPair};
 
 /// Helper to forcibly kill a worker process by PID and wait for it to die
@@ -235,99 +236,120 @@ async fn test_rules_persist_after_worker_restart() -> Result<()> {
     Ok(())
 }
 
-/// Test: Supervisor handles multiple simultaneous worker failures
+/// Purpose: when the workers of several interfaces die at the same moment,
+/// MCR brings them all back, with their rules.
 ///
-/// Starts supervisor with multiple workers, kills all of them, and
-/// verifies the supervisor restarts all of them.
+/// Two input interfaces have a rule and a worker each. Both workers are
+/// killed. Within 10 s, both interfaces must have a new worker and relay
+/// packets again. The 10 s only say that recovery happens: how fast it must
+/// be is not decided here.
 #[tokio::test]
 async fn test_supervisor_handles_multiple_worker_failures() -> Result<()> {
     require_root!();
-
-    // Start with multiple workers
-    let num_workers = 2u32;
-    let mcr = McrInstance::builder()
-        .num_workers(num_workers)
-        .start_async()
-        .await
-        .context("Failed to start supervisor")?;
-
+    const LIMIT: Duration = Duration::from_secs(10);
+    let ns = NetworkNamespace::enter()?;
+    ns.enable_loopback().await?;
+    // MCR has the ends in0p, in1p and outp.
+    let mut links = Vec::new();
+    for (n, end) in ["in0", "in1", "out"].into_iter().enumerate() {
+        let mcr_end = format!("{end}p");
+        let link = VethPair::create(end, &mcr_end).await?;
+        link.set_addr(end, &format!("10.0.{n}.1/24"))
+            .await?
+            .set_addr(&mcr_end, &format!("10.0.{n}.2/24"))
+            .await?
+            .up()
+            .await?;
+        links.push(link);
+    }
+    let mcr = McrInstance::builder().start_async().await?;
     let client = ControlClient::new(mcr.control_socket());
 
-    sleep(Duration::from_millis(500)).await;
-
-    // Add a rule first to trigger worker spawning (lazy spawn mode)
-    let rule = ForwardingRule {
-        rule_id: "multi-failure-test-rule".to_string(),
-        name: Some("multi-failure-test".to_string()),
-        input_interface: "lo".to_string(),
-        input_group: "239.0.0.1".parse()?,
-        input_port: 5000,
-        input_protocol: 17,
-        input_source: None,
-        outputs: vec![],
-        egress: multicast_relay::EgressMode::Republish,
-        ttl_policy: multicast_relay::TtlPolicy::Decrement,
-        source: RuleSource::Static,
-    };
-    client.add_rule(rule).await?;
-    println!("[TEST] Rule added to trigger worker spawning");
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Get original worker PIDs
-    let original_workers = client.list_workers().await?;
-    let original_dp_workers: Vec<_> = original_workers
-        .iter()
-        .filter(|w| w.worker_type == "DataPlane")
-        .collect();
-
-    let worker_count = original_dp_workers.len();
-    println!("[TEST] Started with {} data plane workers", worker_count);
-
-    if worker_count < 2 {
-        println!("[TEST] Skipping multi-failure test: need at least 2 workers");
-        return Ok(());
+    // Input link, group of the packets, group of the copies
+    let flows = [
+        (
+            "in0",
+            Ipv4Addr::new(239, 1, 1, 1),
+            Ipv4Addr::new(239, 2, 1, 1),
+        ),
+        (
+            "in1",
+            Ipv4Addr::new(239, 1, 1, 2),
+            Ipv4Addr::new(239, 2, 1, 2),
+        ),
+    ];
+    for (link, group, copy) in flows {
+        let rule = ForwardingRule {
+            rule_id: format!("rule-{link}"),
+            name: None,
+            input_interface: format!("{link}p"),
+            input_group: group,
+            input_port: 5000,
+            input_protocol: 17,
+            input_source: None,
+            outputs: vec![OutputDestination {
+                group: copy,
+                port: 5000,
+                interface: "outp".into(),
+                ttl: None,
+                source_ip: None,
+                dst_mac: None,
+            }],
+            egress: multicast_relay::EgressMode::Republish,
+            ttl_policy: multicast_relay::TtlPolicy::Decrement,
+            source: RuleSource::Static,
+        };
+        client.add_rule(rule).await?;
     }
 
-    let original_pids: std::collections::HashSet<u32> =
-        original_dp_workers.iter().map(|w| w.pid).collect();
-    println!("[TEST] Original PIDs: {:?}", original_pids);
-
-    // Kill all data plane workers
-    for worker in &original_dp_workers {
-        kill_worker(worker.pid).await?;
-    }
-    println!("[TEST] All {} workers killed", worker_count);
-
-    // Wait for all to be restarted (up to 10 seconds)
-    for attempt in 0..100 {
-        sleep(Duration::from_millis(100)).await;
-
-        if let Ok(current_workers) = client.list_workers().await {
-            let current_dp_workers: Vec<_> = current_workers
-                .iter()
-                .filter(|w| w.worker_type == "DataPlane")
-                .collect();
-            let current_pids: std::collections::HashSet<u32> =
-                current_dp_workers.iter().map(|w| w.pid).collect();
-
-            // Check if all original PIDs have been replaced
-            if current_pids.len() >= worker_count
-                && current_pids.is_disjoint(&original_pids)
-                && current_dp_workers.iter().all(|w| is_process_running(w.pid))
-            {
-                println!(
-                    "[TEST] All workers restarted after {} attempts. New PIDs: {:?}",
-                    attempt + 1,
-                    current_pids
+    let wire = Capture::open("out")?;
+    // Send on each link until a copy arrives, or fail at the deadline.
+    let all_relay = |when: &str, deadline: Instant| -> Result<()> {
+        for (link, group, copy) in flows {
+            let packet = udp_datagram(Ipv4Addr::new(10, 0, 9, 9), group, 5000, when.as_bytes());
+            let is_copy = |ip: &[u8]| {
+                ipv4_dst(ip) == copy && ipv4_payload(ip).get(8..) == Some(when.as_bytes())
+            };
+            loop {
+                inject_multicast(link, &packet)?;
+                let seen = wire.collect_until(Duration::from_millis(100), is_copy);
+                if seen.last().is_some_and(|ip| is_copy(ip)) {
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "{link} does not relay {when} the workers were killed"
                 );
-                println!("[TEST] Multiple worker failures test PASSED");
-                return Ok(());
             }
         }
+        Ok(())
+    };
+    all_relay("before", Instant::now() + LIMIT)?;
+
+    let mut old = Vec::new();
+    for (link, ..) in flows {
+        let pid = worker_pid(&client, &format!("{link}p")).await;
+        old.push(pid.with_context(|| format!("no worker for {link}p"))?);
+    }
+    assert_ne!(old[0], old[1], "each interface has a worker of its own");
+    for pid in &old {
+        kill(Pid::from_raw(*pid as i32), Signal::SIGKILL)?;
     }
 
-    anyhow::bail!("Supervisor did not restart all workers within timeout")
+    let deadline = Instant::now() + LIMIT;
+    for (link, ..) in flows {
+        while !worker_pid(&client, &format!("{link}p"))
+            .await
+            .is_some_and(|pid| !old.contains(&pid) && is_process_running(pid))
+        {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "{link}p has no new worker {LIMIT:?} after both workers were killed"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    all_relay("after", deadline)
 }
 
 /// Test: Worker spawns when interface appears after rule is added
