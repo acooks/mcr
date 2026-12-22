@@ -141,7 +141,11 @@ impl LogEntry {
             std::str::from_utf8(&self.message_start[..len]).unwrap_or("")
         } else {
             // Need to reconstruct from both parts
-            // This is safe because we know the layout
+            // SAFETY: `repr(C)` puts `message_cont` directly after `message_start`, and
+            // `set_message` keeps `len` at 160 or less, the size of the two. All of it
+            // is initialised. `ptr` is made from `message_start` alone, which Rust's
+            // proposed aliasing rules do not allow for a read past that field: the
+            // pointer should come from `self`.
             unsafe {
                 let ptr = &self.message_start as *const u8;
                 let slice = std::slice::from_raw_parts(ptr, len);
@@ -236,6 +240,7 @@ fn monotonic_nanos() -> u64 {
 fn current_thread_id() -> u32 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        // SAFETY: `gettid` takes no pointers and always succeeds.
         unsafe { libc::gettid() as u32 }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]

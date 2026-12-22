@@ -605,6 +605,9 @@ impl UnifiedDataPlane {
                 if let Ok(fd_str) = std::env::var("MCR_STATS_PIPE_FD") {
                     if let Ok(stats_fd) = fd_str.parse::<i32>() {
                         // Validate FD exists before using it
+                        // SAFETY: the supervisor sets the variable to a descriptor
+                        // that it opened for this process, so it is not -1, and
+                        // nothing here closes it while it is borrowed.
                         let borrowed_fd = unsafe { BorrowedFd::borrow_raw(stats_fd) };
                         match fcntl(borrowed_fd, FcntlArg::F_GETFD) {
                             Ok(_) => {

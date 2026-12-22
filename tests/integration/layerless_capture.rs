@@ -53,6 +53,7 @@ fn arphrd_type(ifname: &str) -> std::io::Result<u32> {
         sa_data: [u8; 14],
         _pad: [u8; 8],
     }
+    // SAFETY: `socket` takes no pointers.
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
     if sock < 0 {
         return Err(std::io::Error::last_os_error());
@@ -86,6 +87,7 @@ fn create_tun_at(name: &str, ifindex: Option<u32>) -> std::io::Result<OwnedFd> {
 
     let path = std::ffi::CString::new("/dev/net/tun").unwrap();
     // Close-on-exec: an mcrd spawned later must not hold the device open.
+    // SAFETY: `path` is a C string that outlives the call.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -134,6 +136,7 @@ fn create_tun_at(name: &str, ifindex: Option<u32>) -> std::io::Result<OwnedFd> {
 /// PACKET_OUTGOING.
 fn create_af_packet(ifindex: i32) -> std::io::Result<OwnedFd> {
     let eth_p_all = (libc::ETH_P_ALL as u16).to_be() as i32;
+    // SAFETY: `socket` takes no pointers.
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, eth_p_all) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -146,6 +149,8 @@ fn create_af_packet(ifindex: i32) -> std::io::Result<OwnedFd> {
     addr.sll_family = libc::AF_PACKET as u16;
     addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
     addr.sll_ifindex = ifindex;
+    // SAFETY: the address is a valid `sockaddr_ll` that outlives the call, and
+    // its size is passed.
     let r = unsafe {
         libc::bind(
             owned.as_raw_fd(),
@@ -283,6 +288,7 @@ async fn af_packet_captures_layerless_ingress_at_offset_zero() {
          (SIOCGIFHWADDR ARPHRD={arphrd})"
     );
 
+    // SAFETY: the name is a C string that outlives the call.
     let ifindex = unsafe {
         let cname = std::ffi::CString::new(ifname).unwrap();
         libc::if_nametoindex(cname.as_ptr()) as i32
@@ -317,6 +323,7 @@ async fn af_packet_captures_layerless_ingress_at_offset_zero() {
     let mut first_hex = String::new();
 
     while Instant::now() < deadline {
+        // SAFETY: the kernel writes at most `buf.len()` bytes into `buf`.
         let n = unsafe {
             libc::recv(
                 sock.as_raw_fd(),
@@ -402,8 +409,11 @@ fn hex_prefix(b: &[u8]) -> String {
 /// `getsockname` → `sockaddr_ll.sll_hatype`. Mirror of the production
 /// `unified_loop::arphrd_of_bound_socket` (kept private there).
 fn sll_hatype(fd: i32) -> Option<u32> {
+    // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+    // SAFETY: getsockname writes at most `len` bytes, the size of `addr`, into
+    // `addr`, and the length of the address into `len`.
     let r = unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
     if r != 0 || addr.sll_family != libc::AF_PACKET as u16 {
         return None;
@@ -524,6 +534,7 @@ async fn capture_resumes_after_its_device_is_replaced_at_the_same_ifindex() {
     let in_if = "mcrtun0";
     let tun = create_tun(in_if).expect("create TUN");
     run_cmd(&["link", "set", in_if, "up"]);
+    // SAFETY: the name is a C string that outlives the call.
     let ifindex = unsafe {
         let cname = std::ffi::CString::new(in_if).unwrap();
         libc::if_nametoindex(cname.as_ptr())

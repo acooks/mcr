@@ -248,8 +248,8 @@ async fn the_decap_listener_holds_a_burst_that_arrives_while_the_worker_is_stopp
     let mac = mac_of("in0p")?;
 
     let before = udp_rcvbuf_errors()?;
-    // SAFETY: kill(2) on a PID this test's mcrd spawned.
     anyhow::ensure!(
+        // SAFETY: `kill` takes no pointers. The PID is that of a worker of this test.
         unsafe { libc::kill(pid as i32, libc::SIGSTOP) } == 0,
         "SIGSTOP"
     );
@@ -267,8 +267,8 @@ async fn the_decap_listener_holds_a_burst_that_arrives_while_the_worker_is_stopp
         }
         dropped = now;
     }
-    // SAFETY: as above.
     anyhow::ensure!(
+        // SAFETY: as above.
         unsafe { libc::kill(pid as i32, libc::SIGCONT) } == 0,
         "SIGCONT"
     );
