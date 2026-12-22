@@ -21,12 +21,11 @@ pub enum CommandAction {
     None,
     /// Broadcast a relay command to all data plane workers
     BroadcastToDataPlane(RelayCommand),
-    /// Ensure workers exist for interface, then broadcast command
-    /// (interface, is_pinned, command)
-    EnsureWorkersAndBroadcast {
-        interface: String,
+    /// Start workers for the input interface of the rule if it has none, then
+    /// send them the rule. The client gets its reply when they have it.
+    EnsureWorkersAndAddRule {
+        rule: ForwardingRule,
         is_pinned: bool,
-        command: RelayCommand,
     },
     /// Start workers for each input interface of the full rule set (static
     /// and protocol-learned rules), then send each worker its part of that
@@ -276,20 +275,16 @@ pub fn handle_supervisor_command(
                 );
             }
 
-            // Extract input_interface before inserting
-            let input_interface = rule.input_interface.clone();
-
             master_rules
                 .lock()
                 .unwrap()
                 .insert(rule.rule_id.clone(), rule.clone());
 
             let response = Response::Success(format!("Rule {} added", rule.rule_id));
-            // Use EnsureWorkersAndBroadcast to dynamically spawn workers for new interfaces
-            let action = CommandAction::EnsureWorkersAndBroadcast {
-                interface: input_interface,
+            // Use EnsureWorkersAndAddRule to dynamically spawn workers for new interfaces
+            let action = CommandAction::EnsureWorkersAndAddRule {
+                rule,
                 is_pinned: false, // Runtime rules create dynamic (non-pinned) workers
-                command: RelayCommand::AddRule(rule),
             };
             (response, action)
         }
@@ -423,16 +418,14 @@ pub fn handle_supervisor_command(
                 source: crate::RuleSource::Dynamic,
             };
 
-            let input_interface = rule.input_interface.clone();
             master_rules
                 .lock()
                 .unwrap()
                 .insert(rule.rule_id.clone(), rule.clone());
             let response = Response::Success(format!("Encap rule {} added", rule.rule_id));
-            let action = CommandAction::EnsureWorkersAndBroadcast {
-                interface: input_interface,
+            let action = CommandAction::EnsureWorkersAndAddRule {
+                rule,
                 is_pinned: false,
-                command: RelayCommand::AddRule(rule),
             };
             (response, action)
         }
@@ -531,16 +524,14 @@ pub fn handle_supervisor_command(
                 source: crate::RuleSource::Dynamic,
             };
 
-            let input_interface = rule.input_interface.clone();
             master_rules
                 .lock()
                 .unwrap()
                 .insert(rule.rule_id.clone(), rule.clone());
             let response = Response::Success(format!("Decap rule {} added", rule.rule_id));
-            let action = CommandAction::EnsureWorkersAndBroadcast {
-                interface: input_interface,
+            let action = CommandAction::EnsureWorkersAndAddRule {
+                rule,
                 is_pinned: false,
-                command: RelayCommand::AddRule(rule),
             };
             (response, action)
         }
@@ -1121,7 +1112,7 @@ mod tests {
         assert!(matches!(response, crate::Response::Success(_)));
         assert!(matches!(
             action,
-            CommandAction::EnsureWorkersAndBroadcast { .. }
+            CommandAction::EnsureWorkersAndAddRule { .. }
         ));
         assert_eq!(master_rules.lock().unwrap().len(), 1);
     }
@@ -1648,7 +1639,7 @@ mod tests {
         );
         assert!(matches!(
             action,
-            CommandAction::EnsureWorkersAndBroadcast { .. }
+            CommandAction::EnsureWorkersAndAddRule { .. }
         ));
         let rules = master_rules.lock().unwrap();
         let rule = rules.values().next().unwrap();
@@ -2281,7 +2272,7 @@ mod tests {
         );
         assert!(matches!(
             action,
-            CommandAction::EnsureWorkersAndBroadcast { .. }
+            CommandAction::EnsureWorkersAndAddRule { .. }
         ));
 
         let rules = master_rules.lock().unwrap();

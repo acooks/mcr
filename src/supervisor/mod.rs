@@ -121,31 +121,41 @@ fn decap_listeners(
         .decap_listeners_for(interface, rules)
 }
 
-/// How long the supervisor waits for a worker to answer `SyncRules`.
-const SYNC_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the supervisor waits for a worker to answer a command.
+const WORKER_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Send `rules` to one worker as `SyncRules` and read its reply.
+/// A worker answered a command with an error, so a retry does not help.
+#[derive(Debug)]
+struct WorkerRefused(String);
+
+impl std::fmt::Display for WorkerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkerRefused {}
+
+/// Send one command to one worker and read its reply.
 ///
-/// The worker answers every `SyncRules` with one frame. A reply nobody reads
-/// stays queued on the socket, and once the queue fills the worker's send
-/// buffer the worker cannot answer at all, so every `SyncRules` goes through
-/// here. An ack for an earlier sync whose wait timed out is read and skipped:
-/// each ack carries the hash of the rules it answers.
+/// The worker answers every `SyncRules` and every `AddRule` with one frame. A
+/// reply nobody reads stays queued on the socket, and once the queue fills the
+/// worker's send buffer the worker cannot answer at all, so each of these
+/// commands goes through here. `accept` returns None for a reply to an earlier
+/// command whose wait timed out: that reply is skipped.
 ///
 /// The decap listeners in `listeners` go first, so the worker has each
 /// socket when a rule names its port.
-///
-/// Returns the worker's rule count.
-async fn sync_worker(
+async fn ask_worker<T>(
     stream: &worker_manager::CmdStream,
     listeners: Vec<(u16, OwnedFd)>,
-    rules: Vec<ForwardingRule>,
+    command: &RelayCommand,
     reply_timeout: Duration,
-) -> Result<usize> {
-    let expected = crate::compute_ruleset_hash(rules.iter());
-    let cmd = frame(&serde_json::to_vec(&RelayCommand::SyncRules(rules))?)?;
-    let mut stream = stream.lock().await;
+    accept: impl Fn(WorkerResponse) -> Option<T>,
+) -> Result<T> {
+    let cmd = frame(&serde_json::to_vec(command)?)?;
     let exchange = async {
+        let mut stream = stream.lock().await;
         send_decap_listeners(&mut stream, listeners).await?;
         send_frame(&mut *stream, &cmd).await?;
         loop {
@@ -153,19 +163,143 @@ async fn sync_worker(
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("worker stream closed"))?;
             match serde_json::from_slice::<WorkerResponse>(&frame)? {
-                WorkerResponse::SyncRulesAck {
-                    rule_count,
-                    ruleset_hash,
-                } if ruleset_hash == expected => return Ok(rule_count),
-                WorkerResponse::SyncRulesAck { .. } => continue,
-                WorkerResponse::Error { message } => anyhow::bail!(message),
+                WorkerResponse::Error { message } => {
+                    return Err(anyhow::Error::new(WorkerRefused(message)))
+                }
+                reply => {
+                    if let Some(answer) = accept(reply) {
+                        return Ok(answer);
+                    }
+                }
             }
         }
     };
     tokio::time::timeout(reply_timeout, exchange)
         .await
-        .map_err(|_| anyhow::anyhow!("no SyncRules reply within {:?}", reply_timeout))?
+        .map_err(|_| anyhow::anyhow!("no reply from the worker within {:?}", reply_timeout))?
 }
+
+/// Send `rules` to one worker as `SyncRules`. Returns the worker's rule count.
+/// Each ack carries the hash of the rules it answers.
+async fn sync_worker(
+    stream: &worker_manager::CmdStream,
+    listeners: Vec<(u16, OwnedFd)>,
+    rules: Vec<ForwardingRule>,
+    reply_timeout: Duration,
+) -> Result<usize> {
+    let expected = crate::compute_ruleset_hash(rules.iter());
+    let command = RelayCommand::SyncRules(rules);
+    ask_worker(
+        stream,
+        listeners,
+        &command,
+        reply_timeout,
+        |reply| match reply {
+            WorkerResponse::SyncRulesAck {
+                rule_count,
+                ruleset_hash,
+            } if ruleset_hash == expected => Some(rule_count),
+            _ => None,
+        },
+    )
+    .await
+}
+
+/// Send a new rule to each worker of its interface. Returns the reply for the
+/// client: `added` once every worker has the rule and captures for it.
+///
+/// A worker can be in a restart, so this tries again until
+/// `WORKER_REPLY_TIMEOUT`. It must not run in the supervisor's main loop,
+/// which restarts the workers.
+async fn activate_rule(
+    rule: ForwardingRule,
+    added: crate::Response,
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
+    worker_manager: &Mutex<WorkerManager>,
+) -> crate::Response {
+    use crate::Response;
+
+    let interface = rule.input_interface.as_str();
+    let deadline = tokio::time::Instant::now() + WORKER_REPLY_TIMEOUT;
+    loop {
+        if socket_helpers::get_interface_index(interface).is_err() {
+            return Response::Success(format!(
+                "Rule {} stored, but not active: interface {} does not exist. MCR relays when it exists",
+                rule.rule_id, interface
+            ));
+        }
+        // Read again on each try: another client can remove or replace the rule.
+        if !master_rules.lock().unwrap().contains_key(&rule.rule_id) {
+            return Response::Error(format!(
+                "Rule {} was removed before it was active",
+                rule.rule_id
+            ));
+        }
+        // A static rule carries the outputs that IGMP and PIM add to it.
+        let current = full_rule_set(master_rules, protocol_coordinator)
+            .into_iter()
+            .find(|r| r.rule_id == rule.rule_id)
+            .unwrap_or_else(|| rule.clone());
+
+        let streams: Vec<_> = {
+            let manager = worker_manager.lock().unwrap();
+            let all_run = manager
+                .get_worker_info()
+                .iter()
+                .filter(|w| w.interface.as_deref() == Some(interface))
+                .all(|w| w.status == crate::WorkerStatus::Running);
+            if all_run {
+                manager
+                    .get_all_dp_cmd_streams_with_interface()
+                    .into_iter()
+                    .filter(|(name, _)| name == interface)
+                    .map(|(_, stream)| stream)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let mut problem = None;
+        if streams.is_empty() {
+            problem = Some(anyhow::anyhow!("not every worker of {} runs", interface));
+        }
+        let mut asked = tokio::task::JoinSet::new();
+        for stream in streams {
+            let listeners =
+                decap_listeners(worker_manager, interface, std::slice::from_ref(&current));
+            let command = RelayCommand::AddRule(current.clone());
+            let id = rule.rule_id.clone();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            asked.spawn(async move {
+                ask_worker(&stream, listeners, &command, left, |reply| match reply {
+                    WorkerResponse::AddRuleAck { rule_id } if rule_id == id => Some(()),
+                    _ => None,
+                })
+                .await
+            });
+        }
+        while let Some(answer) = asked.join_next().await {
+            if let Err(e) = answer.map_err(anyhow::Error::from).and_then(|r| r) {
+                problem = Some(e);
+            }
+        }
+
+        let Some(problem) = problem else {
+            return added;
+        };
+        let retry_at = tokio::time::Instant::now() + Duration::from_millis(50);
+        if problem.is::<WorkerRefused>() || retry_at >= deadline {
+            return Response::Error(format!(
+                "Rule {} is stored, but not active: {}",
+                rule.rule_id, problem
+            ));
+        }
+        tokio::time::sleep_until(retry_at).await;
+    }
+}
+
 /// Protocol coordinator that manages the integration between
 /// protocol state machines and the supervisor's main loop
 pub struct ProtocolCoordinator {
@@ -430,7 +564,7 @@ async fn sync_interface_workers(
             &ingress_stream,
             listeners,
             rules.clone(),
-            SYNC_REPLY_TIMEOUT,
+            WORKER_REPLY_TIMEOUT,
         )
         .await
         {
@@ -468,7 +602,7 @@ fn spawn_sync_all_workers(
                 &ingress_stream,
                 listeners,
                 interface_rules,
-                SYNC_REPLY_TIMEOUT,
+                WORKER_REPLY_TIMEOUT,
             )
             .await
             {
@@ -606,7 +740,7 @@ async fn sync_rules_to_workers(
             &ingress_stream,
             listeners,
             interface_rules,
-            SYNC_REPLY_TIMEOUT,
+            WORKER_REPLY_TIMEOUT,
         )
         .await
         {
@@ -1549,7 +1683,7 @@ async fn handle_client(
     if matches!(
         action,
         CommandAction::BroadcastToDataPlane(_)
-            | CommandAction::EnsureWorkersAndBroadcast { .. }
+            | CommandAction::EnsureWorkersAndAddRule { .. }
             | CommandAction::EnsureWorkersAndSyncAll
     ) {
         refresh_mrib_static_rules(&master_rules, &protocol_coordinator);
@@ -1664,53 +1798,29 @@ async fn handle_client(
                 }
             }
         }
-        CommandAction::EnsureWorkersAndBroadcast {
-            interface,
-            is_pinned,
-            command,
-        } => {
+        CommandAction::EnsureWorkersAndAddRule { rule, is_pinned } => {
             // Spawn workers synchronously — this is a one-time operation per interface
             // (no backoff sleep) so brief blocking is acceptable for correctness.
-            ensure_interface_workers(&interface, is_pinned, &worker_manager, &logger).await;
+            ensure_interface_workers(&rule.input_interface, is_pinned, &worker_manager, &logger)
+                .await;
 
-            // A new static rule carries the outputs that IGMP and PIM add to it.
-            let command = match command {
-                RelayCommand::AddRule(rule) => {
-                    let merged = full_rule_set(&master_rules, &protocol_coordinator)
-                        .into_iter()
-                        .find(|r| r.rule_id == rule.rule_id)
-                        .unwrap_or(rule);
-                    RelayCommand::AddRule(merged)
+            // The reply waits for the workers. The main loop handles clients
+            // one by one and restarts workers, so the wait is in a task.
+            tokio::spawn(async move {
+                let reply = activate_rule(
+                    rule,
+                    final_response,
+                    &master_rules,
+                    &protocol_coordinator,
+                    &worker_manager,
+                )
+                .await;
+                if let Ok(bytes) = serde_json::to_vec(&reply) {
+                    // An error means that the client did not wait.
+                    let _ = client_stream.write_all(&bytes).await;
                 }
-                other => other,
-            };
-
-            // Send the command to workers for the specified interface
-            let cmd_bytes = frame(&serde_json::to_vec(&command)?)?;
-            let stream_pairs_with_iface = {
-                let manager = worker_manager.lock().unwrap();
-                manager.get_all_dp_cmd_streams_with_interface()
-            };
-
-            for (worker_interface, ingress_stream) in stream_pairs_with_iface {
-                if worker_interface != interface {
-                    continue;
-                }
-
-                let listeners = match &command {
-                    RelayCommand::AddRule(rule) => {
-                        decap_listeners(&worker_manager, &interface, std::slice::from_ref(rule))
-                    }
-                    _ => Vec::new(),
-                };
-                let cmd_bytes_clone = cmd_bytes.clone();
-                tokio::spawn(async move {
-                    let mut stream = ingress_stream.lock().await;
-                    if send_decap_listeners(&mut stream, listeners).await.is_ok() {
-                        let _ = send_frame(&mut *stream, &cmd_bytes_clone).await;
-                    }
-                });
-            }
+            });
+            return Ok(());
         }
         CommandAction::EnsureWorkersAndSyncAll => {
             let rules = full_rule_set(&master_rules, &protocol_coordinator);
@@ -2187,7 +2297,7 @@ pub async fn run(
                     &ingress_stream,
                     listeners,
                     interface_rules,
-                    SYNC_REPLY_TIMEOUT,
+                    WORKER_REPLY_TIMEOUT,
                 )
                 .await
                 {
@@ -2673,7 +2783,7 @@ pub async fn run(
                                 &ingress_stream,
                                 listeners,
                                 interface_rules,
-                                SYNC_REPLY_TIMEOUT,
+                                WORKER_REPLY_TIMEOUT,
                             )
                             .await
                             {

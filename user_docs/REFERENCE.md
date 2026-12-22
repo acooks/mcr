@@ -185,6 +185,7 @@ These conditions apply:
 - An interface name has a maximum of 15 characters.
 - A rule without outputs drops the packets that it matches and counts them in `rules_default_dropped`.
 - A rule with `--input-source` has priority over a rule without it for the same group and port.
+- `mcrctl add` returns when each worker of the input interface has the rule and captures for it. Packets that arrive after that are relayed. If the interface does not exist, the rule is stored, and the reply says that it is not active.
 - `mcrctl add` makes UDP rules only. For an ESP rule, use the configuration file.
 - The capture socket does not receive frames that the host sends on the input interface.
 - The supervisor accepts the loopback interface (`lo`) and logs a warning. Use it only for local tests.
