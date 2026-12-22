@@ -261,6 +261,9 @@ pub async fn spawn_data_plane_worker(
 
     // Ensure worker_sock becomes FD 3 in the child, and redirect stderr to pipe.
     // The closure captures raw FD values (Copy) so OwnedFds remain in parent for cleanup.
+    // SAFETY: between fork and exec, a child of a process with threads may only
+    // make async-signal-safe calls. The closure makes only such calls (dup2,
+    // close, fcntl) and does not allocate: `last_os_error` only reads errno.
     unsafe {
         command.pre_exec(move || {
             if worker_fd != 3 {
@@ -1567,6 +1570,8 @@ mod tests {
     fn run_on(cpu: usize) -> bool {
         // SAFETY: an all-zero cpu_set_t is an empty set; CPU_SET writes in it.
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is a valid cpu_set_t. CPU_SET checks the index of the word
+        // that it writes, so a `cpu` that is too large panics.
         unsafe { libc::CPU_SET(cpu, &mut set) };
         // SAFETY: `set` is a valid cpu_set_t and its size is passed.
         unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 }

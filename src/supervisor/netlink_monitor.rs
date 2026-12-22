@@ -89,6 +89,7 @@ impl AsRawFd for NetlinkSocket {
 
 impl Drop for NetlinkSocket {
     fn drop(&mut self) {
+        // SAFETY: this value owns the descriptor, and nothing uses it after drop.
         unsafe {
             libc::close(self.0);
         }
@@ -119,6 +120,7 @@ pub fn spawn_netlink_monitor(
 
 /// Create a non-blocking netlink socket bound to RTMGRP_LINK.
 fn create_netlink_socket() -> std::io::Result<NetlinkSocket> {
+    // SAFETY: `socket` takes no pointers.
     let fd = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -130,12 +132,14 @@ fn create_netlink_socket() -> std::io::Result<NetlinkSocket> {
         return Err(std::io::Error::last_os_error());
     }
 
+    // SAFETY: all-zero bytes are a valid `sockaddr_nl`.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
     // RTMGRP_LINK is absent from bionic's libc; the rtnetlink UAPI value is stable.
     const RTMGRP_LINK: u32 = 1;
     addr.nl_groups = RTMGRP_LINK;
 
+    // SAFETY: `addr` is a valid `sockaddr_nl` that outlives the call, and its size is passed.
     let ret = unsafe {
         libc::bind(
             fd,
@@ -145,6 +149,7 @@ fn create_netlink_socket() -> std::io::Result<NetlinkSocket> {
     };
     if ret < 0 {
         let err = std::io::Error::last_os_error();
+        // SAFETY: `fd` was opened above, and nothing else has it.
         unsafe {
             libc::close(fd);
         }
@@ -286,6 +291,8 @@ async fn run_netlink_monitor(
         let mut guard = async_fd.readable().await?;
 
         match guard.try_io(|inner| {
+            // SAFETY: the kernel writes at most `buf.len()` bytes into `buf`. With
+            // MSG_TRUNC, `n` can be larger; the caller checks that before it slices.
             let n = unsafe {
                 libc::recv(
                     inner.get_ref().as_raw_fd(),
