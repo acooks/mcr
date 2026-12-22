@@ -2565,6 +2565,7 @@ impl ProtocolState {
             .context("Failed to create socket for ALLMULTI")?;
 
         // Get current flags
+        // SAFETY: all-zero bytes are a valid `ifreq`.
         let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
         let name_bytes = iface_cstr.as_bytes_with_nul();
         let copy_len = std::cmp::min(name_bytes.len(), ifr.ifr_name.len());
@@ -2572,6 +2573,8 @@ impl ProtocolState {
             ifr.ifr_name[i] = b as libc::c_char;
         }
 
+        // SAFETY: `ifr` is a valid `ifreq` that outlives the call, and SIOCGIFFLAGS
+        // writes only in it.
         let result = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut ifr) };
         if result < 0 {
             return Err(anyhow::anyhow!(
@@ -2582,6 +2585,8 @@ impl ProtocolState {
         }
 
         // Set ALLMULTI flag
+        // SAFETY: SIOCGIFFLAGS succeeded, so the kernel set `ifru_flags`. Any
+        // bytes are a valid `c_short`.
         let flags = unsafe { ifr.ifr_ifru.ifru_flags };
         if flags & (libc::IFF_ALLMULTI as i16) != 0 {
             // Already set
@@ -2589,6 +2594,8 @@ impl ProtocolState {
         }
 
         ifr.ifr_ifru.ifru_flags = flags | (libc::IFF_ALLMULTI as i16);
+        // SAFETY: `ifr` is a valid `ifreq` that outlives the call, and SIOCSIFFLAGS
+        // only reads it.
         let result = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS as _, &ifr) };
 
         if result < 0 {
@@ -2925,6 +2932,8 @@ impl ProtocolState {
         };
 
         // Send the packet
+        // SAFETY: `ip_packet` and `dest_addr` outlive the call, which only reads
+        // them, and their sizes are passed.
         let result = unsafe {
             libc::sendto(
                 fd,
@@ -3070,10 +3079,13 @@ impl AsyncRawSocket {
     /// AF_PACKET with SOCK_DGRAM returns IP packets (no ethernet header).
     /// The interface index comes from sockaddr_ll.sll_ifindex.
     fn try_read_af_packet(&self, buf: &mut [u8]) -> std::io::Result<RecvResult> {
+        // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
         let mut sockaddr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         let mut sockaddr_len: libc::socklen_t =
             std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
 
+        // SAFETY: the kernel writes at most `buf.len()` bytes into `buf` and at most
+        // `sockaddr_len` bytes, the size of `sockaddr`, into `sockaddr`.
         let n = unsafe {
             libc::recvfrom(
                 self.fd.as_raw_fd(),

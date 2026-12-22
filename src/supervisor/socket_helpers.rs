@@ -771,6 +771,8 @@ pub(crate) async fn create_and_send_socketpair(supervisor_sock: &UnixStream) -> 
     send_fd(supervisor_sock, worker_fd.as_raw_fd()).await?;
     drop(worker_fd);
 
+    // SAFETY: `into_raw_fd` gives up the only owner of the descriptor, so the
+    // new stream is its only owner.
     Ok(UnixStream::from_std(unsafe {
         std::os::unix::net::UnixStream::from_raw_fd(supervisor_fd.into_raw_fd())
     })?)
@@ -951,6 +953,8 @@ pub fn create_ioctl_socket() -> Result<std::os::fd::OwnedFd> {
 /// and correctly-sized option value. The enabled flag is a c_int as required by IP_HDRINCL.
 pub fn set_ip_hdrincl(fd: RawFd) -> Result<()> {
     let enabled: libc::c_int = 1;
+    // SAFETY: the kernel only reads `enabled`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -966,6 +970,8 @@ pub fn set_ip_hdrincl(fd: RawFd) -> Result<()> {
 /// Set IP_PKTINFO to receive interface information on incoming packets
 pub fn set_ip_pktinfo(fd: RawFd) -> Result<()> {
     let enabled: libc::c_int = 1;
+    // SAFETY: the kernel only reads `enabled`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -981,6 +987,8 @@ pub fn set_ip_pktinfo(fd: RawFd) -> Result<()> {
 /// Set PACKET_AUXDATA on an AF_PACKET socket to receive metadata
 pub fn set_packet_auxdata(fd: RawFd) -> Result<()> {
     let enabled: libc::c_int = 1;
+    // SAFETY: the kernel only reads `enabled`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1009,6 +1017,8 @@ pub fn join_multicast_group(
         imr_ifindex: interface_index,
     };
 
+    // SAFETY: the kernel only reads `mreqn`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1048,6 +1058,8 @@ pub fn set_recv_buffer_size(
     requested_size: i32,
     logger: Option<&crate::logging::Logger>,
 ) -> i32 {
+    // SAFETY: the kernel only reads `requested_size`, which outlives the call,
+    // and its size is passed.
     let set = |option| unsafe {
         libc::setsockopt(
             fd,
@@ -1078,6 +1090,8 @@ pub fn set_recv_buffer_size(
     // Read back actual size (kernel may have adjusted it)
     let mut actual_size: i32 = 0;
     let mut len: libc::socklen_t = std::mem::size_of::<i32>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes, the size of `actual_size`,
+    // into `actual_size`.
     unsafe {
         libc::getsockopt(
             fd,
@@ -1116,6 +1130,8 @@ pub fn set_multicast_if_by_index(fd: RawFd, interface_index: i32) -> Result<()> 
         imr_ifindex: interface_index,
     };
 
+    // SAFETY: the kernel only reads `mreqn`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1136,6 +1152,8 @@ pub fn set_multicast_if_by_addr(fd: RawFd, source_ip: std::net::Ipv4Addr) -> Res
         s_addr: u32::from_ne_bytes(source_ip.octets()),
     };
 
+    // SAFETY: the kernel only reads `mcast_if`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1151,6 +1169,8 @@ pub fn set_multicast_if_by_addr(fd: RawFd, source_ip: std::net::Ipv4Addr) -> Res
 /// Set the TTL for outgoing multicast packets
 pub fn set_multicast_ttl(fd: RawFd, ttl: u8) -> Result<()> {
     let ttl_val: libc::c_int = ttl as libc::c_int;
+    // SAFETY: the kernel only reads `ttl_val`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1167,6 +1187,8 @@ pub fn set_multicast_ttl(fd: RawFd, ttl: u8) -> Result<()> {
 /// This forces packets to egress on the specified interface regardless of
 /// the source IP binding. Useful for forwarding to unnumbered interfaces.
 pub fn bind_to_device(fd: RawFd, interface_name: &str) -> Result<()> {
+    // SAFETY: the kernel reads `interface_name.len()` bytes of `interface_name`.
+    // It needs no NUL at the end, because the length is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
