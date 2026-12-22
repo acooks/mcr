@@ -219,9 +219,9 @@ log_section 'Verifying Connection Direction'
 
 # RFC 3618 §11: lower IP (10.3.0.1) is the active side (initiates connection)
 # Check if there's an is_active field in the output
-if echo "$PEERS1" | grep -qi "active.*true\|is_active.*true"; then
+if grep -qi "active.*true\|is_active.*true" <<< "$PEERS1"; then
     log_info "MCR-RP1 ($IP1_ADDR) is the active connector (lower IP)"
-elif echo "$PEERS2" | grep -qi "active.*false\|is_active.*false"; then
+elif grep -qi "active.*false\|is_active.*false" <<< "$PEERS2"; then
     log_info "MCR-RP2 ($IP2_ADDR) is the passive side (higher IP)"
 else
     log_info "Note: Connection direction not explicitly shown in peer output"

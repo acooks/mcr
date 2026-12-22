@@ -149,7 +149,7 @@ RULE_LIST=$("$CONTROL_CLIENT_BINARY" --socket-path /tmp/mcr_dynamic.sock list 2>
 log_info "Current rules: $RULE_LIST"
 
 # Verify both rules are visible
-if echo "$RULE_LIST" | grep -q "239.1.1.1"; then
+if grep -q "239.1.1.1" <<< "$RULE_LIST"; then
     log_info "Test 4 (Rule Listing): PASSED - rules are visible"
     TEST4_PASSED=0
 else
@@ -164,7 +164,7 @@ log_section 'Triggering Graceful Shutdown for FINAL Stats'
 
 kill -TERM "$MCR_PID" 2>/dev/null || true
 # Wait for worker to emit FINAL stats and exit
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
     if ! kill -0 "$MCR_PID" 2>/dev/null; then break; fi
     sleep 0.1
 done

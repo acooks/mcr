@@ -344,7 +344,7 @@ ROUTE_TIMEOUT=15
 for i in $(seq 1 $ROUTE_TIMEOUT); do
     RP2_ROUTES=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK_RP2" mroute 2>/dev/null || echo "")
     # Check for (*,G) route with veth_r as output (receiver interface)
-    if echo "$RP2_ROUTES" | grep -q "\"veth_r\""; then
+    if grep -q "\"veth_r\"" <<< "$RP2_ROUTES"; then
         log_info "✓ RP2 (*,G) route with receiver interface after ${i}s"
         break
     fi
@@ -364,7 +364,7 @@ log_info "Waiting for (*,G) route on RP1 (PIM Join from RP2)..."
 for i in $(seq 1 $ROUTE_TIMEOUT); do
     RP1_ROUTES=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK_RP1" mroute 2>/dev/null || echo "")
     # Check for (*,G) route with veth_m1 as output (toward RP2)
-    if echo "$RP1_ROUTES" | grep -q "\"veth_m1\""; then
+    if grep -q "\"veth_m1\"" <<< "$RP1_ROUTES"; then
         log_info "✓ RP1 (*,G) route with downstream interface after ${i}s"
         break
     fi
@@ -393,7 +393,7 @@ ROUTE_TIMEOUT=15
 for i in $(seq 1 $ROUTE_TIMEOUT); do
     ROUTES=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK_RP1" mroute 2>/dev/null || echo "")
     # Check for (S,G) route - JSON format has "source": "10.0.0.1"
-    if echo "$ROUTES" | grep -q "\"source\": \"$IP_SRC\""; then
+    if grep -q "\"source\": \"$IP_SRC\"" <<< "$ROUTES"; then
         log_info "✓ (S,G) route created after ${i}s"
         break
     fi
@@ -432,9 +432,9 @@ SA_CACHE_RP2=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK_RP2" msdp sa-cache 
 echo "$SA_CACHE_RP2"
 
 # Check if RP2 has the SA entry from RP1
-if echo "$SA_CACHE_RP2" | grep -q "$IP_SRC" && echo "$SA_CACHE_RP2" | grep -q "$MCAST_GROUP"; then
+if grep -q "$IP_SRC" <<< "$SA_CACHE_RP2" && grep -q "$MCAST_GROUP" <<< "$SA_CACHE_RP2"; then
     log_info "RP2 received SA entry for ($IP_SRC, $MCAST_GROUP)"
-elif echo "$SA_CACHE_RP2" | grep -q "$MCAST_GROUP"; then
+elif grep -q "$MCAST_GROUP" <<< "$SA_CACHE_RP2"; then
     log_info "RP2 has SA entry for group $MCAST_GROUP"
 else
     log_info "Note: SA cache may be empty if source detection not yet implemented"

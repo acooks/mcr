@@ -52,8 +52,6 @@ IP_LHR_DOWN="10.2.0.1/24"
 IP_RECV="10.2.0.2/24"
 IP_RECV_ADDR="10.2.0.2"
 
-IP_RP_ADDR="10.1.0.1"
-IP_LHR_UP_ADDR="10.1.0.2"
 
 # Multicast group for testing
 MCAST_GROUP="239.1.1.1"
@@ -324,7 +322,7 @@ log_info "RP multicast routes:"
 RP_MROUTE=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK_RP" mroute 2>/dev/null || echo "")
 echo "$RP_MROUTE"
 
-if echo "$RP_MROUTE" | grep -q "$MCAST_GROUP"; then
+if grep -q "$MCAST_GROUP" <<< "$RP_MROUTE"; then
     log_info "RP has multicast route for $MCAST_GROUP"
 else
     log_info "Note: RP may not show route until source traffic arrives (data-triggered)"

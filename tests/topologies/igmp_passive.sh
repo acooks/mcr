@@ -237,7 +237,7 @@ RULES=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK" list 2>/dev/null || echo 
 echo "$RULES"
 
 # Check for a rule that includes the multicast group
-if echo "$RULES" | grep -qi "$MCAST_GROUP\|pim\|star"; then
+if grep -qi "$MCAST_GROUP\|pim\|star" <<< "$RULES"; then
     log_info "Forwarding rule created for multicast traffic"
 else
     log_error "No forwarding rule found for $MCAST_GROUP"

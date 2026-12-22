@@ -27,10 +27,6 @@ PACKET_COUNT=75000  # Fixed packet count for reproducibility
 TOTAL_BYTES=$((PACKET_COUNT * PAYLOAD_SIZE))  # ~104MB
 SEND_RATE=50000  # 50k pps
 
-# Known good checksum for 100MB of data generated with seed 12345
-# This was computed once and stored here for verification
-EXPECTED_SHA256="TO_BE_COMPUTED"
-
 RECV_FILE="/tmp/integrity_received.dat"
 
 # Initialize test

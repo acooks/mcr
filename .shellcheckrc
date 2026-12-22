@@ -1,0 +1,5 @@
+# common.sh sets NAME_PID for each instance that it starts. shellcheck cannot
+# see that. The scripts use `set -u`, which stops at an unset variable.
+disable=SC2154
+# `sudo command > log`: the log belongs to the user on purpose.
+disable=SC2024
