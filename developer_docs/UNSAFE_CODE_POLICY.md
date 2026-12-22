@@ -162,7 +162,7 @@ Use this list when you review a change that has unsafe code.
 ## Related recipes
 
 - `just unsafe-report`: unsafe code in the dependency tree (`cargo-geiger`).
-- `just audit`: known vulnerabilities in the dependencies (`cargo-audit`).
+- `just audit`: known vulnerabilities in the dependencies (`cargo-deny`).
 
 ## References
 

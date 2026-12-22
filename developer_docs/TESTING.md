@@ -173,7 +173,8 @@ The `topology-tests` job runs `baseline_test.sh --rate 50000 --packets 50000` an
 | `just test-performance` | `tests/topologies/baseline_test.sh`. | Yes |
 | `just test` or `just coverage` | All tests with a coverage report. See section 8. | Yes |
 | `just coverage-quick` | `cargo llvm-cov --lib` with a report. | No |
-| `just audit` / `just outdated` | `cargo audit` / `cargo outdated`. | No |
+| `just audit` | `cargo deny check`: advisories, licences and sources of the dependencies. The rules are in `deny.toml`. | No |
+| `just outdated` | `cargo outdated`. | No |
 | `just unsafe-check` | `scripts/check_unsafe.sh`. See the [Unsafe Code Policy](UNSAFE_CODE_POLICY.md). | No |
 | `just unsafe-report` | `cargo geiger`, output in `target/geiger-report.txt`. | No |
 | `just clean` | `cargo clean`. | No |

@@ -299,11 +299,11 @@ coverage-quick:
 # SECURITY & MAINTENANCE
 # =============================================================================
 
-# Security audit
+# Check the dependencies: advisories, licences and sources (deny.toml)
 audit:
-    @echo "--- Security audit ---"
-    @just _need cargo-audit "cargo install --locked cargo-audit"
-    cargo audit
+    @echo "--- Checking the dependencies ---"
+    @just _need cargo-deny "cargo install --locked cargo-deny"
+    cargo deny check
 
 # Check for outdated dependencies
 outdated:

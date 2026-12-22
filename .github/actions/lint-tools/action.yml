@@ -9,8 +9,8 @@ runs:
     - name: Install just
       uses: extractions/setup-just@v2
 
-    - name: Install cargo-audit
-      uses: taiki-e/install-action@cargo-audit
+    - name: Install cargo-deny
+      uses: taiki-e/install-action@cargo-deny
 
     - name: Install the other tools and show the versions
       shell: bash
@@ -21,4 +21,4 @@ runs:
         rumdl --version
         shellcheck --version | sed -n 2p
         actionlint --version
-        cargo audit --version
+        cargo deny --version

@@ -70,6 +70,7 @@ Obey the [Unsafe Code Policy](UNSAFE_CODE_POLICY.md).
 ### Dependencies
 
 Add a dependency only when it is necessary. Examine its performance, its security record and its maintenance status first.
+`just audit` rejects a dependency with a known vulnerability, with a licence that `deny.toml` does not list, or from a source other than crates.io.
 
 ## Environment
 
