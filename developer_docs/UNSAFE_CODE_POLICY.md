@@ -103,7 +103,7 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 | Unsafe blocks | 151 |
 | Unsafe lines | 158 |
 | All lines in `src/` | 46079 |
-| Unsafe percentage | 0.37% |
+| Unsafe percentage | 0.34% |
 
 The block count is equal to the limit.
 There is no `unsafe fn` in `src/`.
