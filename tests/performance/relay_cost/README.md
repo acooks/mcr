@@ -68,17 +68,17 @@ The header gives the rates, fan-outs and trial counts. A full run takes about 75
 ## The highest rate with no loss, and delay under load
 
 ```sh
-./campaign.py <mcrd> <results file>       # calls sudo for each setup
+./reserve.sh 4-7 ./campaign.py <mcrd> <results file>    # calls sudo
 ./report.py <results file> [plot directory]
 ```
 
+[reserve.sh](reserve.sh) keeps all other programs off the CPUs of the relay and the generator while a command runs, with an isolated cpuset partition (cgroup v2). Without it, other programs cause loss, and the rates vary by a factor of 5. Name whole cores: the hardware threads that share a core with `RELAY_CPU` and `GEN_CPU` must be in the list.
+
 [capacity.py](capacity.py) measures one setup: the highest rate that one worker relays with no loss, or the delay at given rates.
-It repeats a trial when other programs held up the relay or the generator.
 
-[campaign.py](campaign.py) runs it for UDP and ESP, two packet sizes, three fan-outs and three egress setups, then for the delay at 10% to 90% of the highest rate.
-It measures only while the test CPUs are nearly idle, so it can run on a host that is in use. It needs about 45 minutes of quiet time. Start it again with the same results file to continue a stopped run.
+[campaign.py](campaign.py) runs it for UDP and ESP, two packet sizes, three fan-outs and three egress setups, then for the delay at 10% to 90% of the highest rate. This takes about 45 minutes. Start it again with the same results file to continue a stopped run.
 
-[report.py](report.py) prints the tables, reports the setups whose rounds do not agree, and draws the plots.
+[report.py](report.py) prints the tables, reports the setups whose rounds do not agree, and draws the plots in [developer_docs/images/](../../../developer_docs/images/).
 
 ## Comparing the send paths
 
@@ -93,9 +93,10 @@ A full run takes about 17 minutes.
 
 ## Results
 
-[PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md) uses `2026-12-22-send-path`, and the rate without loss from `2026-12-18-ring`. [PERFORMANCE_HISTORY.md](../../../developer_docs/PERFORMANCE_HISTORY.md) discusses the others:
+[PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md) uses `2026-12-22-capacity`. [PERFORMANCE_HISTORY.md](../../../developer_docs/PERFORMANCE_HISTORY.md) discusses the others:
 
 - `results/2026-12-18/`: io_uring compared with recvmmsg. This run came before the drop counts and the delay step.
 - `results/2026-12-18-ring/`: recvmmsg compared with the receive ring.
 - `results/2026-12-18-experiments/`: the experiments that chose the receive ring (see its README).
 - `results/2026-12-22-send-path/`: the send paths. `micro.txt` is the output of `send_micro.sh`.
+- `results/2026-12-22-capacity/`: the highest rates with no loss, the delay under load, and the comparison of two ring sizes.

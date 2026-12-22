@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Measure the figures of PERFORMANCE.md whenever the host is quiet.
+"""Measure the figures of PERFORMANCE.md on reserved CPUs.
 
-usage: ./campaign.py <mcrd> <results file> [setup number ...]    (calls sudo)
+usage: ./reserve.sh 4-7 ./campaign.py <mcrd> <results file> [setup number ...]    (calls sudo)
 
 Phase 1: the highest rate with no loss (capacity.py) for 27 setups. Phase 2:
 the delay of Republish at 10% to 90% of that rate, fan-out 1 and 8.
@@ -24,10 +24,12 @@ import sys
 import time
 
 MCRD, OUT = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
+if 'CGROUP' not in os.environ:
+    sys.exit('run this under reserve.sh: other programs on the CPUs cause loss')
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
-QUIET_S = int(os.environ.get('QUIET_S', '30'))
+QUIET_S = int(os.environ.get('QUIET_S', '5'))
 CPUS = os.environ.get('CPUS', '4,5,6,7').split(',')
-IDLE = 0.95
+IDLE = 0.90
 SETUPS = [(p, size, fan, mode) for p, size in (('udp', 128), ('udp', 1400), ('esp', 1400))
           for fan in (1, 3, 8) for mode in ('republish', 'route', 'forward')]
 if sys.argv[3:]:

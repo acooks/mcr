@@ -3,37 +3,61 @@
 This document gives the packet rate and the delay of one MCR worker, and how to get the best rate.
 For the measurements that chose the design, see [PERFORMANCE_HISTORY.md](PERFORMANCE_HISTORY.md).
 
-## What One Worker Can Do
+## Packet Rate
 
-One worker uses one CPU core. These are the packet rates at which it uses all of an Intel Core i5-14600K performance core, for ESP packets of 1300 bytes. In parentheses: the total output.
+One worker uses one CPU core. These are the highest rates that one worker relayed with no loss, on an Intel Core i5-14600K performance core that no other program used. In parentheses: the total output.
 
-| Outputs for each packet | Republish | Republish with a multicast route | Forward |
-| --- | --- | --- | --- |
-| 1 | 1,410k (15 Gbit/s) | 1,430k (15 Gbit/s) | 1,450k (15 Gbit/s) |
-| 3 | 650k (21 Gbit/s) | 730k (23 Gbit/s) | 930k (30 Gbit/s) |
-| 8 | 250k (21 Gbit/s) | 280k (24 Gbit/s) | 360k (31 Gbit/s) |
+<!-- markdownlint-disable MD033 -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/capacity-dark.svg">
+  <img alt="Bar chart of the highest packet rate with no loss, for 1, 3 and 8 outputs. The table below has the same figures." src="images/capacity-light.svg">
+</picture>
+<!-- markdownlint-enable MD033 -->
 
-- **Plan for less than these rates.** They are calculated from the CPU time for each packet under full load. At the full rate, a burst or a short stall causes loss.
-- **The number of copies sets the limit.** With three or more outputs, one worker sends 2 to 3 million copies/s in total.
-- **Rates measured without loss (Republish):** about 1.2M packets/s with one output, in runs of about one second, and 500k packets/s with three outputs, in runs of 3 seconds. The maximum with three outputs is between this and the rate in the table.
+| Packets | Outputs | Republish | Republish with a multicast route | Forward |
+| --- | --- | --- | --- | --- |
+| UDP, 128 bytes | 1 | 980k* (1.1 Gbit/s) | at least 1,360k (1.5 Gbit/s) | at least 1,250k (1.4 Gbit/s) |
+| UDP, 128 bytes | 3 | 550k (1.9 Gbit/s) | 730k (2.5 Gbit/s) | 930k (3.2 Gbit/s) |
+| UDP, 128 bytes | 8 | 250k (2.3 Gbit/s) | 290k (2.6 Gbit/s) | 370k (3.4 Gbit/s) |
+| UDP, 1,400 bytes | 1 | 890k (10.1 Gbit/s) | at least 1,230k (14.0 Gbit/s) | at least 1,120k (12.6 Gbit/s) |
+| UDP, 1,400 bytes | 3 | 520k (17.6 Gbit/s) | 660k (22.5 Gbit/s) | 890k (30.2 Gbit/s) |
+| UDP, 1,400 bytes | 8 | 210k (18.6 Gbit/s) | 260k (23.8 Gbit/s) | 340k (30.3 Gbit/s) |
+| ESP, 1,400 bytes | 1 | 810k (9.1 Gbit/s) | at least 1,080k* (12.2 Gbit/s) | at least 1,080k (12.2 Gbit/s) |
+| ESP, 1,400 bytes | 3 | 550k (18.5 Gbit/s) | 700k (23.7 Gbit/s) | 890k (30.2 Gbit/s) |
+| ESP, 1,400 bytes | 8 | 200k (17.7 Gbit/s) | 280k (25.0 Gbit/s) | 340k (30.3 Gbit/s) |
+
+"At least": the generator could not send faster, and the worker lost nothing. \*: the last three rounds differ by 14% to 19%; all others agree within 10%.
+
+- **Add a multicast route for Republish.** It increases the rate by 16% to 40% (see [Get the Best Rate](#get-the-best-rate)).
+- **The number of copies sets the limit.** With three or more outputs, one worker sends 1.6 to 3 million copies/s in total. The packet size has a small effect on the packet rate.
 - **Above the limit,** the kernel drops packets at the input, and the worker counts them in `capture_dropped`. The worker continues to relay the other packets.
+- **Plan for less on a shared core.** The receive ring holds 1024 packets, about 1 ms of traffic at 1M packets/s. If other programs delay the worker for longer, it loses packets.
 
 ## Delay
 
-Time from the input of a packet to its last copy, for the same packets:
+Time from the input of a packet to its last copy, for ESP packets of 1400 bytes in groups of 4. Republish without a multicast route, at 10% to 90% of the highest rate:
 
-| Outputs | Arrival | Republish, median (90th percentile) | Forward, median (90th percentile) |
-| --- | --- | --- | --- |
-| 1 | 10k packets/s, evenly spaced | 2.3 µs (2.6 µs) | 2.2 µs (2.5 µs) |
-| 8 | 10k packets/s, evenly spaced | 6.7 µs (7.0 µs) | 5.5 µs (5.9 µs) |
-| 1 | 50k packets/s, in bursts of 64 | 1.8 µs (2.9 µs) | 1.7 µs (2.8 µs) |
-| 8 | 50k packets/s, in bursts of 64 | 139 µs (240 µs) | 101 µs (168 µs) |
+<!-- markdownlint-disable MD033 -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/delay-dark.svg">
+  <img alt="Line charts of the median and 90th percentile delay against the packet rate, for 1 and 8 outputs. The table below has figures at 10%, 50% and 90% load." src="images/delay-light.svg">
+</picture>
+<!-- markdownlint-enable MD033 -->
 
-In a burst, a packet waits for the copies of the packets before it.
+| Outputs | Packets/s | Median | 90th percentile | 99th percentile |
+| --- | --- | --- | --- | --- |
+| 1 | 81k | 1.7 µs | 2.5 µs | 42.8 µs |
+| 1 | 403k | 1.7 µs | 2.7 µs | 114.1 µs |
+| 1 | 726k | 1.6 µs | 13.3 µs | 327.1 µs |
+| 8 | 20k | 12.1 µs | 16.4 µs | 45.3 µs |
+| 8 | 98k | 12.0 µs | 16.8 µs | 164.3 µs |
+| 8 | 176k | 12.9 µs | 171.3 µs | 535.0 µs |
+
+The median does not change with the load. At a high load, some packets wait much longer.
 
 ## Get the Best Rate
 
-1. **Add a multicast route on each output interface of a Republish rule.** At 8 outputs, Republish then uses 11% to 17% fewer CPU cycles. Without the route, the kernel makes and frees a route object for each copy. A default route does not help: the prefix must be `/4` or longer.
+1. **Add a multicast route on each output interface of a Republish rule.** Without it, the kernel makes and frees a route object for each copy. A default route does not help: the prefix must be `/4` or longer.
 
    ```bash
    ip route add 239.0.0.0/8 dev eth1 metric 10
@@ -42,13 +66,14 @@ In a burst, a packet waits for the copies of the packets before it.
 
    Give each interface a different metric. Other programs on the host can also use these routes for multicast. To limit this, use the prefix of your output groups.
 2. **Do not join an output group on the output interface of the same host.** Each send then costs about 16% more than without a route.
-3. **Use Forward if its conditions are acceptable.** At 8 outputs, it uses 27% to 34% fewer CPU cycles than Republish. Forward keeps the source address, and netfilter, IPsec policies and fragmentation do not apply to it (see the [reference manual](../user_docs/REFERENCE.md)).
-4. **Use more workers** if one core is not sufficient (see [WORKERS_AND_CPUS.md](WORKERS_AND_CPUS.md)).
+3. **Give the worker a core of its own.** Pin it with a `pinning` entry (see [WORKERS_AND_CPUS.md](WORKERS_AND_CPUS.md)), and keep other programs off that core.
+4. **Use Forward if its conditions are acceptable.** Forward keeps the source address, and netfilter, IPsec policies and fragmentation do not apply to it (see the [reference manual](../user_docs/REFERENCE.md)).
+5. **Use more workers** if one core is not sufficient.
 
 ## Method and Limits
 
-- **Setup:** Linux 7.3.5, 2026-12-22. The generator sends into a veth, and the relay sends to a dummy device, where the copies are counted. The relay and the generator each have a core. The figures are medians of 3 trials (cycles: 5). The 500k rate is from 2026-12-18.
+- **Setup:** Linux 7.3.5, 2026-12-22. The generator sends bursts of 64 packets into a veth. The relay sends to a dummy device, where the copies are counted. Both run on reserved CPUs.
+- **Rate:** the highest rate, in steps of 5%, with no loss in three runs of 2 seconds. The figures are the median of three rounds.
 - **Not measured:** physical NICs, more than one worker, and Encap at high rates. A physical NIC adds the cost of its driver, so expect lower rates.
-- **Packet size:** most of the cost is for each copy, not for each byte. Thus small packets give a similar packet rate and a much lower bit rate.
 - **Largest frame:** 1972 bytes. The worker drops a longer frame and counts it in `oversize_dropped`.
 - **Data and scripts:** [`tests/performance/relay_cost/`](../tests/performance/relay_cost/README.md).

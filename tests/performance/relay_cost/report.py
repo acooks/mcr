@@ -95,7 +95,7 @@ def save(fig, name):
 
 plt.rcParams.update({'svg.fonttype': 'path', 'svg.hashsalt': 'mcr', 'font.family': 'DejaVu Sans'})
 for theme, t in THEMES.items():
-    fig, axes = plt.subplots(1, 3, figsize=(10, 4), sharey=True)
+    fig, axes = plt.subplots(1, 3, figsize=(11.5, 4.2), sharey=True)
     for ax, kind in zip(axes, KINDS):
         style(ax, t)
         for i, (mode, name) in enumerate(MODES.items()):

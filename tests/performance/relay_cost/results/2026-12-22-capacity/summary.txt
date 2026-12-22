@@ -1,0 +1,27 @@
+| Packets | Outputs | Republish | Republish with a multicast route | Forward |
+| --- | --- | --- | --- | --- |
+| UDP, 128 bytes | 1 | 980k (1.1 Gbit/s) | at least 1,360k (1.5 Gbit/s) | at least 1,250k (1.4 Gbit/s) |
+| UDP, 128 bytes | 3 | 550k (1.9 Gbit/s) | 730k (2.5 Gbit/s) | 930k (3.2 Gbit/s) |
+| UDP, 128 bytes | 8 | 250k (2.3 Gbit/s) | 290k (2.6 Gbit/s) | 370k (3.4 Gbit/s) |
+| UDP, 1,400 bytes | 1 | 890k (10.1 Gbit/s) | at least 1,230k (14.0 Gbit/s) | at least 1,120k (12.6 Gbit/s) |
+| UDP, 1,400 bytes | 3 | 520k (17.6 Gbit/s) | 660k (22.5 Gbit/s) | 890k (30.2 Gbit/s) |
+| UDP, 1,400 bytes | 8 | 210k (18.6 Gbit/s) | 260k (23.8 Gbit/s) | 340k (30.3 Gbit/s) |
+| ESP, 1,400 bytes | 1 | 810k (9.1 Gbit/s) | at least 1,080k (12.2 Gbit/s) | at least 1,080k (12.2 Gbit/s) |
+| ESP, 1,400 bytes | 3 | 550k (18.5 Gbit/s) | 700k (23.7 Gbit/s) | 890k (30.2 Gbit/s) |
+| ESP, 1,400 bytes | 8 | 200k (17.7 Gbit/s) | 280k (25.0 Gbit/s) | 340k (30.3 Gbit/s) |
+
+| Outputs | Packets/s | Median | 90th percentile | 99th percentile | Trials with loss |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 81k | 1.7 µs | 2.5 µs | 42.8 µs | 0 of 3 |
+| 1 | 202k | 1.7 µs | 2.8 µs | 54.6 µs | 0 of 3 |
+| 1 | 403k | 1.7 µs | 2.7 µs | 114.1 µs | 0 of 3 |
+| 1 | 605k | 1.7 µs | 3.5 µs | 185.1 µs | 1 of 3 |
+| 1 | 726k | 1.6 µs | 13.3 µs | 327.1 µs | 1 of 3 |
+| 8 | 20k | 12.1 µs | 16.4 µs | 45.3 µs | 0 of 3 |
+| 8 | 49k | 11.8 µs | 16.0 µs | 87.6 µs | 0 of 3 |
+| 8 | 98k | 12.0 µs | 16.8 µs | 164.3 µs | 0 of 3 |
+| 8 | 147k | 12.2 µs | 104.5 µs | 323.6 µs | 0 of 3 |
+| 8 | 176k | 12.9 µs | 171.3 µs | 535.0 µs | 0 of 3 |
+
+NOT SETTLED: esp 1400 1 route rounds=6 last 3 differ by 19%
+NOT SETTLED: udp 128 1 republish rounds=6 last 3 differ by 14%

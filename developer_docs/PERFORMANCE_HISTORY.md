@@ -15,6 +15,22 @@ The newest comparison is first. Compare figures only in one section: the section
 - Delay: `tcpdump` timestamps each packet at the input and its last copy at the output.
 - Arrivals are evenly spaced (one wakeup for each packet) or in bursts of 64. At saturation, the generator sends as fast as it can.
 
+## Receive Ring Size and Loss (2026-12-22)
+
+Republish without a multicast route loses packets below the rate that its CPU cost permits. A larger receive ring was compared with the current one: a build of `85fc51b` with `FRAMES` set to 4096. Highest rate with no loss, packets/s, each of three rounds. ">=": the limit of the generator. Data: [`ring-size.txt`](../tests/performance/relay_cost/results/2026-12-22-capacity/ring-size.txt).
+
+| Packets | Outputs | 1024 slots, 2 MB (used) | 4096 slots, 8 MB |
+| --- | --- | --- | --- |
+| UDP, 128 bytes | 1 | 732k, 934k, 1,030k | >= 1,201k, >= 1,296k, >= 1,380k |
+| UDP, 128 bytes | 3 | 449k, 520k, 602k | 573k, 573k, 602k |
+| ESP, 1,400 bytes | 1 | 847k, 890k, 1,030k | >= 890k, >= 939k, >= 1,216k |
+| ESP, 1,400 bytes | 3 | 495k, 495k, 472k | 520k, 573k, 495k |
+
+- The larger ring was better in 11 of 12 pairs and equal in one. With one output, the worker then lost nothing that the generator could send.
+- With three outputs the gain is 5% to 10%, less than the gain from a multicast route (27% to 34%).
+- Thus short stalls cause a part of the loss. The probable source is the release of the route objects, which the kernel does in batches. This was not traced.
+- The larger ring is not in use. Its effect on delay and on memory use with many workers was not measured.
+
 ## Send Path (2026-12-22)
 
 Data: [`results/2026-12-22-send-path/`](../tests/performance/relay_cost/results/2026-12-22-send-path/). To repeat it, run [`send_path.sh`](../tests/performance/relay_cost/send_path.sh).
