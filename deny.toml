@@ -1,0 +1,32 @@
+# Rules for the dependencies. `just audit` checks them with cargo-deny.
+
+[graph]
+all-features = true
+
+# Known vulnerabilities, unsound or unmaintained crates, from RustSec.
+# To accept one, add it to `ignore` with the reason:
+#   { id = "RUSTSEC-0000-0000", reason = "MCR does not call the function" }
+[advisories]
+yanked = "deny"
+ignore = []
+
+# A crate with a choice of licences passes if one of them is here.
+# A new licence needs a decision: does it let us give MCR to others under
+# "MIT OR Apache-2.0"?
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0", # unicode-ident: tables from the Unicode standard
+]
+
+# The same crate in two versions makes the build larger. It is not an error,
+# because the cause is usually in a dependency.
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+# Only crates.io. A dependency from a git repository needs a decision.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
