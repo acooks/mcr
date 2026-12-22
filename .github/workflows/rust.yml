@@ -44,14 +44,6 @@ jobs:
           target/
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-    # Pinned: a new version can add rules, and then CI and a local run differ.
-    # The same version is in developer_docs/DEVELOPER_GUIDE.md.
-    - name: Install rumdl
-      run: |
-        rm -f ~/.cargo/bin/rumdl  # an older one from the cache comes first in PATH
-        pipx install --force rumdl==0.4.3
-        rumdl --version
-
     # The #[ignore] unit tests need a network namespace, and two of them
     # need root in the initial user namespace (SO_RCVBUFFORCE and the
     # task_delayacct sysctl). Run all of them as root in a new network
@@ -95,23 +87,26 @@ jobs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
 
+    # .crates.toml and .crates2.json record the versions in ~/.cargo/bin, so
+    # that `cargo install` replaces a tool when there is a newer one.
     - name: Cache Cargo dependencies
       uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/bin/
+          ~/.cargo/.crates.toml
+          ~/.cargo/.crates2.json
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
           target/
-        key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-lint-v2-${{ hashFiles('**/Cargo.lock') }}
 
-    # Pinned: a new version can add rules, and then CI and a local run differ.
-    # The same version is in developer_docs/DEVELOPER_GUIDE.md.
+    # Always the newest version: a new rule shows up when it is released.
+    # If this check fails on a change that did not cause it, fix the Markdown.
     - name: Install rumdl
       run: |
-        rm -f ~/.cargo/bin/rumdl  # an older one from the cache comes first in PATH
-        pipx install --force rumdl==0.4.3
+        pipx install --force rumdl
         rumdl --version
 
     - name: Check formatting
@@ -129,13 +124,13 @@ jobs:
       run: ./scripts/check_unsafe.sh
 
     - name: Install cargo-audit
-      run: command -v cargo-audit >/dev/null || cargo install cargo-audit
+      run: cargo install --locked cargo-audit
 
     - name: Run security audit
       run: cargo audit
 
     - name: Install cargo-outdated
-      run: command -v cargo-outdated >/dev/null || cargo install cargo-outdated --locked
+      run: cargo install --locked cargo-outdated
 
     - name: Check for outdated dependencies
       continue-on-error: true
