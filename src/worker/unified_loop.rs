@@ -359,10 +359,11 @@ fn arphrd_of_bound_socket(fd: RawFd) -> Option<u32> {
 /// `getsockname` of a bound AF_PACKET socket, or `None` if `fd` is not one or
 /// the call fails.
 fn bound_packet_addr(fd: RawFd) -> Option<libc::sockaddr_ll> {
-    // SAFETY: an all-zero sockaddr_ll is valid; getsockname fills it and writes
-    // the actual address length back into `len`.
+    // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+    // SAFETY: getsockname writes at most `len` bytes, the size of `addr`, into
+    // `addr`, and the length of the address into `len`.
     let r = unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
     if r != 0 || addr.sll_family != libc::AF_PACKET as u16 {
         return None;
@@ -1914,6 +1915,8 @@ impl UnifiedDataPlane {
 
         // Write length prefix
         while written < 4 {
+            // SAFETY: the kernel reads `4 - written` bytes, which is what is left of
+            // `len_bytes` from `written` on.
             let result = unsafe {
                 libc::write(
                     fd,
@@ -1933,6 +1936,8 @@ impl UnifiedDataPlane {
         // Write payload
         written = 0;
         while written < payload.len() {
+            // SAFETY: the kernel reads `payload.len() - written` bytes, which is what
+            // is left of `payload` from `written` on.
             let result = unsafe {
                 libc::write(
                     fd,
@@ -3754,6 +3759,7 @@ mod tests {
                         let mut iov: libc::iovec = unsafe { std::mem::zeroed() };
                         iov.iov_base = payload.as_mut_ptr().cast();
                         iov.iov_len = payload.len();
+                        // SAFETY: as above.
                         let mut hdrs: [libc::mmsghdr; RECV_BATCH] = unsafe { std::mem::zeroed() };
                         for h in hdrs.iter_mut() {
                             h.msg_hdr.msg_iov = &mut iov;

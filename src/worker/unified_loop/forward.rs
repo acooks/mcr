@@ -97,9 +97,12 @@ fn recompute_ip_checksum(buf: &mut [u8]) {
 /// Get a network interface's hardware (MAC) address via ioctl.
 fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
     let sock = socket_helpers::create_ioctl_socket()?;
+    // SAFETY: all-zero bytes are a valid `ifreq`.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     let name_bytes = interface_name.as_bytes();
     let copy_len = name_bytes.len().min(libc::IFNAMSIZ - 1);
+    // SAFETY: `copy_len` is at most IFNAMSIZ - 1, so the copy fits in `ifr_name`
+    // and leaves its last byte zero. The two do not overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(
             name_bytes.as_ptr(),
@@ -108,6 +111,8 @@ fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
         );
     }
     // ioctl request type differs by libc (c_ulong on glibc, c_int on bionic); `as _` fits both.
+    // SAFETY: `ifr` is a valid `ifreq` that outlives the call, and SIOCGIFHWADDR
+    // writes only in it.
     let ret = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFHWADDR as _, &mut ifr) };
     if ret < 0 {
         return Err(anyhow::anyhow!(
@@ -117,6 +122,8 @@ fn get_interface_mac(interface_name: &str) -> Result<[u8; 6]> {
         ));
     }
     let mut mac = [0u8; 6];
+    // SAFETY: SIOCGIFHWADDR succeeded, so the kernel set `ifru_hwaddr`. Any bytes
+    // are a valid `sockaddr`.
     unsafe {
         let sa_data = ifr.ifr_ifru.ifru_hwaddr.sa_data;
         for (i, byte) in mac.iter_mut().enumerate() {
@@ -168,6 +175,7 @@ impl UnifiedDataPlane {
         // Protocol 0: send-only socket. Non-zero protocol (e.g., ETH_P_IP) causes
         // the kernel to deliver copies of all matching frames to the socket's receive
         // queue, wasting memory since we never read from forward sockets.
+        // SAFETY: `socket` takes no pointers.
         let fd = unsafe {
             libc::socket(
                 libc::AF_PACKET,
@@ -181,13 +189,17 @@ impl UnifiedDataPlane {
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: `fd` was opened above, and nothing else owns it.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
         // Bind to the output interface so send() targets it.
+        // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
         let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         addr.sll_family = libc::AF_PACKET as u16;
         addr.sll_protocol = 0; // send-only
         addr.sll_ifindex = ifindex;
+        // SAFETY: `addr` is a valid `sockaddr_ll` that outlives the call, and its
+        // size is passed.
         let ret = unsafe {
             libc::bind(
                 owned.as_raw_fd(),
