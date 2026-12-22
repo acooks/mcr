@@ -641,6 +641,19 @@ mod tests {
                     },
                 ];
                 crate::worker::tap_filter::attach(capture.as_raw_fd(), &only_test_frames).unwrap();
+                // The kernel can queue a frame of its own between the bind and the
+                // first filter, in create_af_packet_socket. Discard it.
+                let mut early = [0u8; 2048];
+                // SAFETY: recv writes at most early.len() bytes into early.
+                while unsafe {
+                    libc::recv(
+                        capture.as_raw_fd(),
+                        early.as_mut_ptr().cast(),
+                        early.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                } > 0
+                {}
                 // SAFETY: the fd was just made and is owned by nothing else.
                 let capture = unsafe { Socket::from_raw_fd(capture.into_raw_fd()) };
                 capture.set_recv_buffer_size(0).unwrap();
