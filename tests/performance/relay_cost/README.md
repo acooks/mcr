@@ -88,10 +88,9 @@ A full run takes about 17 minutes.
 
 ## Results
 
-[PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md) uses `2026-12-22-capacity` and the delays of `2026-12-22-send-path`. [PERFORMANCE_HISTORY.md](../../../developer_docs/PERFORMANCE_HISTORY.md) discusses the others:
+[PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md) uses `2026-12-22-send-path`, and the rate without loss from `2026-12-18-ring`. [PERFORMANCE_HISTORY.md](../../../developer_docs/PERFORMANCE_HISTORY.md) discusses the others:
 
 - `results/2026-12-18/`: io_uring compared with recvmmsg. This run came before the drop counts and the delay step.
 - `results/2026-12-18-ring/`: recvmmsg compared with the receive ring.
 - `results/2026-12-18-experiments/`: the experiments that chose the receive ring (see its README).
 - `results/2026-12-22-send-path/`: the send paths. `micro.txt` is the output of `send_micro.sh`.
-- `results/2026-12-22-capacity/`: the highest rate with no loss.
