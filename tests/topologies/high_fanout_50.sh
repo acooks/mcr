@@ -24,7 +24,10 @@ source "$SCRIPT_DIR/common.sh"
 # Test parameters
 PACKET_SIZE=1400
 PACKET_COUNT=10000
-SEND_RATE=10000      # 10k pps input → 500k pps output
+# 2k pps input → 100k pps output. A shared CI machine sustained between 290k and
+# 500k. The test is for the copies, so it stays well below that, and nearly every
+# packet must arrive.
+SEND_RATE=2000
 FANOUT=50
 
 # --- Check for root ---
@@ -120,12 +123,11 @@ log_section 'Validating Results'
 
 VALIDATION_PASSED=0
 
-# Validate matched packets (expect ~60% on CI runners due to resource constraints)
-validate_stat /tmp/mcr_fanout.log 'STATS:Ingress' 'matched' $((PACKET_COUNT * 60 / 100)) 'MCR ingress matched' || VALIDATION_PASSED=1
+# Validate matched packets
+validate_stat /tmp/mcr_fanout.log 'STATS:Ingress' 'matched' $((PACKET_COUNT * 99 / 100)) 'MCR ingress matched' || VALIDATION_PASSED=1
 
 # Validate TX count (should be FANOUT × matched, proportionally scaled)
-# Using 60% of expected total to match ingress threshold
-validate_stat /tmp/mcr_fanout.log 'STATS:Egress' 'sent' $((PACKET_COUNT * FANOUT * 60 / 100)) 'MCR egress TX (${FANOUT}x amplification)' || VALIDATION_PASSED=1
+validate_stat /tmp/mcr_fanout.log 'STATS:Egress' 'sent' $((PACKET_COUNT * FANOUT * 99 / 100)) 'MCR egress TX (${FANOUT}x amplification)' || VALIDATION_PASSED=1
 
 # Validate no oversize drops
 validate_stat_max /tmp/mcr_fanout.log 'STATS:Ingress' 'oversize' 0 'Oversize drop count' || VALIDATION_PASSED=1

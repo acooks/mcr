@@ -156,7 +156,7 @@ Each percentage is a minimum.
 | `baseline_test` | Chain, 2 relays | Options below | Each relay matches 80% of the packets (70% above 100k pps, 60% with `CI=true`). Relay 1 sends within 5% of what it matches. |
 | `chain_3hop` | Chain, 3 relays | 500k packets at 250k pps (`CI=true`: 50k at 50k pps) | Relay 1 matches and sends 25% of the packets. Relay 2 matches and sends 20%. Relay 3 matches 20%. |
 | `tree_fanout` | Fan-out 1:3 | 500k packets at 300k pps (`CI=true`: 50k at 50k pps) | Relay 1 matches 10% and sends 3 times its matched count, within 10%. Each leaf matches 8%. |
-| `high_fanout_50` | Single relay, 50 outputs on `lo` | 10k packets at 10k pps | Matched is 60% of 10k. Sent is 60% of 500k. No oversize drops. |
+| `high_fanout_50` | Single relay, 50 outputs on `lo` | 10k packets at 2k pps | Matched is 99% of 10k. Sent is 99% of 500k. No oversize drops. |
 | `tree_converge` | Single relay, 3 generators (10.0.0.11 to .13), 3 rules | 30k packets at 30k pps from each | The total matched is 80% of 90k. The script does not check each rule. |
 | `multi_worker` | Single relay, `--num-workers 2` | 100k packets at 100k pps | The sum of matched over the workers is 90% of 100k. One worker or more ran. The script only logs the `PACKET_FANOUT` state. |
 | `edge_cases` | Single relay | Four runs, a new `mcrd` for each | 90% matched for 64-byte and 1472-byte packets (10k at 10k pps) and for 46-byte packets (5k at 5k pps). 80% of 100k 1400-byte packets at 150k pps, with no oversize drops. |
