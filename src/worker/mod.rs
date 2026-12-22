@@ -109,6 +109,7 @@ fn drop_privileges(uid: Uid, gid: Gid, caps_to_keep: Option<&HashSet<Capability>
     if let Some(caps) = caps_to_keep {
         // PR_SET_KEEPCAPS preserves Permitted capabilities across setuid().
         // Without this, setuid(non-root) clears all capability sets.
+        // SAFETY: PR_SET_KEEPCAPS takes a number, no pointer.
         unsafe {
             if libc::prctl(libc::PR_SET_KEEPCAPS, 1) != 0 {
                 return Err(anyhow::anyhow!("Failed to set PR_SET_KEEPCAPS"));
@@ -132,6 +133,7 @@ fn drop_privileges(uid: Uid, gid: Gid, caps_to_keep: Option<&HashSet<Capability>
         }
 
         // Clear keepcaps flag (no longer needed)
+        // SAFETY: PR_SET_KEEPCAPS takes a number, no pointer.
         unsafe {
             libc::prctl(libc::PR_SET_KEEPCAPS, 0);
         }
@@ -272,6 +274,9 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     logger.debug(Facility::DataPlane, "Privileges dropped");
 
     // Get FD 3 from supervisor and set it to non-blocking before wrapping in tokio UnixStream
+    // SAFETY: the supervisor starts this process with its socket as descriptor 3
+    // (see `pre_exec` in worker_manager.rs). Nothing else here uses that number, so
+    // `std_sock` is the only owner.
     let supervisor_sock = unsafe {
         let std_sock = std::os::unix::net::UnixStream::from_raw_fd(3);
         std_sock.set_nonblocking(true)?;
@@ -283,7 +288,10 @@ pub async fn run_data_plane<T: WorkerLifecycle>(
     let af_packet_fd = recv_fd(&supervisor_sock).await?;
 
     // Convert raw FDs to OwnedFd for channel sets
+    // SAFETY: `recv_fd` returns a descriptor that this process just received and
+    // that nothing else owns.
     let ingress_cmd_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(ingress_cmd_fd) };
+    // SAFETY: as above.
     let af_packet_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(af_packet_fd) };
 
     // Create channel sets (no more mpsc or tokio bridge!)
@@ -368,9 +376,14 @@ mod tests {
         // glibc sends a UID or group change to each thread of the process
         // and aborts if one thread cannot make it. The test harness has
         // other threads, so the steps run in a child with one thread.
+        // SAFETY: the child does more than POSIX allows after a fork of a process
+        // with threads: it allocates. glibc allows that. A lock that another
+        // thread held at the fork can stop the child, but not corrupt memory.
         match unsafe { fork() }.unwrap() {
             ForkResult::Child => {
                 let ok = std::panic::catch_unwind(drop_privileges_as_the_unit_user).is_ok();
+                // SAFETY: `_exit` takes no pointer. It ends the child without the exit
+                // handlers of the test harness.
                 unsafe { libc::_exit(if ok { 0 } else { 1 }) };
             }
             ForkResult::Parent { child } => {
@@ -389,6 +402,7 @@ mod tests {
         for cap in caps::all().difference(&unit_capabilities("CapabilityBoundingSet")) {
             caps::drop(None, CapSet::Bounding, *cap).unwrap();
         }
+        // SAFETY: PR_SET_KEEPCAPS takes a number, no pointer.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 1) }, 0);
         let gid = Gid::from_raw(UNIT_USER);
         setresgid(gid, gid, gid).unwrap();
@@ -400,6 +414,7 @@ mod tests {
         for cap in &unit {
             caps::raise(None, CapSet::Ambient, *cap).unwrap();
         }
+        // SAFETY: PR_SET_KEEPCAPS takes a number, no pointer.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 0) }, 0);
 
         let keep: HashSet<Capability> = WORKER_CAPABILITIES.into_iter().collect();

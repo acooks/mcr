@@ -33,9 +33,12 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
+    // SAFETY: all-zero bytes are a valid `ifreq`.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     let name_bytes = interface_name.as_bytes();
     let copy_len = name_bytes.len().min(libc::IFNAMSIZ - 1);
+    // SAFETY: `copy_len` is at most IFNAMSIZ - 1, so the copy fits in `ifr_name`
+    // and leaves its last byte zero. The two do not overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(
             name_bytes.as_ptr(),
@@ -44,6 +47,8 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
         );
     }
     // ioctl request type differs by libc (c_ulong on glibc, c_int on bionic); `as _` fits both.
+    // SAFETY: `ifr` is a valid `ifreq` that outlives the call, and SIOCGIFMTU
+    // writes only in it.
     let ret = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFMTU as _, &mut ifr) };
     if ret < 0 {
         return Err(anyhow::anyhow!(
@@ -52,6 +57,8 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: SIOCGIFMTU succeeded, so the kernel set `ifru_mtu`. Any bytes are
+    // a valid `c_int`.
     let mtu = unsafe { ifr.ifr_ifru.ifru_mtu };
     Ok(mtu.clamp(0, u16::MAX as libc::c_int) as u16)
 }
