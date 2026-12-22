@@ -182,6 +182,19 @@ sudo ip netns exec "$NS_NAME" "$CONTROL_CLIENT_BINARY" --socket-path "$SUPERVISO
     --input-group "$INPUT_GROUP" \
     --input-port "$INPUT_PORT" \
     --outputs "$OUTPUT_GROUP:$OUTPUT_PORT:$OUTPUT_INTERFACE"
+
+# `add` returns before the new worker for the interface captures. The
+# supervisor sends a ping to a new worker only after the worker has confirmed
+# its first rules, so the pong comes when the worker is ready. (This does not
+# hold for a rule that is added to a worker that runs already.)
+WAIT_START_TIME=$(date +%s)
+until sudo ip netns exec "$NS_NAME" "$CONTROL_CLIENT_BINARY" --socket-path "$SUPERVISOR_SOCKET" ping; do
+    if [ "$(($(date +%s) - WAIT_START_TIME))" -gt 10 ]; then
+        echo "❌ FAILURE: Timed out waiting for the worker to answer."
+        exit 1
+    fi
+    sleep 0.1
+done
 echo ""
 
 # --- Send Initial Burst ---

@@ -93,7 +93,7 @@ A pull request must pass both jobs before the merge.
 | Job | Checks |
 | --- | ------ |
 | `test` | `just test` |
-| `lint` | `cargo fmt --all -- --check`, `rumdl check`, Clippy with `-D warnings`, `cargo audit`, `cargo outdated` |
+| `lint` | `cargo fmt --all -- --check`, `rumdl check`, Clippy with `-D warnings`, `cargo audit`, a check that `licenses.html` is current, `cargo outdated` |
 
 A failure of `cargo outdated` does not fail the `lint` job.
 

@@ -44,8 +44,13 @@ jobs:
           target/
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+    # Pinned: a new version can add rules, and then CI and a local run differ.
+    # The same version is in developer_docs/DEVELOPER_GUIDE.md.
     - name: Install rumdl
-      run: command -v rumdl >/dev/null || cargo install rumdl
+      run: |
+        rm -f ~/.cargo/bin/rumdl  # an older one from the cache comes first in PATH
+        pipx install --force rumdl==0.4.3
+        rumdl --version
 
     # The #[ignore] unit tests need a network namespace, and two of them
     # need root in the initial user namespace (SO_RCVBUFFORCE and the
@@ -57,6 +62,9 @@ jobs:
         TEST_BINARY=$(cargo test --lib --no-run --message-format=json 2>/dev/null | jq -r 'select(.target.kind[0] == "lib" and .executable != null) | .executable')
         test -n "$TEST_BINARY"
         sudo unshare --net sh -c 'ip link set lo up && exec "$0" --ignored --test-threads=1' "$TEST_BINARY"
+
+    - name: Run property tests of the packet parser
+      run: cargo test --test proptests
 
     - name: Install socat (for topology tests)
       run: sudo apt-get update && sudo apt-get install -y socat
@@ -98,8 +106,13 @@ jobs:
           target/
         key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
 
+    # Pinned: a new version can add rules, and then CI and a local run differ.
+    # The same version is in developer_docs/DEVELOPER_GUIDE.md.
     - name: Install rumdl
-      run: command -v rumdl >/dev/null || cargo install rumdl
+      run: |
+        rm -f ~/.cargo/bin/rumdl  # an older one from the cache comes first in PATH
+        pipx install --force rumdl==0.4.3
+        rumdl --version
 
     - name: Check formatting
       run: cargo fmt --all -- --check
@@ -108,7 +121,7 @@ jobs:
       run: rumdl check --config .markdownlint.json
 
     - name: Run Clippy linter
-      run: cargo clippy --all-targets -- -D warnings
+      run: cargo clippy --all-targets --features testing -- -D warnings
 
     - name: Check unsafe code count
       run: ./scripts/check_unsafe.sh
@@ -118,6 +131,15 @@ jobs:
 
     - name: Run security audit
       run: cargo audit
+
+    - name: Install cargo-about
+      run: cargo about --version 2>/dev/null | grep -qF 0.8.4 || cargo install cargo-about --version 0.8.4 --locked --force
+
+    # If this fails: cargo about generate about.hbs > licenses.html
+    - name: Check that licenses.html is current
+      run: |
+        cargo about generate about.hbs > /tmp/licenses.html
+        diff licenses.html /tmp/licenses.html
 
     - name: Install cargo-outdated
       run: command -v cargo-outdated >/dev/null || cargo install cargo-outdated --locked

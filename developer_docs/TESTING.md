@@ -15,7 +15,7 @@ The file `justfile` is the source of each recipe. Run `just --list` to see the r
 | ---- | -------- | ------- | ---- | -- |
 | Unit tests | `#[cfg(test)]` modules in `src/` | `just test-unit` | No | Yes |
 | Ignored unit tests | `#[ignore]` tests in `src/` | [Section 3](#3-unit-tests) | Yes, or a namespace | Yes |
-| Property tests | `tests/proptests/packet_parser.rs` | `cargo test --test proptests` | No | No |
+| Property tests | `tests/proptests/packet_parser.rs` | `cargo test --test proptests` | No | Yes |
 | Integration tests | `tests/integration.rs`, `tests/integration/` | `just test-integration` | Yes | Yes |
 | Topology tests | `tests/topologies/*.sh` | `just test-topologies` | Yes | Yes |
 | Baseline throughput test | `tests/topologies/baseline_test.sh` | `just test-performance` | Yes | Yes |
@@ -63,7 +63,7 @@ unshare --map-auto --map-root-user "$TEST_BINARY" --ignored worker_drops_privile
 cargo test --test proptests
 ```
 
-The `proptest` crate makes many random inputs for the packet parser. No recipe and no CI job runs these tests.
+The `proptest` crate makes many random inputs for the packet parser. The CI `test` job runs these tests. No recipe runs them.
 
 ## 5. Integration tests
 
@@ -134,7 +134,7 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 | Workflow and job | Trigger | Runs |
 | ---------------- | ------- | ---- |
 | `rust.yml`, `test` | Push and pull request to `main` | The ignored unit tests as root in a new network namespace, then `just test`, then uploads the coverage to Codecov |
-| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets -- -D warnings`, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
+| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets --features testing -- -D warnings`, a check that `licenses.html` is current, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
 | `nightly.yml`, `topology-tests` | 02:00 UTC each day | Nine scripts, one job each (see below) |
