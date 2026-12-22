@@ -45,7 +45,7 @@ If the shell does not find `cargo`, add the `source` line to the startup file of
 | Tool | Used by | Install |
 | ---- | ------- | ------- |
 | `just` | all recipes | `cargo install just` |
-| `rumdl` | `just lint-docs`, `just check`, the pre-commit hook | `cargo install rumdl` |
+| `rumdl` | `just lint-docs`, `just check`, the pre-commit hook | `cargo install rumdl --version 0.4.3 --locked` (the version that CI uses) |
 | `cargo-llvm-cov` | `just test`, `just coverage`, `just coverage-quick` | `cargo install cargo-llvm-cov` and `rustup component add llvm-tools-preview` |
 | `socat` | some topology tests | the package of your distribution |
 | `bc` | `just unsafe-check` | the package of your distribution |
