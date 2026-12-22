@@ -61,7 +61,7 @@ has no row.
 | `filtered` | `packets_filtered` | Packets that are not UDP or ESP, or that have a header MCR cannot parse. |
 | `rx_err` | `recv_errors` | Reads from the capture socket that failed. |
 | `tx_err` | `send_errors` | Copies that failed for a reason other than a full egress socket. This includes an egress socket that the worker cannot set up. |
-| `oversize` | `oversize_dropped` | Frames longer than a receive buffer (2048 bytes). MCR drops them. |
+| `oversize` | `oversize_dropped` | Frames too long for a receive slot (longer than 1972 bytes). MCR drops them. |
 | `default_dropped` | `rules_default_dropped` | Packets that matched a rule with no outputs. They also count in `matched`. |
 
 The capture socket has a kernel filter. The filter passes only IPv4 frames
@@ -186,7 +186,7 @@ Read the `[STATS]` and `[STATS:DROP]` lines together.
 | `egress_full` increases, `capture` does not | The worker keeps up with its input. One output is slower than the traffic sent to it. |
 | `tx_err` increases | Sends fail. The log has `Send error: errno=N` lines. |
 | `fragments` increases | The input has datagrams larger than the MTU of the input link. |
-| `oversize` increases | The input has frames longer than 2048 bytes. |
+| `oversize` increases | The input has frames longer than 1972 bytes. |
 
 In normal operation `rx_err`, `tx_err`, `capture` and `egress_full` do not
 increase. [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) gives the causes and the

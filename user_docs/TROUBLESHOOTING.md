@@ -177,7 +177,7 @@ datagrams that an ESP rule matches.
 
 ### `oversize` increases
 
-**Cause:** Frames are longer than a receive buffer (2048 bytes). This can
+**Cause:** Frames are too long for a receive slot (longer than 1972 bytes). This can
 occur on an input link with an MTU above 1500. MCR drops these frames.
 
 **Fix:** Make the sender use packets that fit in an MTU of 1500.
@@ -226,6 +226,10 @@ the queue of the capture socket is full.
 **Fix:**
 
 - Use fewer outputs for each packet.
+- For Republish outputs, add a multicast route on each output interface, for
+  example `ip route add 239.0.0.0/8 dev eth1`. Each copy then costs less CPU
+  time. See
+  [Get the Best Rate](../developer_docs/PERFORMANCE.md#get-the-best-rate).
 - Use more workers on the interface. `--num-workers` sets the number for the
   interfaces in the configuration file. A `pinning` entry sets the number for
   one interface. An interface from `mcrctl add` gets one worker. Workers on

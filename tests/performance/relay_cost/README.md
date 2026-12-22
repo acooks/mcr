@@ -19,6 +19,7 @@ The header of `run.sh` gives the arguments and all variables. These options are 
 | `INSNS=1` | Instructions and cycles for each input packet, user and kernel, from hardware counters. These change much less with host load than CPU time. Ignored with `COUNTS` or `MALLOC`: perf counts one set at a time. |
 | `COUNTS=1` | System calls, io_uring poll arms and context switches for each input packet, from perf. Tracing adds cost to each system call, so do not compare CPU time between counted and uncounted trials. |
 | `MALLOC=1` | Also counts `malloc` calls with a uprobe. Sets `COUNTS`. |
+| `MROUTE=1` | Adds a route for the output groups on the output device, so that the kernel keeps the route object of each send. |
 | `RULE=forward` or `encap` | `mcrd` only: the Forward or encap egress instead of Republish. |
 | `PROF=<file>` | Also records a call graph. `PROF_EVENT` selects the event. |
 | `DROPS=1` | `mcrd` only: stats every 500 ms. Prints `capture=` (kernel drops at the capture socket) and `egress_full=` from the last worker report. |
@@ -64,8 +65,22 @@ At the end it runs `tests/topologies/baseline_test.sh` from each commit.
 The header gives the rates, fan-outs and trial counts. A full run takes about 75 minutes.
 `compare_summary.py` writes the summary to `<outdir>/summary.txt`.
 
+## Comparing the send paths
+
+```sh
+./send_path.sh <old mcrd> <new mcrd> <outdir>    # calls sudo for each trial
+```
+
+[send_path.sh](send_path.sh) measures two builds with Republish, Republish with a multicast route, and Forward.
+A full run takes about 17 minutes.
+
+[send_micro.sh](send_micro.sh) measures one send with no relay ([send_micro.c](send_micro.c)): each socket type and system call, with and without a multicast route. It takes about one minute.
+
+## Results
+
 Results, discussed in [developer_docs/PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md):
 
 - `results/2026-12-18/`: io_uring compared with recvmmsg. This run came before the drop counts and the delay step.
 - `results/2026-12-18-ring/`: recvmmsg compared with the receive ring.
 - `results/2026-12-18-experiments/`: the experiments that chose the receive ring (see its README).
+- `results/2026-12-22-send-path/`: the send paths. `micro.txt` is the output of `send_micro.sh`.

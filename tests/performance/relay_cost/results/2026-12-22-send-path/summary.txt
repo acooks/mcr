@@ -1,0 +1,84 @@
+
+Instructions per input packet, user + kernel (median)
+fan arrival   rate        old        new      route    fwd-old    fwd-new      naive  pollrelay
+  1 burst     50k       7272       7334       7062       5655       5426       7663       8008
+  1 burst     sat       7433       7438       7131       5728       5519       7845       7707
+  1 even      50k      13396      13369      13014      11481      11288      11793      14294
+  8 burst     50k      51018      50592      47620      35521      33324      48720      48935
+  8 burst     sat      52826      52549      47463      35395      33204      50427      50072
+  8 even      50k      57090      57029      54173      42042      39819      53669      56007
+
+Of which kernel (median)
+fan arrival   rate        old        new      route    fwd-old    fwd-new      naive  pollrelay
+  1 burst     50k       6368       6415       6147       4215       4265       7552       7910
+  1 burst     sat       6515       6529       6209       4286       4346       7734       7625
+  1 even      50k      12307      12286      11932       9878       9959      11682      14045
+  8 burst     50k      47624      47567      44595      28447      28439      48294      48521
+  8 burst     sat      49433      49525      44440      28322      28320      50001      49669
+  8 even      50k      53505      53812      50952      34773      34739      53243      55438
+
+Cycles per input packet, user + kernel (median)
+fan arrival   rate        old        new      route    fwd-old    fwd-new      naive  pollrelay
+  1 burst     50k       4274       4012       3790       3406       3809       4547       5764
+  1 burst     sat       3895       3843       3564       3294       3237       4174       3984
+  1 even      50k       8388       8318       7784       7213       7184       7855       9414
+  8 burst     50k      22413      23375      19328      15584      15425      21259      22020
+  8 burst     sat      23896      22742      19287      15592      15247      22753      22247
+  8 even      50k      27710      27482      24589      21201      19970      25119      27086
+
+CPU ns per input packet (median; moves with host load)
+fan arrival   rate        old        new      route    fwd-old    fwd-new      naive  pollrelay
+  1 burst     50k        500        500        500        500        500        750       1000
+  1 burst     sat        700        700        700        650        650        750        700
+  1 even      50k       2500       2500       2250       2250       2250       2250       2750
+  8 burst     50k       4000       4250       3500       2750       2500       3750       4000
+  8 burst     sat       3933       3865       3429       2845       2746       3973       3907
+  8 even      50k       6000       6000       5500       4750       4750       5500       6000
+
+% of copies delivered (median; moves with host load)
+fan arrival   rate        old        new      route    fwd-old    fwd-new      naive  pollrelay
+  1 burst     50k     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%
+  1 burst     sat     100.0%      99.9%     100.0%     100.0%     100.0%     100.0%     100.0%
+  1 even      50k     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%
+  8 burst     50k     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%
+  8 burst     sat      15.5%      16.0%      18.9%      22.8%      23.7%      17.9%      18.0%
+  8 even      50k     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%     100.0%
+
+% of copies delivered, counted on the output device (median)
+fan arrival   rate        old        new      route    fwd-new  pollrelay
+  1 burst     sat     100.0%     100.0%     100.0%     100.0%     100.0%
+  3 burst     sat      44.3%      44.1%      52.0%      68.0%      41.6%
+  8 burst     sat      15.4%      15.8%      18.2%      23.4%      16.5%
+
+Capture drops counted by mcrd, % of packets sent (median)
+fan arrival   rate        old        new      route    fwd-new  pollrelay
+  1 burst     sat      0.00%      0.00%      0.00%      0.00%          -
+  3 burst     sat     55.72%     55.88%     48.00%     31.96%          -
+  8 burst     sat     84.57%     84.22%     81.82%     76.65%          -
+
+Rate the generator achieved, packets/s (median)
+fan arrival   rate        old        new      route    fwd-new  pollrelay
+  1 burst     sat    1264341    1244256    1213319    1159732    1349553
+  3 burst     sat    1392831    1397328    1386473    1348480    1423450
+  8 burst     sat    1515332    1513226    1537790    1520830    1489945
+
+Delay through the relay, median, microseconds (median of trials)
+fan arrival   rate        old        new      route    fwd-new
+  1 burst     50k        1.8        1.8        1.7        1.7
+  1 even      10k        2.3        2.3        2.3        2.2
+  8 burst     50k      139.7      139.4      122.5      100.8
+  8 even      10k        6.7        6.7        6.3        5.5
+
+Delay, 90th percentile, microseconds (median of trials)
+fan arrival   rate        old        new      route    fwd-new
+  1 burst     50k        2.9        2.9        2.8        2.8
+  1 even      10k        2.6        2.6        2.6        2.5
+  8 burst     50k      240.0      240.3      208.0      167.8
+  8 even      10k        7.1        7.0        6.7        5.9
+
+Delay, 99th percentile, microseconds (median of trials; host noise)
+fan arrival   rate        old        new      route    fwd-new
+  1 burst     50k        5.9        6.2        6.1        6.1
+  1 even      10k        4.6        6.3        4.4        3.5
+  8 burst     50k      290.8      295.8      229.7      188.1
+  8 even      10k       11.6       11.2       11.3       10.4

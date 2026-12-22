@@ -20,7 +20,8 @@
 #      calls in the relay with a uprobe; implies COUNTS), RULE=forward|encap (mcrd only: the
 #      Forward or encap egress instead of Republish), PROF=<file> (also record a call
 #      graph of the relay; PROF_EVENT=instructions:u samples that event instead
-#      of cycles), INSNS=1, RELAY_CPU / GEN_CPU (default 5 / 7).
+#      of cycles), MROUTE=1 (a route for the output groups on the output
+#      device, so the kernel caches the route of each send), INSNS=1, RELAY_CPU / GEN_CPU (default 5 / 7).
 set -e
 RELAY=$1 RATE=$2 COUNT=$3
 FAN=${RELAY_FANOUT:-1} RCPU=${RELAY_CPU:-5} GCPU=${GEN_CPU:-7}
@@ -32,6 +33,7 @@ ip link add g0 type veth peer name m0
 ip addr add 10.88.0.1/24 dev g0; ip addr add 10.88.0.2/24 dev m0
 ip link set g0 up; ip link set m0 up
 ip link add bench0 type dummy; ip addr add 10.77.0.1/24 dev bench0; ip link set bench0 up
+[ -n "$MROUTE" ] && ip route add 239.9.9.0/24 dev bench0
 T=$(mktemp -d /tmp/relay-cost.XXXXXX); chmod 755 "$T"
 cleanup() { [ -n "$PERF" ] && kill -INT "$PERF" 2>/dev/null; [ -n "$R" ] && kill "$R" 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
