@@ -62,41 +62,38 @@ impl MsdpConnectionReader {
         // Append to read buffer
         self.read_buffer.extend_from_slice(&buf[..n]);
 
-        // Parse complete messages
-        let mut messages = Vec::new();
-        while self.read_buffer.len() >= MsdpHeader::SIZE {
-            // Parse header
-            let header = match MsdpHeader::parse(&self.read_buffer) {
-                Some(h) => h,
-                None => break,
-            };
-
-            // Check if we have the complete message
-            let msg_len = header.length as usize;
-            if msg_len > MAX_MESSAGE_SIZE {
-                // Message too large - protocol error
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("message too large: {} bytes", msg_len),
-                ));
-            }
-
-            if self.read_buffer.len() < msg_len {
-                // Incomplete message, wait for more data
-                break;
-            }
-
-            // Extract the complete message
-            let msg_type = header.msg_type;
-            let payload = self.read_buffer[MsdpHeader::SIZE..msg_len].to_vec();
-            messages.push((msg_type, payload));
-
-            // Remove processed message from buffer
-            self.read_buffer.drain(..msg_len);
-        }
-
-        Ok(messages)
+        take_messages(&mut self.read_buffer)
     }
+}
+
+/// Remove the complete messages from the front of `buffer`, and return the
+/// type and payload of each. An incomplete message stays in the buffer. The
+/// bytes are from a remote peer. An error means that the stream has no valid
+/// framing from there on, so the caller must close the connection.
+fn take_messages(buffer: &mut Vec<u8>) -> io::Result<Vec<(u8, Vec<u8>)>> {
+    let mut messages = Vec::new();
+    while let Some(header) = MsdpHeader::parse(buffer) {
+        let msg_len = header.length as usize;
+        // The length includes the header (RFC 3618 §12.1).
+        if msg_len < MsdpHeader::SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("message length {} is less than the header", msg_len),
+            ));
+        }
+        if msg_len > MAX_MESSAGE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("message too large: {} bytes", msg_len),
+            ));
+        }
+        if buffer.len() < msg_len {
+            break;
+        }
+        messages.push((header.msg_type, buffer[MsdpHeader::SIZE..msg_len].to_vec()));
+        buffer.drain(..msg_len);
+    }
+    Ok(messages)
 }
 
 /// Write half of an MSDP connection (used by runner for sending)
@@ -857,5 +854,56 @@ mod tests {
         // Too short
         let data = [0x01, 0x00];
         assert!(MsdpHeader::parse(&data).is_none());
+    }
+
+    /// RFC 3618 §12.1: the length includes the 3-byte type and length fields,
+    /// so a smaller value is not valid.
+    #[test]
+    fn a_length_smaller_than_the_header_is_an_error() {
+        for len in 0..3u8 {
+            let mut buffer = vec![4, 0, len, 0, 0];
+            assert_eq!(
+                take_messages(&mut buffer).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// Messages come out as they went in, wherever the stream is cut.
+        #[test]
+        fn messages_survive_any_split(
+            sent in proptest::collection::vec(
+                (proptest::prelude::any::<u8>(), proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64)), 0..8),
+            cut in 1..40usize,
+        ) {
+            let mut stream = Vec::new();
+            for (t, payload) in &sent {
+                stream.push(*t);
+                stream.extend_from_slice(&((payload.len() + 3) as u16).to_be_bytes());
+                stream.extend_from_slice(payload);
+            }
+            let (mut buffer, mut got) = (Vec::new(), Vec::new());
+            for part in stream.chunks(cut) {
+                buffer.extend_from_slice(part);
+                got.extend(take_messages(&mut buffer).unwrap());
+            }
+            proptest::prop_assert_eq!(got, sent);
+            proptest::prop_assert!(buffer.is_empty());
+        }
+
+        #[test]
+        fn no_stream_makes_the_framing_panic(
+            // Small lengths, so that many inputs hold complete messages.
+            parts in proptest::collection::vec((0..8u8, 0..20u16, proptest::collection::vec(proptest::prelude::any::<u8>(), 0..20)), 0..8),
+        ) {
+            let mut buffer = Vec::new();
+            for (t, len, bytes) in &parts {
+                buffer.push(*t);
+                buffer.extend_from_slice(&len.to_be_bytes());
+                buffer.extend_from_slice(bytes);
+            }
+            let _ = take_messages(&mut buffer);
+        }
     }
 }
