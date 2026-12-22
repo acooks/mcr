@@ -63,7 +63,7 @@ unshare --map-auto --map-root-user "$TEST_BINARY" --ignored worker_drops_privile
 cargo test --test proptests
 ```
 
-The `proptest` crate makes many random inputs for the packet parser. The CI `test` job runs these tests. No recipe runs them.
+The `proptest` crate makes many random inputs for the packet parser, the MSDP SA parser and ESP reassembly. More property tests, for the IGMP and PIM parsers, are in the unit tests. `PROPTEST_CASES` sets the number of inputs. The nightly job `parser-properties` uses 100000. The CI `test` job runs the tests of this section with 256 inputs. No recipe runs them.
 
 ## 5. Integration tests
 
@@ -137,10 +137,12 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 | `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets --features testing -- -D warnings`, a check that `licenses.html` is current, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
+| `nightly.yml`, `parser-properties` | 02:00 UTC each day | The property tests with 100000 inputs each |
 | `nightly.yml`, `topology-tests` | 02:00 UTC each day | Nine scripts, one job each (see below) |
 | `nightly.yml`, `baseline-analysis` | After `topology-tests` | Collects the metrics. Fails if a topology test failed. |
 | `nightly.yml`, `integration-stress` | 02:00 UTC each day | The `integration` test binary |
 | `nightly.yml`, `sustained-performance` | 02:00 UTC each day | `baseline_test.sh --rate 50000 --packets 3000000` |
+| `package.yml`, `rpm` | Pull request that changes the packaging, and 02:30 UTC each day | `packaging/rpm/build.sh` in Fedora, then `packaging/rpm/test_install.sh` in a container with systemd |
 
 The `topology-tests` job runs `baseline_test.sh --rate 50000 --packets 50000` and these scripts:
 `chain_3hop`, `tree_fanout`, `high_fanout_50`, `tree_converge`, `multi_worker`, `fault_tolerance`, `edge_cases`, `dynamic_rules`.

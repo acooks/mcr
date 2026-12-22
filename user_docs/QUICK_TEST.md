@@ -66,7 +66,7 @@ For each instance, the script prints the two final lines that the worker logs wh
 | `egr_sent`, `sent` | Copies sent |
 | `filtered` | Frames that are not IPv4 UDP or ESP, or that do not parse |
 | `no_match` | Valid packets that matched no rule |
-| `oversize` | Frames longer than 2048 bytes. The worker drops them. |
+| `oversize` | Frames longer than 1972 bytes. The worker drops them. |
 | `default_dropped` | Packets that matched a rule with no outputs |
 | `ttl_dropped` | Packets dropped in Forward mode because the TTL reached 0 |
 | `submitted`, `ch_recv` | Always equal to `sent` |

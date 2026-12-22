@@ -12,6 +12,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  parser-properties:
+    name: Parser Property Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PROPTEST_CASES: 100000  # The default, which each pull request uses, is 256.
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Run the property tests with many cases
+      run: |
+        cargo test --test proptests
+        cargo test --lib -- parser_panic parsers_panic framing_panic any_split
+
   topology-tests:
     name: Topology Tests
     runs-on: ubuntu-latest
