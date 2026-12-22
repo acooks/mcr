@@ -69,7 +69,7 @@ The reasons for the rejection do not apply to the current data plane:
 
 - **Buffer lifetime:** Sends are synchronous. The worker gives a slot back when it has sent the copies of its frame.
 - **Polling model:** The same single-shot io_uring poll tells when the ring has frames. There is no second polling model.
-- **Cost:** The ring removes the receive copy and the `recvmmsg` call. [PERFORMANCE.md](../PERFORMANCE.md) gives the measured effect.
+- **Cost:** The ring removes the receive copy and the `recvmmsg` call. [PERFORMANCE_HISTORY.md](../PERFORMANCE_HISTORY.md) gives the measured effect.
 
 TPACKET_V3 was measured and is not used.
 It gives the worker blocks of frames when a block is full, or after a timeout of at least 1 ms.

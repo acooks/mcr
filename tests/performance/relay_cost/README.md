@@ -65,6 +65,16 @@ At the end it runs `tests/topologies/baseline_test.sh` from each commit.
 The header gives the rates, fan-outs and trial counts. A full run takes about 75 minutes.
 `compare_summary.py` writes the summary to `<outdir>/summary.txt`.
 
+## The highest rate with no loss
+
+```sh
+./capacity.sh <mcrd> <outfile>          # calls sudo for each setup
+./capacity_summary.py <outfile>
+```
+
+[capacity.py](capacity.py) finds the highest rate that one worker relays with no loss, for one setup.
+[capacity.sh](capacity.sh) runs it for UDP and ESP, two packet sizes, three fan-outs and three egress setups. A full run takes about 30 minutes.
+
 ## Comparing the send paths
 
 ```sh
@@ -78,9 +88,10 @@ A full run takes about 17 minutes.
 
 ## Results
 
-Results, discussed in [developer_docs/PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md):
+[PERFORMANCE.md](../../../developer_docs/PERFORMANCE.md) uses `2026-12-22-capacity` and the delays of `2026-12-22-send-path`. [PERFORMANCE_HISTORY.md](../../../developer_docs/PERFORMANCE_HISTORY.md) discusses the others:
 
 - `results/2026-12-18/`: io_uring compared with recvmmsg. This run came before the drop counts and the delay step.
 - `results/2026-12-18-ring/`: recvmmsg compared with the receive ring.
 - `results/2026-12-18-experiments/`: the experiments that chose the receive ring (see its README).
 - `results/2026-12-22-send-path/`: the send paths. `micro.txt` is the output of `send_micro.sh`.
+- `results/2026-12-22-capacity/`: the highest rate with no loss.

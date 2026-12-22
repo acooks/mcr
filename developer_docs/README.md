@@ -12,7 +12,8 @@ This directory holds the documents for developers of MCR. The documents for oper
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md): how the code works.
 - [WORKERS_AND_CPUS.md](./WORKERS_AND_CPUS.md): workers, fanout groups, CPUs, and RSS and RPS setup.
-- [PERFORMANCE.md](./PERFORMANCE.md): measured cost, throughput and delay, with the method and raw data.
+- [PERFORMANCE.md](./PERFORMANCE.md): the packet rate and delay of one worker, and how to get the best rate.
+- [PERFORMANCE_HISTORY.md](./PERFORMANCE_HISTORY.md): the measurements that chose the data plane design.
 - [decisions/](./decisions/): decision records.
 - [UNSAFE_CODE_POLICY.md](./UNSAFE_CODE_POLICY.md): rules for `unsafe` code, and where it is.
 - [design/LOGGING_DESIGN.md](../design/LOGGING_DESIGN.md): the logging system.

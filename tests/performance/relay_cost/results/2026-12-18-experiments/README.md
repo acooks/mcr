@@ -2,7 +2,7 @@
 
 These files come from a prototype build of `mcrd` that is not in the repository.
 The prototype read each variant from an environment variable. Each line names its variant in `label=`.
-The results are discussed in [PERFORMANCE.md](../../../../../developer_docs/PERFORMANCE.md#experiments-2026-12-18).
+The results are discussed in [PERFORMANCE_HISTORY.md](../../../../../developer_docs/PERFORMANCE_HISTORY.md#experiments-2026-12-18).
 
 | Label | Variant |
 | --- | --- |
