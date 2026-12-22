@@ -3542,6 +3542,10 @@ mod tests {
 
     /// Give `dp` a decap listener for `port` on lo, as the supervisor does
     /// before a rule that names the port.
+    ///
+    /// Use a port below 32768 that no other test uses. Linux gives the ports
+    /// from there to any program that asks for a free one, so a fixed port in
+    /// that range is sometimes in use.
     pub(super) fn give_decap_listener(dp: &mut UnifiedDataPlane, port: u16) {
         let (fd, _) = socket_helpers::open_decap_listener("lo", port).unwrap();
         dp.cmd_fds.push_back(fd);
@@ -3625,15 +3629,15 @@ mod tests {
     #[test]
     fn a_replaced_decap_listener_is_no_longer_polled() {
         let (mut dp, _sup) = create_test_data_plane();
-        give_decap_listener(&mut dp, 47311);
-        dp.add_rule(create_decap_rule("dec-1", 47311)).unwrap();
+        give_decap_listener(&mut dp, 27311);
+        dp.add_rule(create_decap_rule("dec-1", 27311)).unwrap();
         dp.arm_polls();
         dp.ring.submit().unwrap(); // the main loop submits in the same pass
         assert!(dp.decap_poll_armed);
         let old = DECAP_POLL_BASE + u64::from(dp.decap_generation);
 
-        give_decap_listener(&mut dp, 47312);
-        dp.sync_rules(vec![create_decap_rule("dec-2", 47312)])
+        give_decap_listener(&mut dp, 27312);
+        dp.sync_rules(vec![create_decap_rule("dec-2", 27312)])
             .unwrap();
         assert!(!dp.decap_poll_armed, "the old poll is not the new one's");
         let mut ended = None;
@@ -3734,7 +3738,7 @@ mod tests {
     /// completions.
     #[test]
     fn a_flooded_capture_socket_does_not_hold_off_commands_or_decap() {
-        const PORT: u16 = 47313;
+        const PORT: u16 = 27313;
         let stats = run_worker(|tx, sup| {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let target = tx.peer_addr().unwrap();
@@ -3929,8 +3933,8 @@ mod tests {
     fn decap_refork_keeps_the_inner_tos_byte() {
         let (mut dp, _sup) = create_test_data_plane();
         dp.l2_header_len = 0; // layerless ingress (ARPHRD_NONE)
-        give_decap_listener(&mut dp, 45997);
-        dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
+        give_decap_listener(&mut dp, 25997);
+        dp.add_rule(create_decap_rule("dec-refork", 25997)).unwrap();
         let mut relay = create_esp_rule("relay-1", "239.0.0.42");
         relay.input_source = Some("10.0.0.1".parse().unwrap());
         dp.add_rule(relay).unwrap();

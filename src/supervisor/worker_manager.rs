@@ -1249,16 +1249,16 @@ mod tests {
     fn decap_listeners_are_one_per_interface_and_port() {
         let mut mgr = create_test_manager();
         let mut rules = vec![
-            decap_rule("a", "lo", 47321),
-            decap_rule("b", "lo", 47321),
-            decap_rule("c", "lo", 47322),
-            decap_rule("other-if", "mcr-no-such0", 47323),
+            decap_rule("a", "lo", 27321),
+            decap_rule("b", "lo", 27321),
+            decap_rule("c", "lo", 27322),
+            decap_rule("other-if", "mcr-no-such0", 27323),
         ];
         rules[1].input_source = Some("10.0.0.1".parse().unwrap());
 
         let first = mgr.decap_listeners_for("lo", &rules);
         let ports: Vec<u16> = first.iter().map(|(p, _)| *p).collect();
-        assert_eq!(ports, vec![47321, 47322]);
+        assert_eq!(ports, vec![27321, 27322]);
         for (port, fd) in &first {
             assert_eq!(local_port(fd), *port, "bound to the rule's port");
         }
@@ -1268,18 +1268,18 @@ mod tests {
                 .fd
                 .as_raw_fd()
         };
-        let before = held(&mgr, 47321);
+        let before = held(&mgr, 27321);
 
         // A second worker of the interface gets copies of the same sockets.
         let second = mgr.decap_listeners_for("lo", &rules);
         assert_eq!(second.len(), 2);
-        assert_eq!(held(&mgr, 47321), before, "not opened again");
+        assert_eq!(held(&mgr, 27321), before, "not opened again");
 
-        rules.retain(|r| r.input_port != 47322);
+        rules.retain(|r| r.input_port != 27322);
         mgr.prune_decap_listeners(&rules);
         assert_eq!(
             mgr.decap_listeners.keys().collect::<Vec<_>>(),
-            vec![&("lo".to_string(), 47321)]
+            vec![&("lo".to_string(), 27321)]
         );
         mgr.prune_decap_listeners(&[]);
         assert!(mgr.decap_listeners.is_empty());
@@ -1290,7 +1290,7 @@ mod tests {
     #[test]
     fn a_decap_listener_that_does_not_bind_is_left_out() {
         let mut mgr = create_test_manager();
-        let rules = [decap_rule("x", "mcr-no-such0", 47324)];
+        let rules = [decap_rule("x", "mcr-no-such0", 27324)];
         assert!(mgr.decap_listeners_for("mcr-no-such0", &rules).is_empty());
         assert!(mgr.decap_listeners.is_empty());
     }
