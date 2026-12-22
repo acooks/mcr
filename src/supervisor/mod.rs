@@ -300,6 +300,95 @@ async fn activate_rule(
     }
 }
 
+/// Send each worker its part of the full rule set, after `config load` changed
+/// it. Returns the reply for the client: `loaded` once every worker has its
+/// rules. The rules of an interface that does not exist are named in the
+/// reply. As `activate_rule`, this must not run in the main loop.
+async fn activate_rule_set(
+    loaded: crate::Response,
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
+    worker_manager: &Mutex<WorkerManager>,
+) -> crate::Response {
+    use crate::Response;
+
+    let Response::Success(loaded) = loaded else {
+        return loaded;
+    };
+    let deadline = tokio::time::Instant::now() + WORKER_REPLY_TIMEOUT;
+    loop {
+        let rules = full_rule_set(master_rules, protocol_coordinator);
+        let (present, absent): (Vec<&str>, Vec<&str>) = rules
+            .iter()
+            .map(|r| r.input_interface.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .partition(|name| socket_helpers::get_interface_index(name).is_ok());
+
+        let mut problem = None;
+        // Each worker, also one whose interface has no rule now: it must stop
+        // the rules that it has.
+        let streams = {
+            let mut manager = worker_manager.lock().unwrap();
+            manager.prune_decap_listeners(&rules);
+            let workers = manager.get_worker_info();
+            for name in &present {
+                let mut of_interface = workers
+                    .iter()
+                    .filter(|w| w.interface.as_deref() == Some(*name))
+                    .peekable();
+                if of_interface.peek().is_none()
+                    || of_interface.any(|w| w.status != crate::WorkerStatus::Running)
+                {
+                    problem = Some(anyhow::anyhow!("not every worker of {} runs", name));
+                }
+            }
+            manager.get_all_dp_cmd_streams_with_interface()
+        };
+        let mut asked = tokio::task::JoinSet::new();
+        for (interface, stream) in streams {
+            if absent.contains(&interface.as_str()) {
+                continue;
+            }
+            let own: Vec<ForwardingRule> = rules
+                .iter()
+                .filter(|r| r.input_interface == interface)
+                .cloned()
+                .collect();
+            let listeners = decap_listeners(worker_manager, &interface, &own);
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            asked.spawn(async move {
+                sync_worker(&stream, listeners, own, left)
+                    .await
+                    .map_err(|e| e.context(format!("a worker of {interface}")))
+            });
+        }
+        while let Some(answer) = asked.join_next().await {
+            if let Err(e) = answer.map_err(anyhow::Error::from).and_then(|r| r) {
+                problem = Some(e);
+            }
+        }
+
+        let Some(problem) = problem else {
+            return Response::Success(if absent.is_empty() {
+                loaded
+            } else {
+                format!(
+                    "{loaded}. Not active, because the interface does not exist: the rules of {}",
+                    absent.join(", ")
+                )
+            });
+        };
+        let retry_at = tokio::time::Instant::now() + Duration::from_millis(50);
+        if problem.is::<WorkerRefused>() || retry_at >= deadline {
+            return Response::Error(format!(
+                "{loaded}. The rules are stored, but not all are active: {problem:#}"
+            ));
+        }
+        tokio::time::sleep_until(retry_at).await;
+    }
+}
+
 /// Protocol coordinator that manages the integration between
 /// protocol state machines and the supervisor's main loop
 pub struct ProtocolCoordinator {
@@ -1829,7 +1918,21 @@ async fn handle_client(
             for interface in interfaces {
                 ensure_interface_workers(interface, false, &worker_manager, &logger).await;
             }
-            spawn_sync_all_workers(rules, &worker_manager, &logger);
+            // In a task, as for a new rule.
+            tokio::spawn(async move {
+                let reply = activate_rule_set(
+                    final_response,
+                    &master_rules,
+                    &protocol_coordinator,
+                    &worker_manager,
+                )
+                .await;
+                if let Ok(bytes) = serde_json::to_vec(&reply) {
+                    // An error means that the client did not wait.
+                    let _ = client_stream.write_all(&bytes).await;
+                }
+            });
+            return Ok(());
         }
         CommandAction::AddMsdpPeer {
             address,

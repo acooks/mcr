@@ -305,6 +305,8 @@ Facility names are case-sensitive.
 
 `config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
 
+`config load` returns when each worker has its rules. If the input interface of a rule does not exist, the rule is stored, and the reply names the interface. If a worker does not confirm its rules within 5 seconds, or refuses them, the command returns an error, and the rules stay stored.
+
 `config save` without `--file` writes to the file that `--config` named. It writes only the rules. Thus the `pinning`, `multicast_ttl`, `pim`, `igmp`, `msdp` and `control_plane` sections of that file are lost.
 
 `mcrctl` reads the file for `check` and `load`. The supervisor writes the file for `save`, so its user must be able to write there. Under the systemd unit, `/etc/mcr` is read-only: use `--file /var/lib/mcr/<name>.json5`.
