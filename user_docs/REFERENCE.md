@@ -306,7 +306,7 @@ Facility names are case-sensitive.
 
 `config save` without `--file` writes to the file that `--config` named. It writes only the rules. Thus the `pinning`, `multicast_ttl`, `pim`, `igmp`, `msdp` and `control_plane` sections of that file are lost.
 
-`mcrctl` reads the file for `check` and `load`. The supervisor writes the file for `save`.
+`mcrctl` reads the file for `check` and `load`. The supervisor writes the file for `save`, so its user must be able to write there. Under the systemd unit, `/etc/mcr` is read-only: use `--file /var/lib/mcr/<name>.json5`.
 
 ### Protocol commands
 

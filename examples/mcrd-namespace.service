@@ -36,18 +36,18 @@ MemoryDenyWriteExecute=yes
 LockPersonality=yes
 
 # Runtime directories
-RuntimeDirectory=mcr
+# systemd deletes the runtime directory when the service stops, so each
+# instance has its own.
+RuntimeDirectory=mcr-%i
 StateDirectory=mcr
 ConfigurationDirectory=mcr
 
 # Start the daemon with namespace-specific config and socket
 # Configuration: /etc/mcr/<namespace>.json5
-# Socket: /run/mcr/mcrd-<namespace>.sock
+# Socket: /run/mcr-<namespace>/mcrd.sock
 ExecStart=/usr/bin/mcrd supervisor \
     --config /etc/mcr/%i.json5 \
-    --control-socket-path /run/mcr/mcrd-%i.sock
-
-ExecReload=/bin/kill -HUP $MAINPID
+    --control-socket-path /run/mcr-%i/mcrd.sock
 
 # Restart policy
 Restart=on-failure

@@ -163,6 +163,13 @@ The service runs this command:
 The configuration file must exist, or the supervisor does not start.
 The example file in step 1 contains no active rules.
 
+On Fedora, you can build and install a package instead of steps 1 to 3. The build needs `rpm-build`, `cargo` and network access:
+
+```bash
+packaging/rpm/build.sh
+sudo dnf install ./target/rpm/mcr-*.x86_64.rpm
+```
+
 1. Install the binaries and a configuration file.
 
    ```bash

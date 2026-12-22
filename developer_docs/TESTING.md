@@ -141,6 +141,7 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 | `nightly.yml`, `baseline-analysis` | After `topology-tests` | Collects the metrics. Fails if a topology test failed. |
 | `nightly.yml`, `integration-stress` | 02:00 UTC each day | The `integration` test binary |
 | `nightly.yml`, `sustained-performance` | 02:00 UTC each day | `baseline_test.sh --rate 50000 --packets 3000000` |
+| `package.yml`, `rpm` | Pull request that changes the packaging, and 02:30 UTC each day | `packaging/rpm/build.sh` in Fedora, then `packaging/rpm/test_install.sh` in a container with systemd |
 
 The `topology-tests` job runs `baseline_test.sh --rate 50000 --packets 50000` and these scripts:
 `chain_3hop`, `tree_fanout`, `high_fanout_50`, `tree_converge`, `multi_worker`, `fault_tolerance`, `edge_cases`, `dynamic_rules`.
