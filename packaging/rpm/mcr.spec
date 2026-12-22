@@ -1,3 +1,7 @@
+# The release profile strips the binaries, so there is no debug information
+# to put in a debuginfo package.
+%global debug_package %{nil}
+
 Name:           mcr
 Version:        0.1.0
 Release:        1%{?dist}
@@ -6,9 +10,13 @@ Summary:        Userspace multicast relay daemon
 License:        Apache-2.0 OR MIT
 URL:            https://github.com/acooks/mcr
 Source0:        %{name}-%{version}.tar.gz
+Source1:        mcrd.sysusers
 
-BuildRequires:  rust >= 1.70
+# The highest rust-version in Cargo.lock. Cargo gets the crates from the
+# network: build.sh does not make an offline source package.
+BuildRequires:  rust >= 1.88
 BuildRequires:  cargo
+BuildRequires:  gcc
 BuildRequires:  systemd-rpm-macros
 
 Requires:       systemd
@@ -23,7 +31,7 @@ or forwards them on other interfaces.
 %autosetup
 
 %build
-cargo build --release
+cargo build --release --locked --bins
 
 %install
 # Binaries
@@ -36,12 +44,12 @@ install -Dm644 packaging/systemd/mcrd.service %{buildroot}%{_unitdir}/mcrd.servi
 install -Dm644 packaging/systemd/mcrd.sysusers %{buildroot}%{_sysusersdir}/mcrd.conf
 install -Dm644 packaging/systemd/mcrd.tmpfiles %{buildroot}%{_tmpfilesdir}/mcrd.conf
 
-# Config directory
-install -dm755 %{buildroot}%{_sysconfdir}/mcr
-install -Dm644 examples/config.json5 %{buildroot}%{_sysconfdir}/mcr/rules.json5.example
+# The service does not start without this file. It has examples in comments
+# and no active rule.
+install -Dm644 examples/config.json5 %{buildroot}%{_sysconfdir}/mcr/rules.json5
 
 %pre
-%sysusers_create_compat packaging/systemd/mcrd.sysusers
+%sysusers_create_compat %{SOURCE1}
 
 %post
 %systemd_post mcrd.service
@@ -62,8 +70,8 @@ install -Dm644 examples/config.json5 %{buildroot}%{_sysconfdir}/mcr/rules.json5.
 %{_sysusersdir}/mcrd.conf
 %{_tmpfilesdir}/mcrd.conf
 %dir %{_sysconfdir}/mcr
-%config(noreplace) %{_sysconfdir}/mcr/rules.json5.example
+%config(noreplace) %{_sysconfdir}/mcr/rules.json5
 
 %changelog
-* Thu Dec 05 2024 MCR Team <mcr@example.com> - 0.1.0-1
+* Tue Dec 22 2026 MCR maintainers <https://github.com/acooks/mcr> - 0.1.0-1
 - Initial package

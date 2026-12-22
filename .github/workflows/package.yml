@@ -1,0 +1,54 @@
+name: Package
+permissions:
+  contents: read
+
+# Build the RPM in Fedora, then install, start, upgrade and remove it under
+# systemd in a container.
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'packaging/**'
+      - 'examples/**'
+      - 'Cargo.*'
+      - '.github/workflows/package.yml'
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  rpm:
+    name: RPM build and install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    # Two releases of the same commit, so that the upgrade has two packages.
+    - name: Build the packages
+      run: |
+        sudo podman run --rm -v "$PWD:/src" registry.fedoraproject.org/fedora:44 bash -ec '
+          dnf -qy install rpm-build cargo rust gcc git systemd-rpm-macros
+          git config --global --add safe.directory "*"
+          cd /src
+          export CARGO_HOME=/tmp/cargo
+          ./packaging/rpm/build.sh
+          RELEASE=2 ./packaging/rpm/build.sh'
+
+    - name: Install, start, upgrade and remove
+      run: |
+        printf '%s\n' 'FROM registry.fedoraproject.org/fedora:44' \
+          'RUN dnf -qy install systemd iproute procps-ng' 'CMD ["/sbin/init"]' |
+          sudo podman build -t mcr-systemd -f - .
+        sudo podman run -d --name host --privileged --systemd=always -v "$PWD:/src:ro" mcr-systemd
+        sudo podman exec host bash -ec '
+          for i in $(seq 50); do systemctl is-system-running 2>/dev/null | grep -qE "running|degraded" && break; sleep 0.2; done
+          cd /src
+          packaging/rpm/test_install.sh target/rpm/mcr-*-1.fc*.x86_64.rpm target/rpm/mcr-*-2.fc*.x86_64.rpm examples/mcrd-namespace.service'
+
+    - name: Keep the package
+      uses: actions/upload-artifact@v4
+      with:
+        name: mcr-rpm
+        path: target/rpm/mcr-*-1.fc*.x86_64.rpm

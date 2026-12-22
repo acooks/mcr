@@ -58,4 +58,4 @@ Open work:
 
 ## Packaging
 
-- **The systemd unit is not tested on a real host.** The checks run in user namespaces and with `setcap`. Check on a host with systemd that the workers start, that `systemctl reload` is refused, and that SIGHUP does not stop `mcrd`.
+- **The systemd unit is tested only in a container.** `packaging/rpm/test_install.sh` installs, starts, upgrades and removes the package under systemd. No one has run it on a real host.

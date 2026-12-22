@@ -1,321 +1,87 @@
-# Network Namespace Deployment Guide
+# Network Namespaces and Containers
 
-This guide documents how to deploy MCR in Linux network namespaces for isolated multicast routing environments.
+MCR runs in a network namespace without changes. Each instance uses only the interfaces of its namespace, and has its own control socket, rules and protocol state.
 
-## Overview
+Give each instance its own configuration file and its own socket path. A network namespace does not isolate the filesystem, so `mcrctl` can connect from the host to an instance in a namespace.
 
-MCR works correctly in network namespaces without modification. Each MCR instance:
+## One systemd service for each namespace
 
-- Operates on interfaces visible within its namespace
-- Uses a namespace-local control socket
-- Maintains independent protocol state (PIM, IGMP, MSDP)
-- Creates multicast routes in the namespace's routing table
+[`examples/mcrd-namespace.service`](../examples/mcrd-namespace.service) is a template unit. The instance name is the name of the namespace.
 
-This enables several deployment patterns:
+1. Install MCR and its user. See [Deployment](./GUIDE.md#deployment).
 
-1. **VRF-like isolation** - Multiple MCR instances on the same host, each handling different network segments
-2. **Container networking** - MCR running inside containers with their own network namespace
-3. **Testing environments** - Isolated test namespaces that don't affect the host
+2. Install the template.
 
-## Control Socket Configuration
+   ```bash
+   sudo cp examples/mcrd-namespace.service /etc/systemd/system/mcrd@.service
+   sudo systemctl daemon-reload
+   ```
 
-Each MCR instance requires a unique control socket path. In namespaced deployments, use the `--control-socket-path` flag or configuration file to specify the socket location.
+3. Create the namespace, and move its interfaces into it. The namespace must exist before the service starts, also after a boot.
 
-### Recommended Socket Paths
+   ```bash
+   sudo ip netns add red
+   sudo ip link set eth1 netns red
+   sudo ip netns exec red ip link set lo up
+   sudo ip netns exec red ip addr add 10.0.1.1/24 dev eth1
+   sudo ip netns exec red ip link set eth1 up
+   ```
 
-For namespaced deployments, include the namespace name in the socket path:
+4. Write the configuration in `/etc/mcr/red.json5`. Its interface names are the names in the namespace.
 
-```bash
-# Instance in namespace "red"
-mcrd supervisor --control-socket-path /run/mcr/mcrd-red.sock --config /etc/mcr/red.json5
+5. Start the instance and examine it.
 
-# Instance in namespace "blue"
-mcrd supervisor --control-socket-path /run/mcr/mcrd-blue.sock --config /etc/mcr/blue.json5
-```
+   ```bash
+   sudo systemctl enable --now mcrd@red
+   sudo mcrctl --socket-path /run/mcr-red/mcrd.sock list-workers
+   ```
 
-Alternatively, place sockets within namespace-specific directories:
+Each instance has the runtime directory `/run/mcr-<namespace>`. Do not use one directory for two instances: systemd deletes it when one of them stops, and the other loses its socket.
 
-```bash
-# Socket visible only within the namespace
-ip netns exec red mcrd supervisor \
-    --control-socket-path /run/netns/red/mcrd.sock \
-    --config /etc/mcr/red.json5
-```
-
-### CLI Access from Host
-
-To control an MCR instance running in a namespace from the host:
+## By hand
 
 ```bash
-# Direct socket access (if socket path is accessible)
-mcrctl --socket /run/mcr/mcrd-red.sock status
-
-# Or enter the namespace first
-ip netns exec red mcrctl status
+sudo ip netns exec red mcrd supervisor \
+    --config /etc/mcr/red.json5 \
+    --control-socket-path /tmp/mcrd-red.sock
 ```
 
-## Multiple-Instance Deployment Patterns
+## Containers
 
-### Pattern 1: Systemd Template Units
-
-Use systemd template units to manage multiple MCR instances:
-
-```ini
-# /etc/systemd/system/mcrd@.service
-[Unit]
-Description=Multicast Relay Daemon (%i)
-Documentation=https://github.com/acooks/mcr
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=mcr
-Group=mcr
-
-# Network namespace execution
-NetworkNamespacePath=/run/netns/%i
-
-# Grant required capabilities
-AmbientCapabilities=CAP_NET_RAW CAP_SETUID CAP_SETGID
-CapabilityBoundingSet=CAP_NET_RAW CAP_SETUID CAP_SETGID
-
-# Hardening (relaxed for namespace access)
-NoNewPrivileges=no
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-MemoryDenyWriteExecute=yes
-LockPersonality=yes
-
-# Runtime directories
-RuntimeDirectory=mcr
-StateDirectory=mcr
-ConfigurationDirectory=mcr
-
-ExecStart=/usr/bin/mcrd supervisor \
-    --config /etc/mcr/%i.json5 \
-    --control-socket-path /run/mcr/mcrd-%i.sock
-
-Restart=on-failure
-RestartSec=5s
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Usage:
-
-```bash
-# Create namespace
-ip netns add red
-ip netns add blue
-
-# Enable and start instances
-systemctl enable --now mcrd@red.service
-systemctl enable --now mcrd@blue.service
-
-# Check status
-systemctl status mcrd@red.service
-mcrctl --socket /run/mcr/mcrd-red.sock status
-```
-
-### Pattern 2: Container Deployments
-
-For Docker or Podman containers:
+No container image or package repository has MCR. Build the package with `packaging/rpm/build.sh`, and copy it into an image:
 
 ```dockerfile
-FROM fedora:latest
-
-RUN dnf install -y mcr && dnf clean all
-
+FROM registry.fedoraproject.org/fedora:44
+COPY mcr.rpm /tmp/
+RUN dnf -y install /tmp/mcr.rpm && rm /tmp/mcr.rpm
 ENTRYPOINT ["/usr/bin/mcrd", "supervisor"]
 CMD ["--config", "/etc/mcr/rules.json5", "--control-socket-path", "/run/mcr/mcrd.sock"]
 ```
 
-Run with host networking or a dedicated network:
-
 ```bash
-# Container with its own network namespace
-docker run -d \
-    --cap-add=NET_RAW \
-    --network=multicast-net \
+podman run -d --name mcr \
+    --cap-add NET_RAW \
+    --security-opt seccomp=unconfined \
+    --security-opt label=disable \
+    --tmpfs /run/mcr \
     -v /etc/mcr/container.json5:/etc/mcr/rules.json5:ro \
-    mcr:latest
-
-# Container joining host namespace (for testing)
-docker run -d \
-    --cap-add=NET_RAW \
-    --network=host \
-    -v /etc/mcr/rules.json5:/etc/mcr/rules.json5:ro \
-    -v /run/mcr:/run/mcr \
-    mcr:latest
+    localhost/mcr
+podman exec mcr mcrctl --socket-path /run/mcr/mcrd.sock list-workers
 ```
 
-### Pattern 3: Manual Namespace Management
+- **`seccomp` and `label`:** the workers need `io_uring`. The default seccomp profile of Podman and the SELinux policy of Fedora refuse it, and then the workers restart again and again. The two options remove these protections from the container. A seccomp profile and an SELinux policy that permit `io_uring` are safer.
+- **`--tmpfs /run/mcr`:** the directory of the socket must exist.
 
-For development or custom orchestration:
+These commands were tested with Podman on Fedora 44, not with Docker.
 
-```bash
-#!/bin/bash
-# setup-mcr-namespace.sh - Create and configure a namespace for MCR
+## Problems
 
-NAMESPACE=$1
-CONFIG=$2
+| Symptom | Cause |
+| :------ | :---- |
+| `Interface not found` | The interface is not in the namespace. Examine `ip netns exec <namespace> ip link`. |
+| `mcrctl` cannot connect | The path is wrong, or your user is not the user of the supervisor or root. |
+| The status of a worker stays `Restarting` in a container | `io_uring` is not permitted. See [Containers](#containers). |
 
-# Create namespace
-ip netns add "$NAMESPACE"
+MCR does not use the multicast routing of the kernel. The sysctl `mc_forwarding` and `ip mroute` have no effect on it.
 
-# Create veth pair connecting namespace to host
-ip link add "veth-${NAMESPACE}" type veth peer name "veth-${NAMESPACE}-ns"
-ip link set "veth-${NAMESPACE}-ns" netns "$NAMESPACE"
-
-# Configure host side
-ip addr add "10.${NAMESPACE_ID}.0.1/24" dev "veth-${NAMESPACE}"
-ip link set "veth-${NAMESPACE}" up
-
-# Configure namespace side
-ip netns exec "$NAMESPACE" ip addr add "10.${NAMESPACE_ID}.0.2/24" dev "veth-${NAMESPACE}-ns"
-ip netns exec "$NAMESPACE" ip link set "veth-${NAMESPACE}-ns" up
-ip netns exec "$NAMESPACE" ip link set lo up
-
-# Enable multicast routing in namespace
-ip netns exec "$NAMESPACE" sysctl -w net.ipv4.conf.all.mc_forwarding=1
-
-# Start MCR in namespace
-ip netns exec "$NAMESPACE" mcrd supervisor \
-    --config "$CONFIG" \
-    --control-socket-path "/run/mcr/mcrd-${NAMESPACE}.sock" &
-```
-
-## Configuration Considerations
-
-### Interface Names
-
-Interface names are namespace-local. Ensure your configuration references interfaces that exist within the namespace:
-
-```json5
-{
-  // Interfaces must exist in the namespace where MCR runs
-  rules: [
-    {
-      name: "namespace-forward",
-      input: { interface: "veth-ns", group: "239.1.1.1", port: 5001 },
-      outputs: [
-        { interface: "eth0", group: "239.1.1.1", port: 5001 }
-      ]
-    }
-  ]
-}
-```
-
-### Control Plane Integration
-
-When using external neighbor injection in namespaced deployments:
-
-```json5
-{
-  control_plane: {
-    rpf_provider: "static",
-    external_neighbors_enabled: true,
-    event_buffer_size: 512
-  }
-}
-```
-
-`rpf_provider` is `"disabled"` or `"static"`. MCR has no external RPF provider, so a socket path is not accepted.
-
-### Event Subscriptions
-
-Event subscribers connecting from outside the namespace must use the full socket path:
-
-```bash
-# From host, subscribe to events from namespace instance
-mcrctl --socket /run/mcr/mcrd-red.sock subscribe --events igmp,pim
-```
-
-## Troubleshooting
-
-### Common Issues
-
-#### 1. Interface not found
-
-```text
-Error: Interface 'eth0' not found
-```
-
-The interface doesn't exist in the namespace. Verify with:
-
-```bash
-ip netns exec <namespace> ip link show
-```
-
-#### 2. Permission denied on control socket
-
-```text
-Error: Permission denied connecting to /run/mcr/mcrd-red.sock
-```
-
-Ensure the socket path is accessible. For cross-namespace access, the socket must be on a shared filesystem.
-
-#### 3. Multicast routing not working
-
-Verify multicast forwarding is enabled in the namespace:
-
-```bash
-ip netns exec <namespace> sysctl net.ipv4.conf.all.mc_forwarding
-# Should return: net.ipv4.conf.all.mc_forwarding = 1
-```
-
-#### 4. Capability issues
-
-Running in a namespace may require additional capabilities:
-
-```bash
-# Check capabilities
-ip netns exec <namespace> capsh --print
-
-# Run with required capabilities
-ip netns exec <namespace> capsh --caps="cap_net_raw+ep" -- -c "mcrd supervisor ..."
-```
-
-### Debugging Namespace Setup
-
-```bash
-# List all namespaces
-ip netns list
-
-# Show interfaces in namespace
-ip netns exec <namespace> ip link show
-
-# Show routing table in namespace
-ip netns exec <namespace> ip route show
-
-# Show multicast routing state
-ip netns exec <namespace> ip mroute show
-
-# Test multicast reception
-ip netns exec <namespace> mcrd listen --interface eth0 --group 239.1.1.1
-```
-
-## Security Considerations
-
-1. **Socket permissions** - Control sockets should have restrictive permissions (0660) with appropriate group ownership
-
-2. **Capability minimization** - Only grant CAP_NET_RAW, CAP_SETUID, CAP_SETGID to MCR processes
-
-3. **Namespace isolation** - Namespaces provide network isolation but not filesystem isolation by default
-
-4. **Cross-namespace access** - Carefully consider which processes can access control sockets across namespace boundaries
-
-## See Also
-
-- [ARCHITECTURE.md](../developer_docs/ARCHITECTURE.md) - MCR architecture overview
-- CONTROL_PLANE_INTEGRATION (removed; see the git history) - External control plane integration
-- [../packaging/systemd/mcrd.service](../packaging/systemd/mcrd.service) - Standard systemd unit
+[Security Model](./SECURITY.md) describes the privileges.
