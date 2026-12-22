@@ -62,41 +62,38 @@ impl MsdpConnectionReader {
         // Append to read buffer
         self.read_buffer.extend_from_slice(&buf[..n]);
 
-        // Parse complete messages
-        let mut messages = Vec::new();
-        while self.read_buffer.len() >= MsdpHeader::SIZE {
-            // Parse header
-            let header = match MsdpHeader::parse(&self.read_buffer) {
-                Some(h) => h,
-                None => break,
-            };
-
-            // Check if we have the complete message
-            let msg_len = header.length as usize;
-            if msg_len > MAX_MESSAGE_SIZE {
-                // Message too large - protocol error
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("message too large: {} bytes", msg_len),
-                ));
-            }
-
-            if self.read_buffer.len() < msg_len {
-                // Incomplete message, wait for more data
-                break;
-            }
-
-            // Extract the complete message
-            let msg_type = header.msg_type;
-            let payload = self.read_buffer[MsdpHeader::SIZE..msg_len].to_vec();
-            messages.push((msg_type, payload));
-
-            // Remove processed message from buffer
-            self.read_buffer.drain(..msg_len);
-        }
-
-        Ok(messages)
+        take_messages(&mut self.read_buffer)
     }
+}
+
+/// Remove the complete messages from the front of `buffer`, and return the
+/// type and payload of each. An incomplete message stays in the buffer. The
+/// bytes are from a remote peer. An error means that the stream has no valid
+/// framing from there on, so the caller must close the connection.
+fn take_messages(buffer: &mut Vec<u8>) -> io::Result<Vec<(u8, Vec<u8>)>> {
+    let mut messages = Vec::new();
+    while let Some(header) = MsdpHeader::parse(buffer) {
+        let msg_len = header.length as usize;
+        // The length includes the header (RFC 3618 §12.1).
+        if msg_len < MsdpHeader::SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("message length {} is less than the header", msg_len),
+            ));
+        }
+        if msg_len > MAX_MESSAGE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("message too large: {} bytes", msg_len),
+            ));
+        }
+        if buffer.len() < msg_len {
+            break;
+        }
+        messages.push((header.msg_type, buffer[MsdpHeader::SIZE..msg_len].to_vec()));
+        buffer.drain(..msg_len);
+    }
+    Ok(messages)
 }
 
 /// Write half of an MSDP connection (used by runner for sending)
@@ -291,6 +288,21 @@ pub struct MsdpTcpRunner {
     writers: HashMap<Ipv4Addr, MsdpConnectionWriter>,
     /// Handles to connection reader tasks
     reader_tasks: HashMap<Ipv4Addr, tokio::task::JoinHandle<()>>,
+    /// Number of the current session of each peer. A reader that ends late
+    /// must not end the session that replaced its own.
+    session_ids: HashMap<Ipv4Addr, u64>,
+    next_session_id: u64,
+    /// How a reader task tells the runner that its session ended
+    ended_tx: mpsc::UnboundedSender<SessionEnd>,
+    ended_rx: mpsc::UnboundedReceiver<SessionEnd>,
+}
+
+/// A reader task has stopped: the peer closed the connection, or sent
+/// something that is not MSDP.
+struct SessionEnd {
+    peer: Ipv4Addr,
+    session_id: u64,
+    reason: String,
 }
 
 impl MsdpTcpRunner {
@@ -301,6 +313,7 @@ impl MsdpTcpRunner {
         cmd_rx: mpsc::Receiver<MsdpTcpCommand>,
         event_tx: mpsc::Sender<ProtocolEvent>,
     ) -> Self {
+        let (ended_tx, ended_rx) = mpsc::unbounded_channel();
         Self {
             local_address,
             configured_peers,
@@ -308,6 +321,10 @@ impl MsdpTcpRunner {
             event_tx,
             writers: HashMap::new(),
             reader_tasks: HashMap::new(),
+            session_ids: HashMap::new(),
+            next_session_id: 0,
+            ended_tx,
+            ended_rx,
         }
     }
 
@@ -321,7 +338,9 @@ impl MsdpTcpRunner {
         loop {
             tokio::select! {
                 // Handle commands from supervisor
-                Some(cmd) = self.cmd_rx.recv() => {
+                cmd = self.cmd_rx.recv() => {
+                    // The supervisor dropped its sender: nothing uses the runner.
+                    let Some(cmd) = cmd else { break };
                     match cmd {
                         MsdpTcpCommand::Shutdown => {
                             // Close all connections and exit
@@ -353,9 +372,10 @@ impl MsdpTcpRunner {
                 Some((stream, addr)) = incoming_rx.recv() => {
                     self.handle_incoming_connection(stream, addr).await;
                 }
-                else => {
-                    // Both channels closed, exit
-                    break;
+                Some(end) = self.ended_rx.recv() => {
+                    if self.session_ids.get(&end.peer) == Some(&end.session_id) {
+                        self.end_session(end.peer, end.reason).await;
+                    }
                 }
             }
         }
@@ -401,37 +421,7 @@ impl MsdpTcpRunner {
 
         match connect_result {
             Ok(stream) => {
-                // Split the connection into reader and writer
-                let (reader, writer) = split_connection(peer, stream, true);
-                self.writers.insert(peer, writer);
-
-                // Spawn reader task - owns the reader half directly, no lock needed
-                let event_tx = self.event_tx.clone();
-                let handle = tokio::spawn(async move {
-                    if let Err(e) = process_reader_messages(reader, event_tx.clone()).await {
-                        // Connection closed or error - send event
-                        let _ = event_tx
-                            .send(ProtocolEvent::Msdp(
-                                super::msdp::MsdpEvent::TcpConnectionClosed {
-                                    peer,
-                                    reason: e.to_string(),
-                                },
-                            ))
-                            .await;
-                    }
-                });
-                self.reader_tasks.insert(peer, handle);
-
-                // Notify state machine
-                let _ = self
-                    .event_tx
-                    .send(ProtocolEvent::Msdp(
-                        super::msdp::MsdpEvent::TcpConnectionEstablished {
-                            peer,
-                            is_active: true,
-                        },
-                    ))
-                    .await;
+                self.start_session(peer, stream, true).await;
             }
             Err(e) => {
                 // Notify state machine of failure
@@ -470,28 +460,27 @@ impl MsdpTcpRunner {
 
         // We are the passive side. A new connection from the peer replaces
         // the old one: the peer opened it again.
-        if let Some(handle) = self.reader_tasks.remove(&peer) {
-            handle.abort();
-        }
-        self.writers.remove(&peer);
+        self.drop_session(peer);
+        self.start_session(peer, stream, false).await;
+    }
 
-        // Accept the connection
-        // Split the connection into reader and writer
-        let (reader, writer) = split_connection(peer, stream, false);
+    async fn start_session(&mut self, peer: Ipv4Addr, stream: TcpStream, is_active: bool) {
+        let (reader, writer) = split_connection(peer, stream, is_active);
+        let session_id = self.next_session_id;
+        self.next_session_id += 1;
+        self.session_ids.insert(peer, session_id);
         self.writers.insert(peer, writer);
 
-        // Spawn reader task - owns the reader half directly, no lock needed
+        // The reader task owns the reader half, so no lock is needed.
         let event_tx = self.event_tx.clone();
+        let ended_tx = self.ended_tx.clone();
         let handle = tokio::spawn(async move {
-            if let Err(e) = process_reader_messages(reader, event_tx.clone()).await {
-                let _ = event_tx
-                    .send(ProtocolEvent::Msdp(
-                        super::msdp::MsdpEvent::TcpConnectionClosed {
-                            peer,
-                            reason: e.to_string(),
-                        },
-                    ))
-                    .await;
+            if let Err(e) = process_reader_messages(reader, event_tx).await {
+                let _ = ended_tx.send(SessionEnd {
+                    peer,
+                    session_id,
+                    reason: e.to_string(),
+                });
             }
         });
         self.reader_tasks.insert(peer, handle);
@@ -500,10 +489,29 @@ impl MsdpTcpRunner {
         let _ = self
             .event_tx
             .send(ProtocolEvent::Msdp(
-                super::msdp::MsdpEvent::TcpConnectionEstablished {
-                    peer,
-                    is_active: false,
-                },
+                super::msdp::MsdpEvent::TcpConnectionEstablished { peer, is_active },
+            ))
+            .await;
+    }
+
+    /// Drop both halves of the connection to `peer`, which closes it. While
+    /// one half is kept, the peer sees no close and `handle_connect` makes no
+    /// new connection.
+    fn drop_session(&mut self, peer: Ipv4Addr) {
+        self.session_ids.remove(&peer);
+        if let Some(handle) = self.reader_tasks.remove(&peer) {
+            handle.abort();
+        }
+        self.writers.remove(&peer);
+    }
+
+    /// Close the connection to `peer` and tell the state machine.
+    async fn end_session(&mut self, peer: Ipv4Addr, reason: String) {
+        self.drop_session(peer);
+        let _ = self
+            .event_tx
+            .send(ProtocolEvent::Msdp(
+                super::msdp::MsdpEvent::TcpConnectionClosed { peer, reason },
             ))
             .await;
     }
@@ -511,15 +519,7 @@ impl MsdpTcpRunner {
     async fn handle_send_keepalive(&mut self, peer: Ipv4Addr) {
         if let Some(writer) = self.writers.get_mut(&peer) {
             if let Err(e) = writer.send_keepalive().await {
-                // Send failure event
-                let _ = self
-                    .event_tx
-                    .send(ProtocolEvent::Msdp(
-                        super::msdp::MsdpEvent::TcpConnectionClosed {
-                            peer,
-                            reason: format!("keepalive send failed: {}", e),
-                        },
-                    ))
+                self.end_session(peer, format!("keepalive send failed: {}", e))
                     .await;
             }
         }
@@ -533,14 +533,7 @@ impl MsdpTcpRunner {
     ) {
         if let Some(writer) = self.writers.get_mut(&peer) {
             if let Err(e) = writer.send_sa(rp_address, entries).await {
-                let _ = self
-                    .event_tx
-                    .send(ProtocolEvent::Msdp(
-                        super::msdp::MsdpEvent::TcpConnectionClosed {
-                            peer,
-                            reason: format!("SA send failed: {}", e),
-                        },
-                    ))
+                self.end_session(peer, format!("SA send failed: {}", e))
                     .await;
             }
         }
@@ -569,20 +562,7 @@ impl MsdpTcpRunner {
     }
 
     async fn handle_disconnect(&mut self, peer: Ipv4Addr) {
-        if let Some(handle) = self.reader_tasks.remove(&peer) {
-            handle.abort();
-        }
-        self.writers.remove(&peer);
-
-        // Notify state machine
-        let _ = self
-            .event_tx
-            .send(ProtocolEvent::Msdp(
-                super::msdp::MsdpEvent::TcpConnectionClosed {
-                    peer,
-                    reason: "disconnected by request".to_string(),
-                },
-            ))
+        self.end_session(peer, "disconnected by request".to_string())
             .await;
     }
 }
@@ -857,5 +837,161 @@ mod tests {
         // Too short
         let data = [0x01, 0x00];
         assert!(MsdpHeader::parse(&data).is_none());
+    }
+
+    /// The next event that is not a received message.
+    async fn next_state_event(events: &mut mpsc::Receiver<ProtocolEvent>) -> MsdpEvent {
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("no event in 5 s")
+                .unwrap();
+            match event {
+                ProtocolEvent::Msdp(MsdpEvent::MessageReceived { .. }) => {}
+                ProtocolEvent::Msdp(event) => return event,
+                _ => panic!("not an MSDP event"),
+            }
+        }
+    }
+
+    /// A message that is not valid closes the connection: the peer reads the
+    /// end of the stream, and the state machine is told.
+    #[tokio::test]
+    async fn a_bad_message_closes_the_connection_to_the_peer() {
+        let (mut runner, mut events, _cmd_tx) = test_runner("127.0.0.3", &["127.0.0.2"]);
+        let peer: Ipv4Addr = "127.0.0.2".parse().unwrap();
+        let (server, mut client) = loopback_pair().await;
+        runner.start_session(peer, server, false).await;
+        let (_incoming_tx, incoming_rx) = mpsc::channel(1);
+        tokio::spawn(runner.run(incoming_rx));
+
+        client.write_all(&[4, 0, 0]).await.unwrap();
+        assert!(peer_sees_close(&mut client).await);
+        assert!(matches!(
+            next_state_event(&mut events).await,
+            MsdpEvent::TcpConnectionEstablished { .. }
+        ));
+        assert!(matches!(
+            next_state_event(&mut events).await,
+            MsdpEvent::TcpConnectionClosed { peer: p, .. } if p == peer
+        ));
+    }
+
+    /// After the peer closes a connection that this side made, a Connect
+    /// command tries again. Nothing listens at the address, so the attempt
+    /// shows as a failure.
+    #[tokio::test]
+    async fn a_connection_that_the_peer_closed_can_be_made_again() {
+        let (mut runner, mut events, cmd_tx) = test_runner("127.0.0.2", &["127.0.0.3"]);
+        let peer: Ipv4Addr = "127.0.0.3".parse().unwrap();
+        let (server, client) = loopback_pair().await;
+        runner.start_session(peer, server, true).await;
+        let (_incoming_tx, incoming_rx) = mpsc::channel(1);
+        tokio::spawn(runner.run(incoming_rx));
+
+        drop(client);
+        next_state_event(&mut events).await; // established
+        assert!(matches!(
+            next_state_event(&mut events).await,
+            MsdpEvent::TcpConnectionClosed { .. }
+        ));
+        cmd_tx.send(MsdpTcpCommand::Connect { peer }).await.unwrap();
+        assert!(matches!(
+            next_state_event(&mut events).await,
+            MsdpEvent::TcpConnectionFailed { .. } | MsdpEvent::TcpConnectionEstablished { .. }
+        ));
+    }
+
+    /// The end of a connection that was replaced does not close the new one.
+    #[tokio::test]
+    async fn a_late_end_of_an_old_session_keeps_the_new_one() {
+        let (mut runner, mut events, cmd_tx) = test_runner("127.0.0.3", &["127.0.0.2"]);
+        let peer: Ipv4Addr = "127.0.0.2".parse().unwrap();
+        let (old, _old_client) = loopback_pair().await;
+        runner.start_session(peer, old, false).await;
+        let old_id = runner.session_ids[&peer];
+        let (new, mut client) = loopback_pair().await;
+        runner.drop_session(peer);
+        runner.start_session(peer, new, false).await;
+        runner
+            .ended_tx
+            .send(SessionEnd {
+                peer,
+                session_id: old_id,
+                reason: "late".to_string(),
+            })
+            .unwrap();
+        let (_incoming_tx, incoming_rx) = mpsc::channel(1);
+        tokio::spawn(runner.run(incoming_rx));
+        next_state_event(&mut events).await;
+        next_state_event(&mut events).await; // both established
+
+        // Commands and ends come from two channels in any order, so give the
+        // late end time to arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cmd_tx
+            .send(MsdpTcpCommand::SendKeepalive { peer })
+            .await
+            .unwrap();
+        let mut keepalive = [0u8; 3];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut keepalive),
+        )
+        .await
+        .expect("no keepalive in 5 s")
+        .unwrap();
+        assert_eq!(keepalive, [MSDP_KEEPALIVE, 0, 3]);
+    }
+
+    /// RFC 3618 §12.1: the length includes the 3-byte type and length fields,
+    /// so a smaller value is not valid.
+    #[test]
+    fn a_length_smaller_than_the_header_is_an_error() {
+        for len in 0..3u8 {
+            let mut buffer = vec![4, 0, len, 0, 0];
+            assert_eq!(
+                take_messages(&mut buffer).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// Messages come out as they went in, wherever the stream is cut.
+        #[test]
+        fn messages_survive_any_split(
+            sent in proptest::collection::vec(
+                (proptest::prelude::any::<u8>(), proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64)), 0..8),
+            cut in 1..40usize,
+        ) {
+            let mut stream = Vec::new();
+            for (t, payload) in &sent {
+                stream.push(*t);
+                stream.extend_from_slice(&((payload.len() + 3) as u16).to_be_bytes());
+                stream.extend_from_slice(payload);
+            }
+            let (mut buffer, mut got) = (Vec::new(), Vec::new());
+            for part in stream.chunks(cut) {
+                buffer.extend_from_slice(part);
+                got.extend(take_messages(&mut buffer).unwrap());
+            }
+            proptest::prop_assert_eq!(got, sent);
+            proptest::prop_assert!(buffer.is_empty());
+        }
+
+        #[test]
+        fn no_stream_makes_the_framing_panic(
+            // Small lengths, so that many inputs hold complete messages.
+            parts in proptest::collection::vec((0..8u8, 0..20u16, proptest::collection::vec(proptest::prelude::any::<u8>(), 0..20)), 0..8),
+        ) {
+            let mut buffer = Vec::new();
+            for (t, len, bytes) in &parts {
+                buffer.push(*t);
+                buffer.extend_from_slice(&len.to_be_bytes());
+                buffer.extend_from_slice(bytes);
+            }
+            let _ = take_messages(&mut buffer);
+        }
     }
 }
