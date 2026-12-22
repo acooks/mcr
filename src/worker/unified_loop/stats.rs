@@ -592,6 +592,47 @@ mod tests {
         );
     }
 
+    /// No frame reaches the capture socket before its filter is on: with a
+    /// flood of frames that the filter refuses, each new socket is empty.
+    #[test]
+    #[ignore]
+    fn a_new_capture_socket_never_holds_an_unfiltered_frame() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let unfiltered = in_netns(
+            &[
+                "ip link add nf0 type veth peer name nf1",
+                "ip link set nf0 up",
+                "ip link set nf1 up",
+            ],
+            || {
+                let logger = crate::logging::Logger::stderr_json();
+                let sender = Socket::from(witness_tap("nf1"));
+                let mut frame = [0xffu8; 64];
+                frame[12..14].copy_from_slice(&[0x88, 0xb5]);
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            let _ = sender.send(&frame);
+                        }
+                    });
+                    let mut unfiltered = 0;
+                    for _ in 0..100 {
+                        let (capture, _, _) =
+                            socket_helpers::create_af_packet_socket("nf0", None, &logger).unwrap();
+                        // The socket does not block: with no frame, this is an error.
+                        let got = Socket::from(capture).read(&mut [0u8; 2048]);
+                        unfiltered += usize::from(got.is_ok());
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    unfiltered
+                })
+            },
+        );
+        assert_eq!(unfiltered, 0, "sockets of 100 with an unfiltered frame");
+    }
+
     /// Frames the kernel drops from a full capture queue are counted. The
     /// capture socket's buffer is cut to the kernel's minimum, so most of
     /// 200 frames sent into its veth without reading are dropped there.
