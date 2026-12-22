@@ -65,15 +65,20 @@ At the end it runs `tests/topologies/baseline_test.sh` from each commit.
 The header gives the rates, fan-outs and trial counts. A full run takes about 75 minutes.
 `compare_summary.py` writes the summary to `<outdir>/summary.txt`.
 
-## The highest rate with no loss
+## The highest rate with no loss, and delay under load
 
 ```sh
-./capacity.sh <mcrd> <outfile>          # calls sudo for each setup
-./capacity_summary.py <outfile>
+./campaign.py <mcrd> <results file>       # calls sudo for each setup
+./report.py <results file> [plot directory]
 ```
 
-[capacity.py](capacity.py) finds the highest rate that one worker relays with no loss, for one setup.
-[capacity.sh](capacity.sh) runs it for UDP and ESP, two packet sizes, three fan-outs and three egress setups. A full run takes about 30 minutes.
+[capacity.py](capacity.py) measures one setup: the highest rate that one worker relays with no loss, or the delay at given rates.
+It repeats a trial when other programs held up the relay or the generator.
+
+[campaign.py](campaign.py) runs it for UDP and ESP, two packet sizes, three fan-outs and three egress setups, then for the delay at 10% to 90% of the highest rate.
+It measures only while the test CPUs are nearly idle, so it can run on a host that is in use. It needs about 45 minutes of quiet time. Start it again with the same results file to continue a stopped run.
+
+[report.py](report.py) prints the tables, reports the setups whose rounds do not agree, and draws the plots.
 
 ## Comparing the send paths
 
