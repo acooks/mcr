@@ -39,6 +39,9 @@ mod sync_ack; // Every SyncRules reply is read, so the worker's reply socket nev
 #[path = "integration/on_the_wire.rs"]
 mod on_the_wire; // What a neighbour of a running mcrd sees: removal, marking, TTL, 50 outputs, MSDP, PIM (requires root)
 
+#[path = "integration/tunnel.rs"]
+mod tunnel; // A feed through a real WireGuard tunnel between two mcrd (requires root, wg)
+
 #[path = "integration/rule_management.rs"]
 mod rule_management; // 1 test: E2E rule propagation from supervisor to data plane workers
 

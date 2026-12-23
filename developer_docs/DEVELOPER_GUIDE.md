@@ -51,6 +51,7 @@ If the shell does not find `cargo`, add the `source` line to the startup file of
 | `cargo-deny` | `just audit` | `cargo install cargo-deny --locked` |
 | `cargo-llvm-cov` | `just test`, `just coverage`, `just coverage-quick` | `cargo install cargo-llvm-cov` and `rustup component add llvm-tools-preview` |
 | `socat` | some topology tests | the package of your distribution |
+| `wg` | the integration test `tunnel` | the package `wireguard-tools` |
 | `bc` | `just unsafe-check` | the package of your distribution |
 
 The tests that need root also need `sudo` and the `ip` command.
