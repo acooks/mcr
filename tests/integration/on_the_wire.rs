@@ -143,6 +143,58 @@ async fn a_removed_rule_stops_relaying_and_the_other_rule_does_not() -> Result<(
     Ok(())
 }
 
+/// A rule for one sender relays only that sender, also after the rules are
+/// saved to a file and loaded from it. If the file lost the sender, the
+/// rule would relay every sender.
+#[tokio::test]
+async fn a_rule_for_one_sender_is_the_same_after_save_and_load() -> Result<()> {
+    require_root!();
+    let _links = two_links().await?;
+    let mcr = McrInstance::builder()
+        .interface("veth0p")
+        .start_async()
+        .await?;
+    let other = Ipv4Addr::new(10, 0, 0, 9);
+    let (group, copy) = (Ipv4Addr::new(239, 1, 1, 1), Ipv4Addr::new(239, 2, 1, 1));
+    let mut for_sender = rule(
+        "one-sender",
+        group,
+        EgressMode::Republish,
+        vec![output(copy, None)],
+    );
+    for_sender.input_source = Some(SENDER);
+    ControlClient::new(mcr.control_socket())
+        .add_rule(for_sender)
+        .await?;
+
+    let wire = Capture::open("out0")?;
+    let relayed = |payload: &[u8]| -> Result<Vec<Ipv4Addr>> {
+        // The payload names the sender: a Republish copy has another source.
+        for sender in [other, SENDER] {
+            let payload = [&sender.octets(), payload].concat();
+            inject_multicast("veth0", &udp_datagram(sender, group, PORT, &payload))?;
+        }
+        let seen = wire.collect(Duration::from_millis(500));
+        let copies = seen.iter().filter(|ip| ipv4_dst(ip) == copy);
+        Ok(copies
+            .filter_map(|ip| udp_payload(ip).split_at_checked(4))
+            .filter(|(_, rest)| *rest == payload)
+            .map(|(s, _)| Ipv4Addr::new(s[0], s[1], s[2], s[3]))
+            .collect())
+    };
+    wait_until_relayed(&wire, group, copy)?;
+    assert_eq!(relayed(b"before")?, [SENDER], "senders before the save");
+
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("rules.json5");
+    let file = file.to_str().context("path")?;
+    mcr.run_mcrctl(&["config", "save", "--file", file])?;
+    // Replies when the worker has the loaded rules.
+    mcr.run_mcrctl(&["config", "load", "--file", file, "--replace"])?;
+    assert_eq!(relayed(b"after")?, [SENDER], "senders after save and load");
+    Ok(())
+}
+
 /// The marking (DSCP and ECN) of a packet is on its copy, in both modes.
 #[tokio::test]
 async fn a_copy_keeps_the_marking_of_the_packet() -> Result<()> {
