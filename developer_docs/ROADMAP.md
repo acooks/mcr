@@ -7,7 +7,7 @@ For the protocol features that MCR has and does not have, see [Protocol Capabili
 ## Data Plane
 
 - **Jumbo frames.** A receive ring slot is 2048 bytes (`FRAME_SIZE`, `src/worker/rx_ring.rs:27`). The worker drops a longer frame and counts it in `oversize_dropped`. Thus MCR cannot relay jumbo frames.
-- **A crashed worker loses frames for up to 250 ms.** The supervisor keeps each capture socket until it reaps the worker, so that the fanout group stays open. Until the next health tick, the kernel gives a share of the frames to the dead socket.
+- **A crashed worker with many Forward outputs exits slowly.** The kernel closes the Forward sockets one after the other, at about 8 ms each. The supervisor starts the replacement only after the last one, about 0.5 s with 50 outputs. Until then, the kernel gives a share of the frames to the dead capture socket.
 
 ## Protocols
 

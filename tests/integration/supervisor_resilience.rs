@@ -1109,6 +1109,62 @@ async fn test_a_recreated_republish_output_does_not_disturb_the_others() -> Resu
     one_of_three_outputs_recreated(multicast_relay::EgressMode::Republish).await
 }
 
+/// A worker that has run for a while and is then killed is replaced at once:
+/// few packets are lost. When its replacements are killed soon after their
+/// start, the supervisor waits longer each time, so that a worker that
+/// always fails does not take all the CPU.
+#[tokio::test]
+async fn test_a_killed_worker_is_replaced_at_once_but_not_in_a_loop() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    // Longer than STABLE_RUN in worker_manager.rs (10 s)
+    sleep(Duration::from_secs(10)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counter = start_counter("sink", Arc::clone(&stop))?;
+    const SENT: u32 = 1_000;
+    let sender = std::thread::spawn(|| {
+        send_frames("src", Flow::Unicast, 10_000, SENT, Duration::from_millis(1))
+    });
+    sleep(Duration::from_millis(200)).await;
+    kill(Pid::from_raw(pid0 as i32), Signal::SIGKILL)?;
+    sender.join().unwrap()?;
+    sleep(Duration::from_millis(500)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let lost = SENT as usize - counter.join().unwrap().len();
+
+    let mut last = pid0;
+    for _ in 0..3 {
+        let mut next = None;
+        for _ in 0..100 {
+            next = worker_pid(&rig.client(), "in0")
+                .await
+                .filter(|p| *p != last);
+            if next.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        last = next.context("no new worker")?;
+        kill(Pid::from_raw(last as i32), Signal::SIGKILL)?;
+    }
+    sleep(Duration::from_millis(300)).await;
+    let log = std::fs::read_to_string(rig.mcr.log_path())?;
+    let waits: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("failed (status"))
+        .filter_map(|l| l.split("restarting ").nth(1))
+        .collect();
+    println!("[TEST] lost {lost} of {SENT} packets, about 1 each ms; restarts: {waits:?}");
+    // With the wait for the health check and 250 ms of backoff, 250 or more.
+    assert!(lost < 200, "lost {lost} packets while the worker restarted");
+    assert_eq!(
+        waits,
+        ["immediately", "after 250ms", "after 500ms", "after 1000ms"]
+    );
+    Ok(())
+}
+
 /// (D) Admin-down then admin-up of `dev` under 5 s of continuous input: the
 /// ifindex never changes, so no worker may be respawned, and forwarding
 /// resumes once the device is up again.
