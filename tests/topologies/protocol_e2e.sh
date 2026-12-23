@@ -192,7 +192,6 @@ cat > "$CONFIG_DR1" << EOF
         ]
     },
     igmp: {
-        enabled: true,
         querier_interfaces: ["$VETH_S_P"]
     }
 }
@@ -270,7 +269,6 @@ cat > "$CONFIG_DR2" << EOF
         ]
     },
     igmp: {
-        enabled: true,
         querier_interfaces: ["$VETH_R"],
         query_interval: 5,
         query_response_interval: 2

@@ -168,7 +168,6 @@ cat > "$CONFIG_RP" << EOF
         ]
     },
     igmp: {
-        enabled: true,
         querier_interfaces: ["$VETH_S_P"]
     }
 }
@@ -189,7 +188,6 @@ cat > "$CONFIG_LHR" << EOF
         ]
     },
     igmp: {
-        enabled: true,
         querier_interfaces: ["$VETH_H1"],
         query_interval: 5,
         query_response_interval: 2

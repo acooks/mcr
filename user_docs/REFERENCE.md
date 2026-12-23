@@ -380,7 +380,7 @@ The configuration file is JSON5: comments and trailing commas are permitted. The
 }
 ```
 
-All top-level fields are optional. MCR ignores a field name that it does not know.
+All top-level fields are optional. If the file has a field name that MCR does not know, in any section, the file is not valid: the supervisor does not start, and `mcrctl config check` and `mcrctl config load` give an error. The error names the field and the permitted names.
 
 | Field | Default | Description |
 | :---- | :------ | :---------- |

@@ -137,7 +137,6 @@ cat > "$MCR_CONFIG" << 'EOF'
     // IGMP querier on MCR's downstream interface (toward receiver)
     // AF_PACKET receives IGMP reports on veth_out (local side of veth pair)
     igmp: {
-        enabled: true,
         querier_interfaces: ["veth_out"],
         query_interval: 5,
         query_response_interval: 2

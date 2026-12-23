@@ -943,8 +943,9 @@ mod phase2 {
                 interfaces: [{ name: "veth0", dr_priority: 100, hello_period: 5 }]
             },
             igmp: {
-                enabled: true,
-                interfaces: [{ name: "veth0", querier: true, query_interval: 10 }]
+                querier_interfaces: ["veth0"],
+                query_interval: 10,
+                query_response_interval: 5
             }
         }"#;
 
@@ -1137,7 +1138,6 @@ mod phase2 {
         let config_router = r#"{
             rules: [],
             igmp: {
-                enabled: true,
                 querier_interfaces: ["veth_r", "veth_h"],
                 query_interval: 5,
                 query_response_interval: 2
@@ -1327,7 +1327,6 @@ mod phase2 {
         let config_router = r#"{
             rules: [],
             igmp: {
-                enabled: true,
                 querier_interfaces: ["veth_r", "veth_h"],
                 query_interval: 5,
                 query_response_interval: 2
