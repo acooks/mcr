@@ -1,6 +1,6 @@
 # Scenario B: Unreachable Source
 
-**The figures are assumptions.** This is a draft: the needs are not agreed and nothing is measured.
+**The figures are assumptions.** Steps 1 to 6 are measured, and a short form of step 7.
 
 A factory keeps its machines on a network of their own. For security, the office network has no route to it, and the machines have no route to the office. The sensors on the machines send their data to multicast groups. An operator in the office watches it, and a computer there records it.
 
@@ -31,10 +31,49 @@ Machine network                         Office network
 | 6 crash | The MCR worker is killed | The data returns quickly. The counters show the operator that there was a hole. |
 | 7 weeks | MCR runs with this traffic, and step 4 occurs each hour | Memory, open files and delay do not increase. The log does not fill the disk. |
 
-## Questions
+## Agreed for 0.2.0
 
-1. Is a hole in the record permitted in steps 5 and 6, if the operator can see that it occurred? MCR cannot keep packets for later.
-2. How long must step 7 be before a release? The plan has 24 hours. Many rule changes in a short time can find a leak earlier, but cannot replace the long run.
+- **A hole in the record is permitted in steps 5 and 6, if the operator can see that it occurred.** MCR keeps no copy of a packet and cannot send it later.
+- **Step 7 is 24 hours, with the release candidate.** It shows a slow increase, but it does not prove that MCR runs for weeks. A run with many rule changes finds a leak in them earlier.
+
+## Measured
+
+`tests/performance/unreachable_source/measure.py` plays the steps with three network namespaces: machines, MCR and office. None has a route to the next. A program at the office compares each packet with the one sent. `mcrd` of #126 on 2026-12-23, three runs or more for each step, load 11 to 16.
+
+**The scenario is real:** a program on the MCR host that joins the same group on `eth0` gets 0 packets, because the kernel's reverse path check drops them. With the check off (`rp_filter=0`) it gets all of them.
+
+| Step | Result at the office |
+| --- | --- |
+| 1 normal | Nothing lost, changed or received twice. Delay in MCR 0.02 ms (median). With the rules in a file, **a few packets out of order** in 4 of 8 runs. |
+| 2 burst of 1,000 packets | Nothing lost, changed or out of order |
+| 3 alarm after 5 to 30 s of silence | All 12 arrived, in less than 0.4 ms |
+| 4 a rule added or removed 4 times each second | The other streams lost nothing |
+| 5 link of `eth0` down for 5 s | The data returned less than 0.03 s after the link. **The log says nothing about it.** |
+| 5 `eth0` deleted, and made again after 5 s | The data returned **3.7 to 3.9 s** after `eth0` |
+| 5 the same after 20 s | The data returned **13.2 to 13.5 s** after `eth0` |
+| 6 crash | The data returned in 0.04 to 0.07 s; 73 to 95 vibration packets lost. The log has a warning. `mcrctl worker-stats` starts again from 0 and does not say why. |
+| 7, short form: 1,000 rule changes | No more open files. Memory increased by less than 0.2 MB in the first 200 changes, then by 0.1 MB or less. |
+
+### Step 1: packets out of order
+
+An interface that the configuration file names gets one worker for each CPU. The kernel gives a packet to the worker of the CPU that received it. When the sender moves to a different CPU, two workers send packets of one stream at the same time, and a later packet can go first: at most 37 of 40,000. A rule that `mcrctl` adds has one worker, and no packet was out of order.
+
+A network card usually receives all packets of one stream on one CPU, so this is less likely there. That is not measured.
+
+### Step 5: the wait after the interface returns
+
+MCR tries to start the worker again after 0.25 s, 0.5 s, 1 s and so on, up to 16 s. The kernel tells MCR when an interface appears, but MCR uses this only for a worker that never started, not for one that it starts again. So the wait increases with the time that the interface was away, to 16 s.
+
+### Step 7: size of the log
+
+With the usual settings, the log increases by 5 MB a day with one worker, and by 28 MB a day with one worker for each of 20 CPUs (runs of 100 s).
+
+### Run it
+
+```bash
+cargo build --release --bins
+sudo python3 tests/performance/unreachable_source/measure.py target/release
+```
 
 ## Which tests serve it now
 
