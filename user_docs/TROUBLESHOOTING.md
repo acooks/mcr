@@ -193,6 +193,7 @@ occur on an input link with an MTU above 1500. MCR drops these frames.
 | `default_dropped` increases | The rule has no outputs. | Add outputs to the rule. |
 | `ttl_expired_dropped` increases in `mcrctl worker-stats` | A Forward rule with the `decrement` policy drops a packet that arrives with TTL 1. | Increase the TTL at the sender, or use `--ttl-policy preserve` or `reset:N`. |
 | `tx` increases, and receivers are behind a router | Republish sends with TTL 1 by default. | Set `multicast_ttl` in the configuration file, or `ttl` on the output. See [REFERENCE.md](./REFERENCE.md). |
+| `tx` increases, and `tc -s qdisc show` counts `dropped` packets on the output port | The queue of the port is too small for the copies that MCR sends together. | See [Many Outputs on One Port](./OPERATIONAL_GUIDE.md#many-outputs-on-one-port). |
 | `tx` increases, and the output is Republish | The host firewall drops the copies. Forward copies do not go through the firewall. | Examine the output rules of the firewall. |
 
 ### `tx_err` increases

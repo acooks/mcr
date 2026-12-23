@@ -191,3 +191,31 @@ Read the `[STATS]` and `[STATS:DROP]` lines together.
 In normal operation `rx_err`, `tx_err`, `capture` and `egress_full` do not
 increase. [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) gives the causes and the
 fixes.
+
+## Many Outputs on One Port
+
+MCR sends all copies of a packet at almost the same moment. If many outputs
+are VLANs on one network port, the copies wait in the queue that Linux keeps
+for that port (the qdisc). If the queue is full, Linux drops copies.
+
+**Size:** The queue must hold the largest burst. The largest burst is the
+number of packets that arrive together, times the number of outputs. For
+example, a video frame of 107 packets to 50 outputs is 5350 packets.
+
+**Default sizes:** `fq_codel` holds 10240 packets. `pfifo_fast` holds the
+`txqueuelen` of the interface, usually 1000 packets. To see which one the port
+has, use `tc qdisc show dev eth1`.
+
+**Drops:** `tc -s qdisc show dev eth1` shows them as `dropped`.
+
+- For a Forward output, MCR also counts them in `egress_full`.
+- For a Republish or Encap output, the kernel does not tell MCR about them.
+  MCR counts these copies as sent, in `tx`.
+
+**Delay:** A larger queue does not make the port faster. The example above
+takes about 60 ms on a 1 Gbit/s port.
+
+In a test with this example on a virtual port of 1 Gbit/s, each queue with
+1000 packets lost part of each large frame. The defaults of `fq_codel` lost
+nothing, and most small packets did not wait for the large frame. The test did
+not include a physical network card, which has more queues of its own.
