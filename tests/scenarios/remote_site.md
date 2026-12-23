@@ -30,29 +30,29 @@ source --239.20.0.1--> MCR A --10.100.0.2:6000--> wg0 ==internet== wg0 --> MCR B
 
 ## Measured
 
-`tests/performance/remote_site/measure.py` plays the steps with a real WireGuard tunnel between two network namespaces. One run for each step on 2026-12-23, with `mcrd` of #122. The computer was busy (load 23 to 35).
+`tests/performance/remote_site/measure.py` plays the steps with a real WireGuard tunnel between two network namespaces. Two programs on 2026-12-23: `mcrd` of #122, one run for each step, and `mcrd` of #126, three runs. The computer was busy (load 23 to 35 for the first, 17 to 20 for the second). When the runs differ, the table gives the lowest and the highest.
 
-| Step | Result at the branch |
-| --- | --- |
-| 1 normal | **One packet lost each second**, 10 of 3,520 video packets in 10 s. Each one makes a video frame incomplete. |
-| 2 large packets | **No video at all.** All 3,515 packets lost. Speech was complete. |
-| 3 key frame | Nothing lost because of it. Speech arrived up to 52 ms after it was sent, of which 20 ms is the line. |
-| 4 internet fails | The feed returned 0.9 s after the line |
-| 5 tunnel restarts at the main office | The feed returned 0.3 s after the tunnel. The local output of MCR A lost nothing. |
-| 5 tunnel restarts at the branch | 0.35 s with `PersistentKeepalive = 25` at the branch, **12.5 s without it** |
-| 6 crash | The feed returned in less than 0.1 s, at both ends |
+| Step | #122 | #126 |
+| --- | --- | --- |
+| 1 normal | **One packet lost each second**, 10 of 3,520 video packets in 10 s. Each one makes a video frame incomplete. | Nothing lost |
+| 2 large packets | **No video at all.** All 3,515 packets lost. Speech was complete. | Nothing lost |
+| 3 key frame | Nothing lost because of it. Speech arrived up to 52 ms after it was sent, of which 20 ms is the line. | Nothing lost. Speech up to 53 ms. |
+| 4 internet fails | The feed returned 0.9 s after the line | 0.8 to 1.0 s |
+| 5 tunnel restarts at the main office | The feed returned 0.3 s after the tunnel. The local output of MCR A lost nothing. | The same |
+| 5 tunnel restarts at the branch | 0.35 s with `PersistentKeepalive = 25` at the branch, **12.5 s without it** | The same: 0.3 to 0.4 s, and 12.4 to 12.6 s |
+| 6 crash | The feed returned in less than 0.1 s, at both ends | The same |
 
-### Step 1: one packet lost each second
+### Step 1: one packet lost each second, corrected in #123
 
-MCR B reads packets from the interface and has no socket on the port. So Linux at the branch also gets each packet, finds no program for it, and answers "port unreachable", at most one time each second. At the main office, that answer makes the next `send` of MCR A fail with `ECONNREFUSED` (errno 111). MCR A counts the failure in `tx_err` and drops the copy.
+MCR B reads packets from the interface and has no socket on the port. So Linux at the branch also gets each packet, finds no program for it, and answers "port unreachable", at most one time each second. At the main office, that answer makes the next `send` of MCR A fail with `ECONNREFUSED` (errno 111). MCR A counted the failure in `tx_err` and dropped the copy.
 
-The failed `send` also clears the error. In a separate check, 8 of 1,000 packets were not sent. With one more try after this error, all 1,000 were sent.
+The failed `send` also clears the error, so MCR now sends the copy again.
 
 **Not done: a drop rule at ingress.** An `nftables` rule in the `ingress` hook at the branch stops these packets after MCR has its copy. The answers stop, and the kernel does about 5,000 fewer instructions for each packet (6,800, not 11,900). This matters only for high rates on a small system. It is not recommended, because no other program on the computer gets the packets, and nothing tells its user why. MCR cannot know if another program will want them.
 
-### Step 2: no video
+### Step 2: no video, corrected in #125
 
-Linux at the main office splits each packet into two fragments, because 1,428 bytes do not fit in 1,420. MCR B drops fragments of UDP: `fragments=7010`. MCR A counts each copy as sent, and neither end logs a warning.
+Linux at the main office splits each packet into two fragments, because 1,428 bytes do not fit in 1,420. MCR B dropped fragments of UDP: `fragments=7010`. MCR A counted each copy as sent, and neither end logged a warning. MCR now joins the fragments of a packet that has a rule.
 
 ### Step 5: the wait without a keepalive
 
@@ -70,7 +70,9 @@ sudo python3 tests/performance/remote_site/measure.py target/release
 - `tunnel_multicast.sh` makes tunnel interfaces and looks at their flags. It sends no packet.
 - `layerless_capture` receives from a TUN device, which is similar to WireGuard as an input. It sends ESP, not UDP.
 - `supervisor_resilience` deletes inputs and outputs and makes them again, with `veth` interfaces.
-- **No test sends a packet to a WireGuard, GRE or IPIP output.**
+- `tunnel::` in `tests/integration/tunnel.rs` sends a feed through a WireGuard tunnel to a second `mcrd`: packets that fit, packets that are too large, and too large with four workers. It compares each packet that arrives with the one sent.
+- `test_ingress_up_while_its_worker_starts_is_received` has an input that comes up while its worker starts, as in step 5. It uses `veth` interfaces.
+- **No test sends a packet to a GRE or IPIP output.**
 
 ## Not in the scenario
 

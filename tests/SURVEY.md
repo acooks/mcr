@@ -473,9 +473,10 @@ Read from README.md, user_docs/ and ARCHITECTURE.md, compared with the tests. "C
 | `outputs[].source_ip` (interface without IPv4 address) | Partly | The command is parsed and refused with Forward; no test sends with it |
 | Source filter, (S,G) before (*,G) | Covered | rule_lookup.rs, UT |
 | ESP, fragments of ESP, encap, decap | Covered | layerless_capture, decap_paths, supervisor_resilience:959, UT |
-| UDP fragments dropped and counted | Covered | test_basic.rs:261 |
+| UDP fragments joined for a rule (#125), others dropped and counted | Covered | `tunnel::`, test_basic.rs, UT |
 | TUN / layerless input | Covered | layerless_capture.rs |
-| Output on GRE, IPIP or WireGuard | **Not covered** | tunnel_multicast.sh sends no packet |
+| Output on WireGuard | Covered since #123 and #125 | `tunnel::` |
+| Output on GRE or IPIP | **Not covered** | tunnel_multicast.sh sends no packet |
 | DSCP and ECN kept (Republish), DSCP on encap | Covered by UT, one of them on the wire | No integration test or script sets or reads a TOS byte |
 
 ### Control
