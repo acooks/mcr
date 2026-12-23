@@ -61,10 +61,8 @@ pub use stats::UnifiedStats;
 use stats::{add_flow, FlowCounters};
 
 // User data ranges for different operation types
-/// `PACKET_VNET_HDR` from linux/if_packet.h. libc defines it for Linux
+/// `PACKET_STATISTICS` from linux/if_packet.h. libc defines it for Linux
 /// targets but not for Android, whose kernel takes the same value.
-const PACKET_VNET_HDR: libc::c_int = 15;
-/// `PACKET_STATISTICS` from linux/if_packet.h, likewise.
 const PACKET_STATISTICS: libc::c_int = 6;
 
 const SHUTDOWN_USER_DATA: u64 = u64::MAX;
@@ -394,9 +392,6 @@ pub struct UnifiedDataPlane {
     capture_readable: bool,
     // The capture socket's receive ring, or None to read it with recvmmsg.
     rx_ring: Option<super::rx_ring::RxRing>,
-    // Packets queued on the capture socket before its ring was set up; the
-    // ring never sees them, so they are read with recvmmsg first.
-    queued_before_ring: bool,
     decap_poll_armed: bool,
     decap_readable: bool,
     // Bumped whenever the decap listener is replaced or closed.
@@ -654,30 +649,8 @@ impl UnifiedDataPlane {
             ),
         );
 
-        let vnet_hdr = bound_ifindex != 0 && {
-            let on: libc::c_int = 1;
-            // SAFETY: `on` outlives the call and its size is passed.
-            let r = unsafe {
-                libc::setsockopt(
-                    recv_socket.as_raw_fd(),
-                    libc::SOL_PACKET,
-                    PACKET_VNET_HDR,
-                    &on as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if r < 0 {
-                logger.warning(
-                    Facility::DataPlane,
-                    &format!(
-                        "interface {interface_name}: PACKET_VNET_HDR failed ({}); \
-                         frames whose sender offloads the checksum are relayed unfinished",
-                        std::io::Error::last_os_error()
-                    ),
-                );
-            }
-            r == 0
-        };
+        // The supervisor asks for the header before it makes the ring.
+        let vnet_hdr = super::rx_ring::has_vnet_hdr(recv_socket.as_raw_fd());
 
         let ring = IoUring::new(config.queue_depth)?;
         let wait_flags = wait_flags(&ring);
@@ -692,7 +665,6 @@ impl UnifiedDataPlane {
             decap_generation: 0,
             esp_reassembly: Default::default(),
             rx_ring: None,
-            queued_before_ring: false,
             flow_pending: None,
             sock_cache: Vec::with_capacity(SOCK_CACHE_LEN),
             sock_next: 0,
@@ -735,11 +707,10 @@ impl UnifiedDataPlane {
             sent: Vec::new(),
         };
 
-        // Submit initial command read
-        match super::rx_ring::RxRing::new(unified.recv_socket.as_raw_fd()) {
+        // The supervisor made the ring (see `RxRing::create`); map it.
+        match super::rx_ring::RxRing::map(unified.recv_socket.as_raw_fd()) {
             Ok(ring) => {
                 unified.rx_ring = Some(ring);
-                unified.queued_before_ring = true;
                 unified.logger.info(
                     Facility::DataPlane,
                     &format!(
@@ -754,6 +725,7 @@ impl UnifiedDataPlane {
                 &format!("capture: no receive ring ({e}); reading with recvmmsg"),
             ),
         }
+        // Submit initial command read
         unified.submit_command_read()?;
         unified.ring.submit()?;
 
@@ -1416,18 +1388,13 @@ impl UnifiedDataPlane {
 
     /// Read one batch from the capture socket and relay it.
     fn drain_capture(&mut self) -> Result<()> {
-        if self.rx_ring.is_some() && !self.queued_before_ring {
+        if self.rx_ring.is_some() {
             return self.drain_ring();
         }
         let mut batch = std::mem::take(&mut self.recv_batch);
         let handled = match batch.recv(self.recv_socket.as_raw_fd()) {
             Ok(n) => {
                 self.capture_readable = n == RECV_BATCH;
-                if self.queued_before_ring && n < RECV_BATCH {
-                    // The queue is empty: read the ring from now on.
-                    self.queued_before_ring = false;
-                    self.capture_readable = true;
-                }
                 let mut handled = Ok(());
                 for (buf, len, truncated) in batch.datagrams(n) {
                     handled = if truncated {

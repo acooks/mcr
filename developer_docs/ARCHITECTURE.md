@@ -112,14 +112,14 @@ flowchart LR
 ### Capture
 
 - **Capture socket:** The supervisor opens one `AF_PACKET` socket for each worker and binds it to the interface with `ETH_P_ALL`. It passes the socket to the worker (see section 9).
-- **Receive ring:** The worker gives the capture socket a `TPACKET_V2` receive ring of 1024 slots of 2048 bytes (2 MB), and maps it. The kernel writes each frame into a slot and gives the slot to the worker at once. The worker relays the frame in place and gives the slot back after its copies are sent.
+- **Receive ring:** The supervisor gives the capture socket a `TPACKET_V2` receive ring of 1024 slots of 2048 bytes (2 MB), and the worker maps it. The supervisor makes the ring before it binds the socket: the kernel does not start a bound socket whose interface comes up while it makes the ring, and that socket then receives nothing. The kernel writes each frame into a slot and gives the slot to the worker at once. The worker relays the frame in place and gives the slot back after its copies are sent.
 - **Ring full:** When no slot is free, the kernel drops the frame. The worker reads the drops with `PACKET_STATISTICS` and counts them in `capture_dropped`.
 - **Oversize frames:** A slot holds a frame of up to 1972 bytes. The kernel truncates a longer frame, and the worker drops it and counts it in `oversize_dropped`. The worker never relays a truncated frame. Generic Receive Offload (GRO) and Large Receive Offload (LRO) make such long frames.
 - **Why not TPACKET_V3:** A `TPACKET_V3` ring gives frames to the worker in blocks. It holds a frame until its block is full or a timer of at least 1 ms expires.
-- **Without a ring:** The worker reads with one non-blocking `recvmmsg` of up to 64 packets into fixed 2048-byte buffers. It does this for the decap listener and for a capture socket that cannot have a ring. It also reads the frames that were queued before the ring was set up. For these reads, the supervisor requests a 1 MB receive queue.
+- **Without a ring:** The worker reads with one non-blocking `recvmmsg` of up to 64 packets into fixed 2048-byte buffers. It does this for the decap listener and for a capture socket that cannot have a ring. For these reads, the supervisor requests a 1 MB receive queue.
 - **Kernel filter:** A classic BPF filter selects the frames that the kernel gives to the worker (`src/worker/tap_filter.rs`). It accepts only IPv4. It never accepts a frame that the host sent (`PACKET_OUTGOING`), because such a frame would loop. It accepts every multicast destination, so that the worker counts packets for groups without a rule. It accepts a unicast destination only when a rule with outputs names it. For a rule with input group `0.0.0.0`, it accepts the protocol and UDP port of the rule. The worker builds the filter again each time its rules change.
 - **Group membership:** The supervisor does not join the group of a rule on the input interface. The interface must already receive the frames of the group. When an IGMP querier runs on an interface, the supervisor sets `IFF_ALLMULTI` on that interface.
-- **Unfinished checksums:** A local sender with TX checksum offload leaves the L4 checksum for the interface to finish. A veth or tap interface passes such a frame on unfinished. The worker sets `PACKET_VNET_HDR`, so each frame comes after a `virtio_net_hdr`. When that header says so, the worker finishes the checksum before it relays the frame.
+- **Unfinished checksums:** A local sender with TX checksum offload leaves the L4 checksum for the interface to finish. A veth or tap interface passes such a frame on unfinished. The supervisor sets `PACKET_VNET_HDR` on the capture socket, so each frame comes after a `virtio_net_hdr`. When that header says so, the worker finishes the checksum before it relays the frame.
 - **Layerless interfaces:** An interface of type `ARPHRD_NONE` gives frames without an Ethernet header. The worker reads the interface type from the bound capture socket and parses the IP header at offset 0.
 
 ### Rule Lookup
@@ -304,10 +304,10 @@ The supervisor runs with privileges. It needs `CAP_NET_RAW` to open capture sock
 
 A worker starts in this sequence:
 
-1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, binds it, adds it to the fanout group and attaches the first BPF filter.
+1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, attaches the first BPF filter, makes the receive ring, binds the socket and adds it to the fanout group.
 2. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps only `CAP_NET_RAW`, to open Forward and ESP egress sockets. It reduces its Effective set before its Permitted set: when the supervisor does not run as root, the UID change does not clear the Effective set. It drops privileges before it makes its logger, because `capset` changes only the calling thread, and the logger starts a thread.
 3. **The worker receives file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
-4. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them. The supervisor sends the decap listeners on the command socket (see Encapsulation and Decapsulation): a port below 1024 needs `CAP_NET_BIND_SERVICE`, and a receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, which the worker does not keep.
+4. **The worker relays.** It maps the receive ring of the capture socket and opens egress sockets as rules need them. The supervisor sends the decap listeners on the command socket (see Encapsulation and Decapsulation): a port below 1024 needs `CAP_NET_BIND_SERVICE`, and a receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, which the worker does not keep.
 
 The worker parses packets from the network, which are not trusted. A fault in that code gives an attacker the rights of `nobody` with `CAP_NET_RAW`, not root.
 

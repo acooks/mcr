@@ -1273,6 +1273,58 @@ async fn test_ingress_down_then_delete_recovers() -> Result<()> {
     rig.expect_one_respawn(got, pid0).await
 }
 
+/// (Link comes up as a worker starts) A rule is added for an input that is
+/// down, and the input comes up 0 to 45 ms later, while its worker starts.
+/// Whatever the moment, the worker receives. A capture socket that got its
+/// ring after its bind stayed deaf when the link came up in the ~10 ms the
+/// kernel takes to make the ring: the worker ran, relayed nothing and
+/// reported no error.
+#[tokio::test]
+async fn test_ingress_up_while_its_worker_starts_is_received() -> Result<()> {
+    const INPUTS: u32 = 16;
+    const FRAMES: u32 = 20;
+    require_root!();
+    let _ns = NetworkNamespace::enter()?;
+    _ns.enable_loopback().await?;
+    rb_veth("out0", MAC_OUT0, "sink", MAC_SINK)?;
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    let client = ControlClient::new(mcr.control_socket());
+    for i in 0..INPUTS {
+        let input = format!("in{i}");
+        rb_veth(&format!("src{i}"), MAC_SRC, &input, MAC_IN0)?;
+        ip(&["link", "set", &input, "down"])?;
+        let mut rule = forward_rule_on(&input, "out0");
+        rule.rule_id = format!("esp-{input}");
+        let (added, up) = tokio::join!(client.add_rule(rule), async {
+            sleep(Duration::from_millis(3 * u64::from(i))).await;
+            ip(&["link", "set", &input, "up"])
+        });
+        added?;
+        up?;
+    }
+    sleep(Duration::from_secs(1)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counter = start_counter("sink", Arc::clone(&stop))?;
+    for i in 0..INPUTS {
+        let gap = Duration::from_millis(5);
+        send_frames(&format!("src{i}"), Flow::Unicast, 1_000 * i, FRAMES, gap)?;
+    }
+    sleep(Duration::from_secs(1)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = counter.join().unwrap();
+
+    let short: Vec<_> = (0..INPUTS)
+        .map(|i| {
+            let mine = 1_000 * i..1_000 * i + FRAMES;
+            (format!("in{i}"), mine.filter(|n| seen.contains(n)).count())
+        })
+        .filter(|(_, got)| *got < FRAMES as usize)
+        .collect();
+    assert!(short.is_empty(), "(input, relayed of {FRAMES}): {short:?}");
+    Ok(())
+}
+
 /// (D, output by altname) As the output case, with the rule naming out0 by
 /// an altname. if_indextoname returns the primary name only, so a check that
 /// compares it with the rule's name would call every altname-named output
