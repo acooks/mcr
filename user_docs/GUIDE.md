@@ -143,6 +143,24 @@ mcrctl add \
     --outputs 10.100.0.2:6000:wg0
 ```
 
+At the far end, a second MCR can relay the feed to a group again. Its input is its own tunnel address:
+
+```bash
+mcrctl add \
+    --input-interface wg0 \
+    --input-group 10.100.0.2 \
+    --input-port 6000 \
+    --outputs 239.1.1.1:5000:eth0
+```
+
+**Packet size:** Each packet must fit in the tunnel.
+If a packet is too large, the kernel at the near end splits it, and the MCR at the far end drops the parts and counts them in `fragments`.
+The near end counts the packet as sent.
+WireGuard usually has an MTU of 1420, so the sender can put 1392 bytes of data in a UDP packet.
+
+**Tunnel restart:** With WireGuard, set `PersistentKeepalive = 25` for the peer at the far end.
+Without it, a restart of the tunnel at the far end can stop the feed for about 15 seconds, until the near end notices it.
+
 ## Deployment
 
 There are three methods to run the supervisor.

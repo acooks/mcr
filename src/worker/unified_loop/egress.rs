@@ -196,6 +196,23 @@ pub(super) fn send_from(
     }
 }
 
+/// [`send_from`] on a connected socket. An ICMP error that a receiver or a
+/// firewall sent for an earlier packet ("port unreachable") is reported by
+/// the next send, which then sends nothing. Reporting it clears it, so this
+/// packet is sent with a second try. A receiver that captures from its
+/// interface, as `mcrd` does, has no socket on the port, so its kernel
+/// answers like this about one time each second.
+fn send_connected(fd: RawFd, prefix: &[u8], payload: &[u8], tos: u8) -> std::io::Result<usize> {
+    let sent = send_from(fd, prefix, payload, tos);
+    match sent.as_ref().map_err(std::io::Error::raw_os_error) {
+        // Port, administratively prohibited (a firewall), protocol (ESP)
+        Err(Some(libc::ECONNREFUSED | libc::EHOSTUNREACH | libc::ENOPROTOOPT)) => {
+            send_from(fd, prefix, payload, tos)
+        }
+        _ => sent,
+    }
+}
+
 impl UnifiedDataPlane {
     /// Send every target `process_received_packet` left for `frame`.
     pub(super) fn send_targets(&mut self, frame: &[u8]) {
@@ -290,7 +307,7 @@ impl UnifiedDataPlane {
         });
         if let Some((fd, ifindex)) = found {
             let prefix = target.shim.as_ref().map_or(&[][..], |s| &s[..]);
-            let sent = send_from(fd, prefix, payload, target.tos);
+            let sent = send_connected(fd, prefix, payload, target.tos);
             return self.count_send(sent, target.iface, ifindex);
         }
         // The map changes below: cached descriptors may be closed.
@@ -331,7 +348,7 @@ impl UnifiedDataPlane {
                 let fd = socket.as_raw_fd();
                 self.egress_sockets.insert(key, (socket, ifindex));
                 let prefix = target.shim.as_ref().map_or(&[][..], |s| &s[..]);
-                let sent = send_from(fd, prefix, payload, target.tos);
+                let sent = send_connected(fd, prefix, payload, target.tos);
                 self.count_send(sent, target.iface, ifindex)
             }
             Err(e) => {
@@ -482,6 +499,37 @@ mod tests {
         }
         assert_eq!(dp.stats.send_errors, 101);
         assert_eq!(dp.stats.egress_full_dropped, 0);
+    }
+
+    /// No program listens on the port of a unicast output on `lo`, where the
+    /// kernel does not limit its "port unreachable" answers. So each send
+    /// after the first finds the error of the one before. Every copy leaves.
+    #[test]
+    fn a_copy_is_sent_although_the_one_before_was_refused() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let lo = dp.intern(&Arc::from("lo"));
+        let target = ForwardingTarget {
+            payload_offset: 0,
+            payload_len: 4,
+            shim: None,
+            dest_addr: closed,
+            iface: lo,
+            multicast_ttl: 1,
+            source_ip: None,
+            protocol: 17,
+            egress: crate::EgressMode::Republish,
+            ttl_policy: crate::TtlPolicy::Decrement,
+            dst_mac: None,
+            tos: 0,
+        };
+        for _ in 0..10 {
+            dp.send_target(b"feed", &target);
+        }
+        assert_eq!((dp.stats.packets_sent, dp.stats.send_errors), (10, 0));
     }
 
     /// A full send buffer (EAGAIN from a non-blocking send, send(2)) or a

@@ -58,8 +58,8 @@ jobs:
     - name: Run property tests of the packet parser
       run: cargo test --test proptests
 
-    - name: Install socat (for topology tests)
-      run: sudo apt-get update && sudo apt-get install -y socat
+    - name: Install socat and wg (for topology and tunnel tests)
+      run: sudo apt-get update && sudo apt-get install -y socat wireguard-tools
 
     - name: Run all tests with coverage
       run: just test
