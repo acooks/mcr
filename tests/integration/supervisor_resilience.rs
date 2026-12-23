@@ -938,6 +938,18 @@ impl Rig {
         assert_eq!(n, 1, "in0 worker respawned {n} times, want exactly 1");
         Ok(())
     }
+
+    /// Final checks for a re-created output: traffic recovered, and the in0
+    /// worker, which also serves the other outputs, kept running.
+    async fn expect_no_respawn(&self, got: usize, pid0: u32) -> Result<()> {
+        let pid1 = worker_pid(&self.client(), self.input).await;
+        let n = respawns(&self.mcr, self.input);
+        println!("[TEST] after re-create: {got}/50 forwarded; in0 worker {pid0} -> {pid1:?}; respawns={n}");
+        assert!(got >= 49, "after re-create only {got}/50 forwarded");
+        assert_eq!(pid1, Some(pid0), "the in0 worker was replaced");
+        assert_eq!(n, 0, "in0 worker respawned {n} times, want 0");
+        Ok(())
+    }
 }
 
 /// (A) Delete and re-create the capture device, no rule re-add: the worker
@@ -971,8 +983,8 @@ async fn test_ingress_recreate_with_readd_recovers() -> Result<()> {
 }
 
 /// (C, Forward) Delete and re-create a Forward output. The worker's
-/// AF_PACKET send socket is bound to the old ifindex; the first send after
-/// the re-create fails and the in0 worker must be respawned once.
+/// AF_PACKET send socket is bound to the old ifindex; the worker must open a
+/// new one on the new device, and must not restart for it.
 #[tokio::test]
 async fn test_forward_output_recreate_recovers() -> Result<()> {
     require_root!();
@@ -984,7 +996,7 @@ async fn test_forward_output_recreate_recovers() -> Result<()> {
     send_frames("src", Flow::Unicast, 1_500, 10, Duration::from_millis(10))?;
     sleep(RB_SETTLE).await;
     let got = trial("src", "sink", Flow::Unicast, 2_000)?;
-    rig.expect_one_respawn(got, pid0).await
+    rig.expect_no_respawn(got, pid0).await
 }
 
 /// (C, Encap) Delete and re-create an encap output (Republish UDP
@@ -999,7 +1011,102 @@ async fn test_encap_output_recreate_recovers() -> Result<()> {
     send_frames("src", Flow::Group, 1_500, 10, Duration::from_millis(10))?;
     sleep(RB_SETTLE).await;
     let got = trial("src", "sink1", Flow::Group, 2_000)?;
-    rig.expect_one_respawn(got, pid0).await
+    rig.expect_no_respawn(got, pid0).await
+}
+
+/// (C, several outputs) One worker sends to three outputs, a packet each
+/// millisecond or so. The middle one is deleted and made again three times,
+/// the last time with the ifindex it had before. The other two outputs lose
+/// nothing, the output gets the traffic again each time, and the worker is
+/// the same one.
+async fn one_of_three_outputs_recreated(egress: multicast_relay::EgressMode) -> Result<()> {
+    let ns = NetworkNamespace::enter()?;
+    ns.enable_loopback().await?;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    // Fixed ifindexes, so that the last re-create can use an old one.
+    let make = |n: u8, index: u32| -> Result<()> {
+        let (out, sink) = (format!("o{n}"), format!("s{n}"));
+        let index = index.to_string();
+        ip(&[
+            "link", "add", &out, "index", &index, "type", "veth", "peer", "name", &sink,
+        ])?;
+        ip(&["addr", "add", &format!("10.78.{n}.1/24"), "dev", &out])?;
+        ip(&["link", "set", &sink, "up"])?;
+        ip(&["link", "set", &out, "up"])
+    };
+    for n in 0..3u8 {
+        make(n, 100 + u32::from(n))?;
+    }
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    let client = ControlClient::new(mcr.control_socket());
+    let mut rule = forward_rule();
+    rule.input_group = RB_GROUP;
+    rule.egress = egress;
+    rule.outputs = (0..3)
+        .map(|n| OutputDestination {
+            group: RB_GROUP,
+            port: 0,
+            interface: Arc::from(format!("o{n}")),
+            ttl: None,
+            source_ip: None,
+            dst_mac: None,
+        })
+        .collect();
+    client.add_rule(rule).await?;
+    sleep(Duration::from_millis(1000)).await;
+    let pid0 = worker_pid(&client, "in0").await;
+    assert!(pid0.is_some(), "no in0 worker");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others = [
+        start_counter("s0", Arc::clone(&stop))?,
+        start_counter("s2", Arc::clone(&stop))?,
+    ];
+    const SENT: u32 = 5_000;
+    let sender =
+        std::thread::spawn(|| send_frames("src", Flow::Group, 0, SENT, Duration::from_millis(1)));
+    let mut back = Vec::new();
+    for index in [201, 202, 202] {
+        sleep(Duration::from_millis(300)).await;
+        ip(&["link", "del", "o1"])?;
+        sleep(Duration::from_millis(300)).await;
+        make(1, index)?;
+        let seen_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let counter = start_counter("s1", Arc::clone(&seen_stop))?;
+        // The worker looks for a missing output four times a second.
+        sleep(Duration::from_millis(700)).await;
+        seen_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        back.push(counter.join().unwrap().len());
+    }
+    assert!(!sender.is_finished(), "the traffic ended before the faults");
+    sender.join().unwrap()?;
+    sleep(Duration::from_millis(500)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let lost = others.map(|c| SENT as usize - c.join().unwrap().len());
+    let (pid1, n) = (worker_pid(&client, "in0").await, respawns(&mcr, "in0"));
+    println!("[TEST] {egress:?}: other outputs lost {lost:?} of {SENT}; the output got {back:?}; in0 worker {pid0:?} -> {pid1:?}");
+    assert_eq!(lost, [0, 0], "the other outputs lost packets");
+    assert!(
+        back.iter().all(|&got| got > 0),
+        "no traffic after a re-create: {back:?}"
+    );
+    assert_eq!((pid1, n), (pid0, 0), "the in0 worker was replaced");
+    let log = std::fs::read_to_string(mcr.log_path())?;
+    let lines = log.lines().filter(|l| l.contains("'o1'")).count();
+    assert!(lines < 20, "{lines} log lines about the missing output");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_recreated_forward_output_does_not_disturb_the_others() -> Result<()> {
+    require_root!();
+    one_of_three_outputs_recreated(multicast_relay::EgressMode::Forward).await
+}
+
+#[tokio::test]
+async fn test_a_recreated_republish_output_does_not_disturb_the_others() -> Result<()> {
+    require_root!();
+    one_of_three_outputs_recreated(multicast_relay::EgressMode::Republish).await
 }
 
 /// (D) Admin-down then admin-up of `dev` under 5 s of continuous input: the

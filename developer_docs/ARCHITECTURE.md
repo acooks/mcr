@@ -165,7 +165,7 @@ The kernel does not fragment a Forward copy. A frame longer than the output MTU 
 - **Socket lookup:** The worker keeps one egress socket for each output interface, destination, TTL, source and protocol. A packet can select part of this key, so the map uses SipHash with a random key. The worker searches a list of up to 16 entries before the map. This list prevents most SipHash calls.
 - **Flow counters:** The flow counter map also uses SipHash. The worker holds the counts of consecutive packets of one flow aside. It adds them to the map when the flow changes or before a report.
 - **Allocation:** The worker allocates its buffers at start. It allocates nothing to relay a packet, with two exceptions. It reassembles a fragmented ESP datagram into a heap buffer. On an Ethernet interface, it copies a decapsulated packet behind a new Ethernet header. For the table limits of a worker, see the [reference manual](../user_docs/REFERENCE.md).
-- **Interface gone:** A send that finds its output interface deleted makes the worker exit (see section 8).
+- **Interface gone:** A send that finds its output interface deleted makes the worker drop the copies to that output until the interface is back (see section 8). The copies to the other outputs continue.
 
 ### Fragments
 
@@ -285,15 +285,15 @@ stateDiagram-v2
 
 The sockets of a worker are bound to an interface index (ifindex). The capture socket and Forward sockets are bound directly. Republish and Encap sockets are bound through `SO_BINDTODEVICE`. When an interface is deleted and created again with the same name, it gets a new ifindex, and those sockets are dead. Admin-down keeps the ifindex, and the capture socket receives again when the interface comes up.
 
-A worker with dead sockets is stale. It goes through the usual restart path, and its replacement binds to the new interface. These checks find a stale worker:
+A worker with a dead capture socket is stale. It goes through the usual restart path, and its replacement binds to the new interface. A dead egress socket does not restart the worker, because the worker also serves other outputs. These checks find a dead socket:
 
 - **Capture socket:** When the interface goes down, the kernel reports `ENETDOWN` one time on the capture socket. With a ring, the worker reads it from `SO_ERROR` when a poll finds the ring empty. The worker then checks two things. The interface name must still resolve to the bound ifindex. The `sll_ifindex` that `getsockname` returns must also still be the bound ifindex. If a check fails, the worker exits with a non-zero status. If both pass, the worker does the checks again each second until it receives a frame.
-- **Egress socket:** A send that fails with `ENXIO` (Forward) or `ENODEV` (Republish, Encap) makes the worker exit. An admin-down Forward output returns `ENETDOWN`. On `ENETDOWN`, the worker exits only when the ifindex no longer belongs to the output name.
+- **Egress socket:** A send that fails with `ENXIO` (Forward) or `ENODEV` (Republish, Encap) shows that the output is gone. An admin-down Forward output returns `ENETDOWN`. On `ENETDOWN`, the output is gone only when the ifindex no longer belongs to the output name. The worker then closes the sockets of that output and forgets its address, MAC and MTU. It drops the copies to it and counts them in `send_errors`. When a packet for the output arrives, the worker looks for the interface again, at most every 250 ms. It logs one time when the output is gone and one time when it is back.
 - **Supervisor:** The supervisor records the capture ifindex of each worker. A worker is stale when its interface name no longer resolves to that ifindex. The supervisor checks the workers of an interface when a rule for that interface is added. It checks the workers bound to an ifindex on a netlink `RTM_DELLINK` for that ifindex. When the netlink receive queue overruns, it checks every worker. It marks a stale worker as stopping, sends it no more commands, and kills it.
 
 The checks use the ifindex, not the name, because a rule can name an interface by an altname. For the same reason, the worker does not use `if_indextoname`, which returns only the primary name.
 
-The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. The supervisor keeps a copy of each capture socket until it reaps the worker, so the old group closes when the supervisor has reaped all the old workers of the interface. The first replacement then makes a new group. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns. An egress failure restarts the complete worker, so a re-created output interface also causes a short gap in capture.
+The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. The supervisor keeps a copy of each capture socket until it reaps the worker, so the old group closes when the supervisor has reaped all the old workers of the interface. The first replacement then makes a new group. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns.
 
 ## 9. Security and Privilege Model
 

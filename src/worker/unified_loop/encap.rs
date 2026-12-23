@@ -270,9 +270,9 @@ impl UnifiedDataPlane {
             frame.extend_from_slice(inner);
             self.process_received_packet(&frame)?;
             if !self.targets.is_empty() {
-                let sent = self.send_targets(&frame);
+                self.send_targets(&frame);
                 self.push_stats_by_count();
-                return sent;
+                return Ok(());
             }
         }
         if self.targets.is_empty() {
@@ -301,9 +301,9 @@ impl UnifiedDataPlane {
                 }
             }
         }
-        let sent = self.send_targets(inner);
+        self.send_targets(inner);
         self.push_stats_by_count();
-        sent
+        Ok(())
     }
 }
 

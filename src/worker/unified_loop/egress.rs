@@ -6,13 +6,14 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 
 #[cfg(test)]
 use super::SentCopy;
-use super::{ForwardingTarget, IfaceId, UnifiedDataPlane, SOCK_CACHE_LEN};
+use super::{ForwardingTarget, IfaceId, UnifiedDataPlane, OUTPUT_CHECK_INTERVAL, SOCK_CACHE_LEN};
 use crate::logging::Facility;
 use crate::supervisor::socket_helpers;
 
@@ -197,23 +198,17 @@ pub(super) fn send_from(
 
 impl UnifiedDataPlane {
     /// Send every target `process_received_packet` left for `frame`.
-    pub(super) fn send_targets(&mut self, frame: &[u8]) -> Result<()> {
+    pub(super) fn send_targets(&mut self, frame: &[u8]) {
         let targets = std::mem::take(&mut self.targets);
-        let mut sent = Ok(());
         for target in &targets {
-            sent = self.send_target(frame, target);
-            if sent.is_err() {
-                break;
-            }
+            self.send_target(frame, target);
         }
         self.targets = targets;
-        sent
     }
 
     /// Send one copy of `frame` to `target`, from where it was received.
-    /// A failed send is counted; only an output whose device is gone is an
-    /// error, so the worker exits and its replacement re-binds.
-    fn send_target(&mut self, frame: &[u8], target: &ForwardingTarget) -> Result<()> {
+    /// A failed send is counted, and never stops the copies to other outputs.
+    fn send_target(&mut self, frame: &[u8], target: &ForwardingTarget) {
         let payload = &frame[target.payload_offset..target.payload_offset + target.payload_len];
         #[cfg(test)]
         self.sent.push(SentCopy {
@@ -224,6 +219,10 @@ impl UnifiedDataPlane {
             egress: target.egress,
             tos: target.tos,
         });
+        if !self.output_present(target.iface) {
+            self.stats.send_errors += 1;
+            return;
+        }
         if target.egress == crate::EgressMode::Forward {
             return self.send_forward(payload, target);
         }
@@ -241,6 +240,10 @@ impl UnifiedDataPlane {
                 }
                 Err(e) => {
                     self.stats.send_errors += 1;
+                    if self.forget_if_gone(target.iface, None) {
+                        return;
+                    }
+                    let iface = &self.ifaces[target.iface as usize];
                     self.logger.warning(
                         Facility::Egress,
                         &format!(
@@ -248,7 +251,7 @@ impl UnifiedDataPlane {
                             iface.name, e
                         ),
                     );
-                    return Ok(());
+                    return;
                 }
             },
         };
@@ -334,6 +337,9 @@ impl UnifiedDataPlane {
             Err(e) => {
                 // Drop-and-count: egress socket setup failure must not kill the worker.
                 self.stats.send_errors += 1;
+                if self.forget_if_gone(target.iface, None) {
+                    return;
+                }
                 self.logger.warning(
                     Facility::Egress,
                     &format!(
@@ -341,23 +347,79 @@ impl UnifiedDataPlane {
                         name, target.dest_addr, e
                     ),
                 );
-                Ok(())
             }
         }
+    }
+
+    /// Whether the output exists, as far as the worker knows. One found gone
+    /// is looked for every OUTPUT_CHECK_INTERVAL.
+    fn output_present(&mut self, id: IfaceId) -> bool {
+        let iface = &mut self.ifaces[id as usize];
+        let Some(until) = iface.gone_until else {
+            return true;
+        };
+        let now = Instant::now();
+        if now < until {
+            return false;
+        }
+        if socket_helpers::get_interface_index(&iface.name).is_err() {
+            iface.gone_until = Some(now + OUTPUT_CHECK_INTERVAL);
+            return false;
+        }
+        iface.gone_until = None;
+        // An MTU read while it was gone is cached as unknown.
+        iface.forget_resolved();
+        self.logger.info(
+            Facility::Egress,
+            &format!("Output interface '{}' is back", iface.name),
+        );
+        true
+    }
+
+    /// If the output does not exist, or is no longer the device `bound` that
+    /// its sockets are on, close those sockets and forget what was resolved,
+    /// so that it starts afresh when it is back. Returns whether it did.
+    pub(super) fn forget_if_gone(&mut self, id: IfaceId, bound: Option<i32>) -> bool {
+        let current = socket_helpers::get_interface_index(&self.ifaces[id as usize].name).ok();
+        if current.is_some() && (bound.is_none() || current == bound) {
+            return false;
+        }
+        self.forget_output(id, bound);
+        true
+    }
+
+    fn forget_output(&mut self, id: IfaceId, bound: Option<i32>) {
+        // Cached descriptors are closed below.
+        self.sock_cache.clear();
+        self.egress_sockets.retain(|key, _| key.0 != id);
+        let iface = &mut self.ifaces[id as usize];
+        let resolved = iface.info.map(|(ifindex, _)| ifindex);
+        for ifindex in [bound, resolved].into_iter().flatten() {
+            self.forward_sockets.remove(&ifindex);
+        }
+        iface.forget_resolved();
+        iface.gone_until = Some(Instant::now() + OUTPUT_CHECK_INTERVAL);
+        self.logger.warning(
+            Facility::Egress,
+            &format!(
+                "Output interface '{}' is gone; its copies are dropped until it is back",
+                iface.name
+            ),
+        );
     }
 
     /// Count a send's result. A socket bound to a deleted ifindex fails every
     /// send: ENXIO for AF_PACKET (Forward), ENODEV for SO_BINDTODEVICE
     /// UDP/raw ESP (Republish, Encap). ENETDOWN is also what a live
     /// admin-down Forward output returns, so it counts only if the ifindex
-    /// no longer names the output. That case returns an error so the worker
-    /// exits and its replacement opens fresh sockets on the current device.
+    /// no longer names the output. The output's sockets are then closed, and
+    /// opened again on the current device; the other outputs are not touched.
     pub(super) fn count_send(
         &mut self,
         sent: std::io::Result<usize>,
         iface: IfaceId,
         ifindex: i32,
-    ) -> Result<()> {
+    ) {
         let errno = match sent {
             Ok(bytes) => {
                 if self.config.track_stats {
@@ -366,7 +428,7 @@ impl UnifiedDataPlane {
                     // payload bytes. These are mixed in the same counter.
                     self.stats.bytes_sent += bytes as u64;
                 }
-                return Ok(());
+                return;
             }
             Err(e) => e.raw_os_error().unwrap_or(0),
         };
@@ -376,7 +438,7 @@ impl UnifiedDataPlane {
             // packet_snd returns net_xmit_errno). This copy is dropped, and
             // the packet's other copies still go.
             self.stats.egress_full_dropped += 1;
-            return Ok(());
+            return;
         }
         let interface = &self.ifaces[iface as usize].name;
         let stale = match errno {
@@ -384,15 +446,11 @@ impl UnifiedDataPlane {
             libc::ENETDOWN => !socket_helpers::ifindex_names(interface, ifindex),
             _ => false,
         };
-        if stale {
-            return Err(anyhow::anyhow!(
-                "egress interface '{}' (ifindex {}) is gone (errno {}); exiting to re-bind",
-                interface,
-                ifindex,
-                errno
-            ));
-        }
         self.stats.send_errors += 1;
+        if stale {
+            self.forget_output(iface, Some(ifindex));
+            return;
+        }
         // Rate-limit send error logging to avoid log flooding under
         // sustained failure (e.g. interface down). Log first + every 100th.
         if self.stats.send_errors <= 1 || self.stats.send_errors.is_multiple_of(100) {
@@ -404,7 +462,6 @@ impl UnifiedDataPlane {
                 ),
             );
         }
-        Ok(())
     }
 }
 
@@ -413,7 +470,6 @@ mod tests {
     use super::super::tests::*;
     use super::*;
     use crate::OutputDestination;
-    use std::time::Instant;
 
     /// A send that fails for any reason but a gone device is counted, and
     /// the worker keeps running.
@@ -422,8 +478,7 @@ mod tests {
         let (mut dp, _sup) = create_test_data_plane();
         let lo = dp.intern(&Arc::from("lo"));
         for _ in 0..101 {
-            dp.count_send(Err(std::io::Error::from_raw_os_error(libc::EIO)), lo, 1)
-                .unwrap();
+            dp.count_send(Err(std::io::Error::from_raw_os_error(libc::EIO)), lo, 1);
         }
         assert_eq!(dp.stats.send_errors, 101);
         assert_eq!(dp.stats.egress_full_dropped, 0);
@@ -439,27 +494,75 @@ mod tests {
         let (mut dp, _sup) = create_test_data_plane();
         let lo = dp.intern(&Arc::from("lo"));
         for errno in [libc::EAGAIN, libc::ENOBUFS] {
-            dp.count_send(Err(std::io::Error::from_raw_os_error(errno)), lo, 1)
-                .unwrap();
+            dp.count_send(Err(std::io::Error::from_raw_os_error(errno)), lo, 1);
         }
         assert_eq!(dp.stats.egress_full_dropped, 2);
         assert_eq!(dp.stats.send_errors, 0);
         assert_eq!(dp.stats.packets_sent, 0);
     }
 
+    /// A send that finds its device gone makes the worker forget that output
+    /// only: its sockets are closed, and the other output keeps its own. An
+    /// admin-down output (ENETDOWN, and the ifindex still names it) and any
+    /// other error forget nothing.
     #[test]
-    fn a_send_exits_on_a_socket_bound_to_a_dead_ifindex() {
+    fn a_send_to_a_dead_ifindex_forgets_that_output_only() {
+        let cases = [
+            (1, libc::ENXIO, true),
+            (1, libc::ENODEV, true),
+            (i32::MAX, libc::ENETDOWN, true),
+            (1, libc::ENETDOWN, false),
+            (1, libc::EIO, false),
+        ];
+        for (ifindex, errno, forgotten) in cases {
+            let (mut dp, _sup) = create_test_data_plane();
+            let lo = dp.intern(&Arc::from("lo"));
+            let other = dp.intern(&Arc::from("other0"));
+            let fd = || OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+            for (iface, index) in [(lo, ifindex), (other, 77)] {
+                let dest = "239.1.1.1:5000".parse().unwrap();
+                let key = (iface, dest, 1, Ipv4Addr::LOCALHOST, 17);
+                dp.egress_sockets.insert(key, (fd(), index));
+                dp.forward_sockets.insert(index, fd());
+                dp.ifaces[iface as usize].info = Some((index, [0; 6]));
+            }
+
+            dp.count_send(Err(std::io::Error::from_raw_os_error(errno)), lo, ifindex);
+
+            let left = if forgotten { 1 } else { 2 };
+            assert_eq!(dp.egress_sockets.len(), left, "errno {errno}");
+            assert_eq!(dp.forward_sockets.len(), left, "errno {errno}");
+            assert!(dp.egress_sockets.keys().any(|key| key.0 == other));
+            assert!(dp.forward_sockets.contains_key(&77));
+            let gone = &dp.ifaces[lo as usize];
+            assert_eq!(gone.gone_until.is_some(), forgotten, "errno {errno}");
+            assert_eq!(gone.info.is_none(), forgotten, "errno {errno}");
+            assert!(dp.ifaces[other as usize].info.is_some());
+            assert_eq!(dp.stats.send_errors, 1);
+        }
+    }
+
+    /// An output that is gone is not looked for before its time, and starts
+    /// afresh when it is found: an MTU read in between is not kept.
+    #[test]
+    fn a_gone_output_is_looked_for_at_intervals() {
         let (mut dp, _sup) = create_test_data_plane();
         let lo = dp.intern(&Arc::from("lo"));
-        let mut send = |ifindex: i32, errno: i32| {
-            dp.count_send(Err(std::io::Error::from_raw_os_error(errno)), lo, ifindex)
-        };
-        assert!(send(1, libc::ENXIO).is_err());
-        assert!(send(1, libc::ENODEV).is_err());
-        // Admin-down output: the ifindex still names it, keep running.
-        assert!(send(1, libc::ENETDOWN).is_ok());
-        assert!(send(i32::MAX, libc::ENETDOWN).is_err());
-        assert!(send(1, libc::EIO).is_ok());
+        let missing = dp.intern(&Arc::from("nosuchif0"));
+        assert!(dp.output_present(lo));
+
+        dp.forget_output(lo, None);
+        dp.forget_output(missing, None);
+        dp.ifaces[lo as usize].mtu = Some(None);
+        assert!(!dp.output_present(lo), "looked for too early");
+
+        let due = Some(Instant::now());
+        dp.ifaces[lo as usize].gone_until = due;
+        dp.ifaces[missing as usize].gone_until = due;
+        assert!(dp.output_present(lo));
+        assert!(dp.ifaces[lo as usize].mtu.is_none());
+        assert!(!dp.output_present(missing));
+        assert!(dp.ifaces[missing as usize].gone_until > due);
     }
 
     #[test]
@@ -467,7 +570,7 @@ mod tests {
         let (mut dp, _sup) = create_test_data_plane();
 
         let lo = dp.intern(&Arc::from("lo"));
-        dp.count_send(Ok(114), lo, 1).unwrap();
+        dp.count_send(Ok(114), lo, 1);
 
         assert_eq!(dp.stats.packets_sent, 1);
         assert_eq!(dp.stats.bytes_sent, 114);
@@ -668,7 +771,7 @@ mod tests {
                     dst_mac: None,
                     tos: 0,
                 };
-                dp.send_target(body, &target).unwrap();
+                dp.send_target(body, &target);
             }
             assert_eq!(dp.stats.packets_sent, 7);
             assert_eq!(dp.stats.egress_sockets_evicted, 4);
@@ -795,12 +898,10 @@ mod tests {
             };
             let esp = [0u8, 0, 1, 0, 0, 0, 0, 1, 0xaa, 0xbb];
             for tos in [0xb9, 0x00, 0x28] {
-                dp.send_target(&esp, &target("239.1.2.3:0", 50, tos, &esp))
-                    .unwrap();
+                dp.send_target(&esp, &target("239.1.2.3:0", 50, tos, &esp));
             }
             for tos in [0xb8, 0x00, 0x48] {
-                dp.send_target(b"shim", &target("10.77.0.2:45000", 17, tos, b"shim"))
-                    .unwrap();
+                dp.send_target(b"shim", &target("10.77.0.2:45000", 17, tos, b"shim"));
             }
             assert_eq!(dp.stats.packets_sent, 6);
             assert_eq!(dp.egress_sockets.len(), 2, "one socket per output");

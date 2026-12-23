@@ -203,6 +203,7 @@ logs the reason:
 | Log message | Cause | Fix |
 | --- | --- | --- |
 | `Send error: errno=N (total: M)` | The kernel refused the send. The worker logs the first failure and each 100th. | Find the meaning of errno N. Examine the output interface with `ip link show` and the routes with `ip route`. |
+| `Output interface 'eth1' is gone; its copies are dropped until it is back` | The interface was deleted, or does not exist yet. The other outputs continue. | Make the interface again. The worker finds it in about 250 ms and logs `Output interface 'eth1' is back`. |
 | `Dropping send on eth1: no usable source IP` | The output interface has no IPv4 address. | Give the interface an address. |
 | `Dropping send on eth1 to 239.2.2.2:6000: socket setup failed` | The worker cannot create the egress socket. | Read the reason at the end of the message. |
 
@@ -286,7 +287,7 @@ with `Data Plane worker process failed:`.
 
 | Reason in the log | Cause | Fix |
 | --- | --- | --- |
-| `capture socket on 'eth0' lost its device` or `egress interface 'eth1' (ifindex N) is gone` | The interface was deleted, or deleted and created again. | No fix is necessary. The supervisor starts a new worker when the interface exists. |
+| `capture socket on 'eth0' lost its device` | The input interface was deleted, or deleted and created again. | No fix is necessary. The supervisor starts a new worker when the interface exists. |
 | `Failed to set UID`, `Failed to set GID`, `Failed to initialize supplementary groups`, `capset failure` | The supervisor does not have the capabilities that the worker needs to drop its privileges. | See [SECURITY.md](./SECURITY.md). |
 | `User not found for uid 65534` | The host has no user with UID 65534 (`nobody`). | Add the user. |
 | An io_uring error | The kernel is too old, or io_uring is disabled. | See [REFERENCE.md](./REFERENCE.md) for the kernel version. |

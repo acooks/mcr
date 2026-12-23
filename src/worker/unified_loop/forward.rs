@@ -242,9 +242,9 @@ impl UnifiedDataPlane {
     /// Forward mode: AF_PACKET L2 egress. The packet keeps its own IP header
     /// (and so its source address), with the rule's TTL policy applied, in a
     /// new Ethernet frame on the output. Bypasses XFRM and nftables.
-    pub(super) fn send_forward(&mut self, ip: &[u8], target: &ForwardingTarget) -> Result<()> {
+    pub(super) fn send_forward(&mut self, ip: &[u8], target: &ForwardingTarget) {
         if ip.len() < 20 {
-            return Ok(()); // Too short for valid IP header
+            return; // Too short for valid IP header
         }
 
         // Resolve output interface (ifindex + MAC) — cached after first lookup
@@ -252,6 +252,9 @@ impl UnifiedDataPlane {
             Ok(info) => info,
             Err(e) => {
                 self.stats.send_errors += 1;
+                if self.forget_if_gone(target.iface, None) {
+                    return;
+                }
                 self.logger.warning(
                     Facility::Egress,
                     &format!(
@@ -259,7 +262,7 @@ impl UnifiedDataPlane {
                         self.ifaces[target.iface as usize].name, e
                     ),
                 );
-                return Ok(());
+                return;
             }
         };
 
@@ -281,7 +284,7 @@ impl UnifiedDataPlane {
                             other, self.ifaces[target.iface as usize].name
                         ),
                     );
-                    return Ok(());
+                    return;
                 }
             }
         };
@@ -292,13 +295,13 @@ impl UnifiedDataPlane {
                 if self.config.track_stats {
                     self.stats.ttl_expired_dropped += 1;
                 }
-                return Ok(());
+                return;
             }
             Err(ForwardDrop::BadHeader) => {
                 if self.config.track_stats {
                     self.stats.packets_filtered += 1;
                 }
-                return Ok(());
+                return;
             }
         };
 
@@ -308,6 +311,9 @@ impl UnifiedDataPlane {
             Ok(fd) => fd,
             Err(e) => {
                 self.stats.send_errors += 1;
+                if self.forget_if_gone(target.iface, Some(out_ifindex)) {
+                    return;
+                }
                 self.logger.warning(
                     Facility::Egress,
                     &format!(
@@ -315,7 +321,7 @@ impl UnifiedDataPlane {
                         out_ifindex, e
                     ),
                 );
-                return Ok(());
+                return;
             }
         };
         let ihl = header_len - ETHERNET_HEADER_LEN;
@@ -342,7 +348,7 @@ impl UnifiedDataPlane {
                 }
             }
         }
-        self.count_send(sent, target.iface, out_ifindex)
+        self.count_send(sent, target.iface, out_ifindex);
     }
 }
 
@@ -748,18 +754,15 @@ mod tests {
         let ip = make_ip_payload(64, [10, 0, 0, 1], [239, 1, 1, 1]);
 
         let missing = dp.intern(&Arc::from("nosuchif0"));
-        dp.send_forward(&ip, &forward_target(missing, "239.1.1.1:0"))
-            .unwrap();
+        dp.send_forward(&ip, &forward_target(missing, "239.1.1.1:0"));
         assert_eq!(dp.stats.send_errors, 1, "interface lookup");
 
         let out = dp.intern(&Arc::from("fwdtest0"));
         dp.ifaces[out as usize].info = Some((i32::MAX, [0x02, 0, 0, 0, 0, 1]));
-        dp.send_forward(&ip, &forward_target(out, "10.0.0.2:0"))
-            .unwrap();
+        dp.send_forward(&ip, &forward_target(out, "10.0.0.2:0"));
         assert_eq!(dp.stats.send_errors, 2, "unicast without dst_mac");
 
-        dp.send_forward(&ip, &forward_target(out, "239.1.1.1:0"))
-            .unwrap();
+        dp.send_forward(&ip, &forward_target(out, "239.1.1.1:0"));
         assert_eq!(dp.stats.send_errors, 3, "AF_PACKET socket setup");
         assert_eq!(dp.stats.packets_sent, 0);
     }
@@ -779,15 +782,13 @@ mod tests {
         let mut esp = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 1]);
         esp[ETHERNET_HEADER_LEN + 8] = 1; // TTL 1: Decrement drops it
         target.ttl_policy = crate::TtlPolicy::Decrement;
-        dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
-            .unwrap();
+        dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target);
         assert_eq!(dp.stats.ttl_expired_dropped, 1);
         dp.settle_forward_esp_counts();
         assert!(dp.forward_esp_counts.is_empty(), "TTL drop counted");
 
         target.ttl_policy = crate::TtlPolicy::Preserve;
-        dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target)
-            .unwrap();
+        dp.send_forward(&esp[ETHERNET_HEADER_LEN..], &target);
         assert_eq!(dp.stats.send_errors, 1);
         dp.settle_forward_esp_counts();
         assert!(dp.forward_esp_counts.is_empty(), "socket failure counted");
@@ -808,12 +809,11 @@ mod tests {
                 let out = dp.intern(&Arc::from("fwdesp0"));
                 let target = forward_target(out, "239.1.1.1:0");
                 let udp = make_udp_packet([239, 1, 1, 1], 5000, [10, 0, 0, 1]);
-                dp.send_forward(&udp[ETHERNET_HEADER_LEN..], &target)
-                    .unwrap();
+                dp.send_forward(&udp[ETHERNET_HEADER_LEN..], &target);
                 let esp = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 1]);
                 let other = make_esp_packet([239, 1, 1, 1], [10, 0, 0, 2]);
                 for p in [&esp, &esp, &other, &esp] {
-                    dp.send_forward(&p[ETHERNET_HEADER_LEN..], &target).unwrap();
+                    dp.send_forward(&p[ETHERNET_HEADER_LEN..], &target);
                 }
                 dp.settle_forward_esp_counts();
                 (dp.stats, dp.forward_esp_counts)

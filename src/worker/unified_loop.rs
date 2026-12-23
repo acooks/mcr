@@ -88,6 +88,8 @@ const RECV_BUF_LEN: usize = 2048;
 /// How often a capture socket that reported ENETDOWN is checked for having
 /// lost its device, until it receives a frame again.
 const CAPTURE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often a worker looks for an output interface that does not exist.
+const OUTPUT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// The two ECN bits of an IPv4 TOS byte (RFC 3168).
 const ECN_MASK: u8 = 0x03;
 
@@ -306,6 +308,8 @@ struct Iface {
     info: Option<(i32, [u8; 6])>,
     /// Encap oversize guard: the MTU (None when it cannot be read), once read.
     mtu: Option<Option<u16>>,
+    /// Set while the interface does not exist: when to look for it again.
+    gone_until: Option<Instant>,
 }
 
 impl Iface {
@@ -855,6 +859,7 @@ impl UnifiedDataPlane {
             ip: None,
             info: None,
             mtu: None,
+            gone_until: None,
         });
         self.iface_ids.insert(Arc::clone(name), id);
         id
@@ -1549,10 +1554,10 @@ impl UnifiedDataPlane {
             // Once per matched packet, not per output
             self.stats.rules_matched += 1;
         }
-        let sent = self.send_targets(frame);
+        self.send_targets(frame);
 
         self.push_stats_by_count();
-        sent
+        Ok(())
     }
 
     /// Whether `frame` holds an IPv4 fragment (MF set or a nonzero offset).
