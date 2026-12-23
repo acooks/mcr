@@ -48,6 +48,8 @@ MCR B reads packets from the interface and has no socket on the port. So Linux a
 
 The failed `send` also clears the error. In a separate check, 8 of 1,000 packets were not sent. With one more try after this error, all 1,000 were sent.
 
+**Not done: a drop rule at ingress.** An `nftables` rule in the `ingress` hook at the branch stops these packets after MCR has its copy. The answers stop, and the kernel does about 5,000 fewer instructions for each packet (6,800, not 11,900). This matters only for high rates on a small system. It is not recommended, because no other program on the computer gets the packets, and nothing tells its user why. MCR cannot know if another program will want them.
+
 ### Step 2: no video
 
 Linux at the main office splits each packet into two fragments, because 1,428 bytes do not fit in 1,420. MCR B drops fragments of UDP: `fragments=7010`. MCR A counts each copy as sent, and neither end logs a warning.
