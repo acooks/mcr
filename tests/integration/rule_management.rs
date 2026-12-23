@@ -5,11 +5,16 @@
 //! from the control client to the data plane workers.
 
 use anyhow::{Context, Result};
-use multicast_relay::{ForwardingRule, RuleSource};
+use multicast_relay::{ForwardingRule, OutputDestination, RuleSource};
+use socket2::{Domain, Socket, Type};
 use std::env;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
+use crate::common::packet::{ipv4_dst, ipv4_payload, Capture};
 use crate::common::{ControlClient, McrInstance, NetworkNamespace, VethPair};
 
 // --- Tests ---
@@ -318,20 +323,24 @@ async fn test_max_workers_spawning() -> Result<()> {
     Ok(())
 }
 
-/// Test: Rule removal during active traffic flow
+/// Given two rules on one interface with packets for both, when one is
+/// removed, the other relays each packet one time and in order. This is an
+/// observer who leaves while a driver watches the video.
 ///
-/// Verifies that removing a rule while traffic is flowing doesn't cause
-/// crashes or data corruption. The system should handle this gracefully.
+/// `on_the_wire` tests that the removed rule stops; its packets here show
+/// that the removal happened while they were relayed.
 #[tokio::test]
 async fn test_rule_removal_during_traffic() -> Result<()> {
     require_root!();
+    const PORT: u16 = 5001;
+    const END: u32 = u32::MAX;
+    let (gone, gone_copy) = (Ipv4Addr::new(239, 1, 1, 1), Ipv4Addr::new(239, 2, 1, 1));
+    let (kept, kept_copy) = (Ipv4Addr::new(239, 1, 1, 2), Ipv4Addr::new(239, 2, 1, 2));
 
-    // Enter isolated network namespace
-    let _ns = NetworkNamespace::enter()?;
-    _ns.enable_loopback().await?;
-
-    // Create veth pair
-    let _veth = VethPair::create("veth0", "veth0p")
+    // sender -> veth0 | veth0p -> MCR -> out0p | out0 -> receiver
+    let ns = NetworkNamespace::enter()?;
+    ns.enable_loopback().await?;
+    let _input = VethPair::create("veth0", "veth0p")
         .await?
         .set_addr("veth0", "10.0.0.1/24")
         .await?
@@ -339,107 +348,102 @@ async fn test_rule_removal_during_traffic() -> Result<()> {
         .await?
         .up()
         .await?;
-
-    // Start supervisor with async API for rule management
+    let _output = VethPair::create("out0", "out0p")
+        .await?
+        .set_addr("out0p", "10.0.1.2/24")
+        .await?
+        .up()
+        .await?;
     let mcr = McrInstance::builder()
-        .num_workers(2)
+        .interface("veth0p")
         .start_async()
-        .await
-        .context("Failed to start supervisor")?;
-
+        .await?;
     let client = ControlClient::new(mcr.control_socket());
+    for (id, input_group, group) in [("gone", gone, gone_copy), ("kept", kept, kept_copy)] {
+        let rule = ForwardingRule {
+            rule_id: id.to_string(),
+            name: None,
+            input_interface: "veth0p".to_string(),
+            input_group,
+            input_port: PORT,
+            input_protocol: 17,
+            input_source: None,
+            outputs: vec![OutputDestination {
+                group,
+                port: PORT,
+                interface: "out0p".into(),
+                ttl: None,
+                source_ip: None,
+                dst_mac: None,
+            }],
+            egress: multicast_relay::EgressMode::Republish,
+            ttl_policy: multicast_relay::TtlPolicy::Decrement,
+            source: RuleSource::Static,
+        };
+        // Replies when the worker has the rule.
+        client.add_rule(rule).await?;
+    }
 
-    sleep(Duration::from_millis(500)).await;
-
-    // Add forwarding rule
-    let rule = ForwardingRule {
-        rule_id: "traffic-test-rule".to_string(),
-        name: Some("traffic-flow".to_string()),
-        input_interface: "lo".to_string(),
-        input_group: "239.1.1.1".parse()?,
-        input_port: 5001,
-        input_protocol: 17,
-        input_source: None,
-        outputs: vec![],
-        egress: multicast_relay::EgressMode::Republish,
-        ttl_policy: multicast_relay::TtlPolicy::Decrement,
-        source: RuleSource::Static,
+    // One open socket: a new one for each packet takes 10 ms or more, and
+    // the test would then miss a short interruption.
+    let source = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    source.set_multicast_if_v4(&Ipv4Addr::new(10, 0, 0, 1))?;
+    source.set_multicast_ttl_v4(8)?;
+    let send = move |group, seq: u32| {
+        source.send_to(&seq.to_be_bytes(), &SocketAddrV4::new(group, PORT).into())
     };
-    client.add_rule(rule).await?;
+    let seq_of = |ip: &[u8]| {
+        let payload = ipv4_payload(ip).get(8..12)?;
+        Some(u32::from_be_bytes(payload.try_into().ok()?))
+    };
 
-    // Verify rule exists
-    let rules = client.list_rules().await?;
-    assert_eq!(rules.len(), 1, "Should have 1 rule");
-
-    // Start sending traffic in background using spawn_blocking
-    // Send 10000 packets at 1000 pps (10 seconds of traffic)
-    let traffic_handle = tokio::task::spawn_blocking(|| {
-        let mut traffic_gen_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        traffic_gen_path.push("target/release/mcrgen");
-
-        std::process::Command::new(&traffic_gen_path)
-            .arg("--interface")
-            .arg("127.0.0.1")
-            .arg("--group")
-            .arg("239.1.1.1")
-            .arg("--port")
-            .arg("5001")
-            .arg("--count")
-            .arg("10000")
-            .arg("--size")
-            .arg("100")
-            .arg("--rate")
-            .arg("1000")
-            .output()
+    let wire = Capture::open("out0")?;
+    let receiver = std::thread::spawn(move || {
+        wire.collect_until(Duration::from_secs(20), |ip| seq_of(ip) == Some(END))
+    });
+    // One packet for each rule every millisecond, until `stop`.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let sender = std::thread::spawn(move || -> Result<u32> {
+        let mut seq = 0;
+        while !stopped.load(Ordering::Relaxed) {
+            send(gone, seq)?;
+            send(kept, seq)?;
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        send(kept, END)?;
+        Ok(seq)
     });
 
-    // Wait a bit for traffic to start flowing
-    sleep(Duration::from_secs(2)).await;
+    sleep(Duration::from_millis(500)).await;
+    client.remove_rule("gone").await?;
+    sleep(Duration::from_secs(1)).await;
+    stop.store(true, Ordering::Relaxed);
+    let sent = sender.join().unwrap()?;
+    let seen = receiver.join().unwrap();
 
-    // Remove the rule while traffic is flowing
-    println!("[TEST] Removing rule while traffic is flowing...");
-    client.remove_rule("traffic-test-rule").await?;
-
-    // Verify rule was removed
-    let rules_after = client.list_rules().await?;
-    assert!(
-        rules_after.is_empty(),
-        "Rule should be removed even during traffic"
-    );
-
-    // Wait for traffic generator to finish
-    let output = traffic_handle.await??;
-    assert!(
-        output.status.success(),
-        "Traffic generator should complete without crashing"
-    );
-
-    // Verify supervisor is still healthy
-    let workers = client.list_workers().await?;
-    assert!(!workers.is_empty(), "Workers should still be running");
-
-    // Add a new rule to verify system is still functional
-    let new_rule = ForwardingRule {
-        rule_id: "post-removal-rule".to_string(),
-        name: None,
-        input_interface: "lo".to_string(),
-        input_group: "239.2.2.2".parse()?,
-        input_port: 5002,
-        input_protocol: 17,
-        input_source: None,
-        outputs: vec![],
-        egress: multicast_relay::EgressMode::Republish,
-        ttl_policy: multicast_relay::TtlPolicy::Decrement,
-        source: RuleSource::Static,
+    assert!(sent > 500, "too few packets to see a short loss: {sent}");
+    let copies = |to| -> Vec<u32> {
+        seen.iter()
+            .filter(|ip| ipv4_dst(ip) == to)
+            .filter_map(|ip| seq_of(ip))
+            .filter(|seq| *seq != END)
+            .collect()
     };
-    client.add_rule(new_rule).await?;
-
-    let final_rules = client.list_rules().await?;
-    assert_eq!(final_rules.len(), 1, "Should have new rule");
-    assert_eq!(final_rules[0].rule_id, "post-removal-rule");
-
-    println!("[TEST] Rule removal during traffic PASSED");
-
+    let relayed_before_removal = copies(gone_copy).len() as u32;
+    assert!(
+        (1..sent).contains(&relayed_before_removal),
+        "the rule was removed during its traffic: {relayed_before_removal} of {sent} relayed"
+    );
+    let got = copies(kept_copy);
+    let first_wrong = (0..sent).find(|seq| got.get(*seq as usize) != Some(seq));
+    assert!(
+        first_wrong.is_none() && got.len() == sent as usize,
+        "the rule that stays relayed {} of {sent} packets; the first that is lost, late or \
+         double is {first_wrong:?}; the removal was at about {relayed_before_removal}",
+        got.len()
+    );
     Ok(())
 }
 
