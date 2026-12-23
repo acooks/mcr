@@ -24,8 +24,8 @@
 #[cfg(test)]
 mod tests {
     use multicast_relay::protocols::msdp::MsdpSaMessage;
-    use multicast_relay::worker::esp_reassembly::{EspReassembler, Offer, MAX_PENDING};
     use multicast_relay::worker::packet_parser::parse_packet;
+    use multicast_relay::worker::reassembly::{Offer, Reassembler, MAX_PENDING};
     use proptest::prelude::*;
     use std::time::Instant;
 
@@ -57,7 +57,7 @@ mod tests {
             fragments in proptest::collection::vec(
                 (0..3u16, 0..16u8, prop_oneof![0..6u16, any::<u16>()], any::<bool>(), 0..5usize, 0..8usize), 0..200),
         ) {
-            let mut table = EspReassembler::default();
+            let mut table = Reassembler::default();
             let now = Instant::now();
             for (id, header_words, offset, more, blocks, tail) in fragments {
                 let ihl = usize::from(header_words) * 4;

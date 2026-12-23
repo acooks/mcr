@@ -171,11 +171,15 @@ addresses and the rule keys. It logs the first 10.
 
 ### `fragments` increases
 
-**Cause:** The sender sends datagrams that are larger than the MTU of the
-input link. MCR does not relay IPv4 fragments. It reassembles only ESP
-datagrams that an ESP rule matches.
+**Cause:** The sender sends datagrams that are larger than the MTU of a link
+or a tunnel on the path, so they arrive in fragments. MCR reassembles the
+datagrams that a rule names. The counter increases when no rule names the
+source and destination address, or when a fragment of a datagram was lost.
 
-**Fix:** Make the sender use datagrams that fit in the MTU.
+**Fix:** If `matched` does not increase, compare the addresses of the rule with
+the traffic. If it does, look for packet loss between the sender and MCR. When
+one fragment is lost, the full datagram is lost, so datagrams that fit in the
+MTU are better.
 
 ### `oversize` increases
 
@@ -192,7 +196,7 @@ occur on an input link with an MTU above 1500. MCR drops these frames.
 | `egress_full` increases | The output is too slow. | See [`egress_full` increases](#egress_full-increases). |
 | `default_dropped` increases | The rule has no outputs. | Add outputs to the rule. |
 | `ttl_expired_dropped` increases in `mcrctl worker-stats` | A Forward rule with the `decrement` policy drops a packet that arrives with TTL 1. | Increase the TTL at the sender, or use `--ttl-policy preserve` or `reset:N`. |
-| `tx` increases, the output goes into a tunnel, and `fragments` increases at the far end | The packets are too large for the tunnel. | Send smaller packets. See [Tunnels and VPNs](./GUIDE.md#tunnels-and-vpns). |
+| `tx` increases, the output goes into a tunnel, and `fragments` increases at the far end | The packets are too large for the tunnel, and some of their parts are lost. | Send smaller packets. See [Tunnels and VPNs](./GUIDE.md#tunnels-and-vpns). |
 | `tx` increases, and receivers are behind a router | Republish sends with TTL 1 by default. | Set `multicast_ttl` in the configuration file, or `ttl` on the output. See [REFERENCE.md](./REFERENCE.md). |
 | `tx` increases, and `tc -s qdisc show` counts `dropped` packets on the output port | The queue of the port is too small for the copies that MCR sends together. | See [Many Outputs on One Port](./OPERATIONAL_GUIDE.md#many-outputs-on-one-port). |
 | `tx` increases, and the output is Republish | The host firewall drops the copies. Forward copies do not go through the firewall. | Examine the output rules of the firewall. |

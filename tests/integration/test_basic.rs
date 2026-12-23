@@ -251,8 +251,9 @@ mod privileged {
         Ok(())
     }
 
-    /// Given datagrams larger than the input link's MTU, the worker counts
-    /// every IPv4 fragment it drops as a fragment, not with ARP and IPv6.
+    /// Given datagrams larger than the input link's MTU for a group without a
+    /// rule, the worker counts every IPv4 fragment it drops as a fragment, not
+    /// with ARP and IPv6. (Fragments for a group with a rule are joined.)
     ///
     /// Each 3000-byte payload is 3008 bytes of IP payload. With the veth's
     /// 1500-byte MTU (1480 bytes of fragment data per packet, RFC 791) that is
@@ -278,8 +279,8 @@ mod privileged {
 
         crate::common::traffic::send_packets_with_options(
             "10.0.0.1",
-            "239.1.1.1",
-            5001,
+            "239.9.9.9",
+            5009,
             5,
             3000,
             100,
@@ -361,9 +362,10 @@ mod privileged {
     }
 
     /// Given traffic that matched a rule, traffic that matched none, and
-    /// fragments, `GetWorkerStats` reports each in its own counter for the
-    /// input interface's worker. A flow row appears only for relayed traffic,
-    /// so `GetStats` alone cannot tell the latter two from silence.
+    /// fragments for a group without a rule, `GetWorkerStats` reports each in
+    /// its own counter for the input interface's worker. A flow row appears
+    /// only for relayed traffic, so `GetStats` alone cannot tell the latter two
+    /// from silence.
     #[tokio::test]
     async fn test_worker_stats_separate_matched_unmatched_and_fragments() -> Result<()> {
         require_root!();
@@ -390,7 +392,7 @@ mod privileged {
         use crate::common::traffic::send_packets_with_options as send;
         send("10.0.0.1", "239.1.1.1", 5001, 20, 100, 100)?; // matches the rule
         send("10.0.0.1", "239.9.9.9", 5009, 7, 100, 100)?; // matches no rule
-        send("10.0.0.1", "239.1.1.1", 5001, 2, 3000, 100)?; // 3 fragments each
+        send("10.0.0.1", "239.9.9.9", 5009, 2, 3000, 100)?; // no rule, 3 fragments each
         thread::sleep(Duration::from_secs(2));
 
         let client = crate::common::ControlClient::new(mcr.control_socket());

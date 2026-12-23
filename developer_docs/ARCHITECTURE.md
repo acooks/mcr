@@ -22,9 +22,9 @@ The code does not assign rules to cores or trace packets for a rule. It does not
 - **Fail fast.** A worker that finds an error it cannot recover from exits with a non-zero status. The supervisor restarts it.
 - **Slow work in the supervisor.** The supervisor runs its tasks, which are less time-critical, on `tokio`.
 
-### Why PACKET_FANOUT_CPU
+### Why Fanout by CPU
 
-The workers of one interface share a `PACKET_FANOUT_CPU` group. The number of the CPU that received a frame selects the worker that gets it. This choice gives:
+The workers of one interface share a `PACKET_FANOUT` group. The number of the CPU that received a frame selects the worker that gets it. Fragments are the exception: their addresses select the worker. This choice gives:
 
 - **Cache locality:** A worker that runs on the receiving CPU finds the frame in the cache of that CPU.
 - **No locks:** Each worker has its own copy of the rules.
@@ -46,8 +46,8 @@ flowchart LR
     W1 -. "log and stats pipes" .-> SUP
     WN -. "log and stats pipes" .-> SUP
     SUP <-.->|"IGMP, PIM, MSDP"| PEERS(["Network peers"])
-    IN(["Input interface"]) -- "PACKET_FANOUT_CPU" --> W1
-    IN -- "PACKET_FANOUT_CPU" --> WN
+    IN(["Input interface"]) -- "PACKET_FANOUT" --> W1
+    IN -- "PACKET_FANOUT" --> WN
     W1 --> OUT(["Output interfaces"])
     WN --> OUT
 ```
@@ -164,16 +164,19 @@ The kernel does not fragment a Forward copy. A frame longer than the output MTU 
 - **Send buffer:** Each egress socket requests a 212992-byte send buffer. A 64-bit kernel doubles this to 416 KB, about 185 copies of a 1300-byte packet. This is the burst that a slow output absorbs before the worker drops copies.
 - **Socket lookup:** The worker keeps one egress socket for each output interface, destination, TTL, source and protocol. A packet can select part of this key, so the map uses SipHash with a random key. The worker searches a list of up to 16 entries before the map. This list prevents most SipHash calls.
 - **Flow counters:** The flow counter map also uses SipHash. The worker holds the counts of consecutive packets of one flow aside. It adds them to the map when the flow changes or before a report.
-- **Allocation:** The worker allocates its buffers at start. It allocates nothing to relay a packet, with two exceptions. It reassembles a fragmented ESP datagram into a heap buffer. On an Ethernet interface, it copies a decapsulated packet behind a new Ethernet header. For the table limits of a worker, see the [reference manual](../user_docs/REFERENCE.md).
+- **Allocation:** The worker allocates its buffers at start. It allocates nothing to relay a packet, with two exceptions. It reassembles a fragmented datagram in heap buffers. On an Ethernet interface, it copies a decapsulated packet behind a new Ethernet header. For the table limits of a worker, see the [reference manual](../user_docs/REFERENCE.md).
 - **Interface gone:** A send that finds its output interface deleted makes the worker drop the copies to that output until the interface is back (see section 8). The copies to the other outputs continue.
 
 ### Fragments
 
-The worker reassembles only ESP fragments, and only when an ESP or Encap rule matches their source and destination (`src/worker/esp_reassembly.rs`). It relays the complete datagram. The table holds a maximum of 64 datagrams, each for a maximum of 2 s. A fragment that overlaps or is not consistent discards its datagram.
+The worker reassembles UDP and ESP fragments (`src/worker/reassembly.rs`) and relays the complete datagram. It cannot relay a fragment as a fragment: only the first one has the UDP or ESP header, and Republish writes new headers.
 
-ESP is the exception for two reasons. Republish sends ESP from its ESP header, and the kernel writes a new IP header, so the worker cannot relay a fragment as a fragment. Also, a sender with a small path MTU fragments ESP after encryption (RFC 4303 §3.3.5).
+- **Which fragments:** Only those with a source and destination that a rule with outputs names. The worker drops all others and counts them in `fragments_dropped`. A UDP fragment after the first has no port, so the worker matches the port when the datagram is complete.
+- **Limits:** The table holds a maximum of 64 datagrams, each for a maximum of 2 s and with a maximum of 128 fragments. When the table is full, a new datagram replaces the oldest. The fragments of one datagram arrive together, so the oldest one has most likely lost a fragment.
+- **Checks:** A fragment that overlaps or is not consistent discards its datagram. The worker ignores a second copy of a fragment. It also examines the UDP checksum of the complete datagram, because Republish writes a new one and would hide an error.
+- **Several workers:** All fragments with the same source and destination go to one worker (see [WORKERS_AND_CPUS.md](./WORKERS_AND_CPUS.md#fanout-groups)).
 
-The worker drops all other fragments and counts them in `fragments_dropped`. A UDP fragment after the first has no port for a rule to match.
+The kernel can reassemble for a fanout group (`PACKET_FANOUT_FLAG_DEFRAG`). MCR does not use this. The kernel keeps an incomplete datagram for 30 s in a table of 4 MB that the full network namespace shares, and the result must fit in one slot of the receive ring.
 
 MCR does not fragment packets. In Republish mode, the kernel fragments a datagram that is larger than the MTU of the output interface.
 

@@ -24,7 +24,7 @@ MCR cannot relay without these kernel features:
 | `AF_PACKET` receive ring (`PACKET_RX_RING`, TPACKET_V2) | A worker reads captured packets from a ring mapped into its memory. |
 | `recvmmsg` | A worker reads up to 64 packets in one call from the decap listener, and from a capture socket that cannot have a ring. |
 | `AF_PACKET` sockets with a classic BPF socket filter | The capture socket, and the egress socket of Forward mode. |
-| `PACKET_FANOUT` in CPU mode, with `PACKET_FANOUT_FLAG_UNIQUEID` (Linux 4.13) | The kernel divides the packets of one interface between the workers of that interface. The kernel selects the group ID, so the groups of different interfaces and of different supervisors do not mix. |
+| `PACKET_FANOUT` with a classic BPF program, and `PACKET_FANOUT_FLAG_UNIQUEID` (Linux 4.13) | The kernel divides the packets of one interface between the workers of that interface. The kernel selects the group ID, so the groups of different interfaces and of different supervisors do not mix. |
 
 MCR uses these features when the kernel has them:
 
@@ -70,7 +70,7 @@ These values are constants. No option changes them.
 | Flows with statistics in one worker | 100000 | A new flow removes the tenth of the flows with the fewest packets. They are counted in `flow_counters_evicted`. |
 | Egress sockets in one worker | 10000 | One socket is closed and counted in `egress_sockets_evicted`. |
 
-A worker drops IPv4 fragments and counts them in `fragments_dropped`. The exception is ESP: a worker puts together the fragments of an ESP packet that matches a rule.
+A worker puts together the fragments of a UDP or ESP packet if a rule with outputs names its source and destination address, and relays the complete packet. It holds a maximum of 64 incomplete packets, each for 2 seconds. It drops all other fragments, and those of packets that stay incomplete, and counts them in `fragments_dropped`.
 
 ## Environment variables
 
@@ -252,7 +252,7 @@ A flow has a row only after one of its packets matches a rule with outputs. Thus
 | `rules_matched` | Packets that matched a rule. |
 | `rules_not_matched` | UDP and ESP packets that matched no rule. |
 | `packets_filtered` | Frames that are not IPv4 UDP or ESP packets. |
-| `fragments_dropped` | IPv4 fragments that the worker dropped. |
+| `fragments_dropped` | IPv4 fragments that the worker dropped: no rule names their addresses, or the packet stayed incomplete. |
 | `rules_default_dropped` | Packets that matched a rule without outputs. |
 | `ttl_expired_dropped` | Forward copies that the `decrement` TTL policy dropped. |
 | `capture_dropped` | Frames that the kernel dropped because the queue of the capture socket was full. |
