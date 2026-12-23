@@ -551,9 +551,12 @@ mod common_topology {
 /// Phase 1 Tests: Foundation tests that validate basic protocol functionality
 mod phase1 {
     use super::*;
+    use crate::common::packet::{is_query_from, Capture};
+    use crate::common::{McrInstance, NetworkNamespace, VethPair};
     use common_topology::{assert_has_pim_neighbor, assert_msdp_peer_state, TopologyBuilder};
 
-    use std::time::Duration;
+    use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
 
     /// Test 1.1: Two-Node PIM Hello Exchange
     ///
@@ -673,48 +676,86 @@ mod phase1 {
         Ok(())
     }
 
-    /// Test 4.2: IGMP Querier Election
+    /// Given two queriers on one link, only the one with the lower address
+    /// sends queries, also when the other was there first. When it stops, the
+    /// other takes over; if it did not, no one would ask the hosts, and their
+    /// memberships would expire.
     ///
-    /// Lower IP address becomes the querier.
+    /// Authority: RFC 3376 §6.6.2. The other querier takes over at the Other
+    /// Querier Present Interval after the last query that it heard: RV × QI +
+    /// QRI/2 (§8.5), here 2 × 2 s + 0.5 s. `protocol_igmp` tests one `mcrd`
+    /// with queries that the test makes.
     #[tokio::test]
     async fn test_igmp_querier_election() -> Result<()> {
         require_root!();
-        println!("\n=== Test 4.2: IGMP Querier Election ===\n");
+        const TAKEOVER: Duration = Duration::from_millis(4500);
+        let (low, high) = (Ipv4Addr::new(10, 9, 1, 1), Ipv4Addr::new(10, 9, 1, 2));
 
-        let config_a = r#"{
-            rules: [],
-            igmp: {
-                enabled: true,
-                interfaces: [{ name: "veth0", querier: true, query_interval: 5 }]
-            }
-        }"#;
-
-        let config_b = r#"{
-            rules: [],
-            igmp: {
-                enabled: true,
-                interfaces: [{ name: "veth0p", querier: true, query_interval: 5 }]
-            }
-        }"#;
-
-        let topology = TopologyBuilder::new()
-            .add_link("veth0", "10.0.0.1/24", "veth0p", "10.0.0.2/24")
-            .add_node("router_a", "veth0", config_a)
-            .add_node("router_b", "veth0p", config_b)
-            .build()
+        // low: veth0 | veth0p :high. A capture on one end sees what the
+        // router on the other end sends.
+        let ns = NetworkNamespace::enter()?;
+        ns.enable_loopback().await?;
+        let _link = VethPair::create("veth0", "veth0p")
+            .await?
+            .set_addr("veth0", &format!("{low}/24"))
+            .await?
+            .set_addr("veth0p", &format!("{high}/24"))
+            .await?
+            .up()
             .await?;
+        let from_low = Capture::open("veth0p")?;
+        let from_high = Capture::open("veth0")?;
+        let start = |interface: &str| {
+            McrInstance::builder()
+                .interface(interface)
+                .config_content(&format!(
+                    r#"{{ rules: [], igmp: {{ querier_interfaces: ["{interface}"], robustness: 2,
+                          query_interval: 2, query_response_interval: 1 }} }}"#
+                ))
+                .start_async()
+        };
+        let next_query = |wire: &Capture, router, window| {
+            let seen = wire.collect_until(window, |ip| is_query_from(ip, router));
+            seen.last().is_some_and(|ip| is_query_from(ip, router))
+        };
 
-        println!("Topology: Router A (10.0.0.1) <-> Router B (10.0.0.2)");
-        println!("Expected: Router A (lower IP) becomes querier");
+        let _high = start("veth0p").await?;
+        assert!(
+            next_query(&from_high, high, Duration::from_secs(5)),
+            "a router that is alone on the link sends queries"
+        );
 
-        // Wait for IGMP querier election
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        let low_router = start("veth0").await?;
+        assert!(
+            next_query(&from_low, low, Duration::from_secs(5)),
+            "the router with the lower address sends queries"
+        );
+        // Leave out what `high` sent before it heard that query.
+        from_high.collect(Duration::from_millis(500));
+        let count = |seen: Vec<Vec<u8>>, router| {
+            let is_query = |ip: &&Vec<u8>| is_query_from(ip, router);
+            seen.iter().filter(is_query).count()
+        };
+        let low_queries = count(from_low.collect(Duration::from_secs(5)), low);
+        // The capture holds what arrived in the same 5 s.
+        let high_queries = count(from_high.collect(Duration::from_millis(100)), high);
+        assert!(low_queries >= 2, "{low} sent {low_queries} queries in 5 s");
+        assert_eq!(high_queries, 0, "queries from {high}, the higher address");
 
-        // Verify IGMP is running by checking log activity
-        topology.print_log_filtered("router_a", "IGMP", 5);
-        topology.print_log_filtered("router_b", "IGMP", 5);
-
-        println!("\n=== Test 4.2 PASSED ===\n");
+        // Stop `low` directly after a query, from which the interval counts.
+        assert!(next_query(&from_low, low, Duration::from_secs(5)));
+        let last_query = Instant::now();
+        drop(low_router);
+        let limit = TAKEOVER + Duration::from_secs(1);
+        assert!(
+            next_query(&from_high, high, limit),
+            "{high} did not take over within {limit:?}"
+        );
+        let after = last_query.elapsed();
+        assert!(
+            after > TAKEOVER - Duration::from_millis(500),
+            "{high} took over after {after:?}, before the interval of {TAKEOVER:?}"
+        );
         Ok(())
     }
 

@@ -57,7 +57,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `protocol_pim` | PIM-SM neighbors, static RP and configuration through the control socket. |
 | `protocol_msdp` | MSDP peers, SA cache and configuration through the control socket. |
 | `protocol_cli` | Protocols that `mcrctl` enables without a configuration file. |
-| `topology` | Two or more instances: PIM Hello exchange, IGMP querier election, MSDP TCP session. |
+| `topology` | Two or more instances: PIM Hello exchange, the IGMP querier election and the takeover when the querier stops, MSDP TCP session. |
 
 ## Helper code
 
