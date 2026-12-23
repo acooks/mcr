@@ -51,7 +51,6 @@ The script fails if the unsafe blocks or the unsafe percentage are more than the
 
 The script also gives these warnings. A warning does not cause a failure.
 
-- An `unsafe fn` that has no `# Safety` text in the three lines before it.
 - A block count that is less than the limit. Then lower the limit to the count.
 - A use of `transmute`.
 - More than five lines with a raw pointer type (`*const`, `*mut`).
@@ -62,7 +61,8 @@ The `lint` job in `.github/workflows/rust.yml` runs the script on each push and 
 
 `just clippy` runs Clippy with `-D warnings`.
 The default Clippy lint `missing_safety_doc` rejects a public `unsafe fn` without a `# Safety` section.
-The file `.clippy.toml` sets no options.
+The lint `undocumented_unsafe_blocks`, which `Cargo.toml` turns on, rejects an unsafe block without a `// SAFETY:` comment directly before it.
+The comment says why the block is safe, not what it does. If you cannot say why, change the code.
 
 ### `just unsafe-report`
 
@@ -153,7 +153,7 @@ pub unsafe fn dangerous_operation() {
 Use this list when you review a change that has unsafe code.
 
 - [ ] The unsafe code is necessary. Safe code cannot do the task.
-- [ ] A `# Safety` section gives the invariants.
+- [ ] A `# Safety` section gives the invariants of an `unsafe fn`, and a `// SAFETY:` comment says why each unsafe block is safe.
 - [ ] The unsafe block is as small as possible.
 - [ ] The code obeys each invariant.
 - [ ] Tests run the unsafe code path.

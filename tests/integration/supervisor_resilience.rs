@@ -597,6 +597,7 @@ fn mac(s: &str) -> [u8; 6] {
 
 fn ifindex(name: &str) -> Result<i32> {
     let c = std::ffi::CString::new(name)?;
+    // SAFETY: the name is a C string that outlives the call.
     let i = unsafe { libc::if_nametoindex(c.as_ptr()) };
     if i == 0 {
         anyhow::bail!("no interface {}", name);
@@ -607,15 +608,20 @@ fn ifindex(name: &str) -> Result<i32> {
 /// AF_PACKET socket bound to `name`, receiving ETH_P_ALL.
 fn packet_socket(name: &str) -> Result<OwnedFd> {
     let proto = (libc::ETH_P_ALL as u16).to_be();
+    // SAFETY: `socket` takes no pointers.
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto as i32) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("AF_PACKET socket");
     }
+    // SAFETY: the socket was opened above, and nothing else owns it.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
     sll.sll_protocol = proto;
     sll.sll_ifindex = ifindex(name)?;
+    // SAFETY: the address is a valid `sockaddr_ll` that outlives the call, and
+    // its size is passed.
     let r = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -630,6 +636,8 @@ fn packet_socket(name: &str) -> Result<OwnedFd> {
         tv_sec: 0,
         tv_usec: 100_000,
     };
+    // SAFETY: the kernel only reads `tv`, which outlives the call, and its size
+    // is passed.
     unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
@@ -697,6 +705,7 @@ fn send_frames(src: &str, flow: Flow, seq: u32, count: u32, gap: Duration) -> Re
     let fd = packet_socket(src)?;
     for s in seq..seq + count {
         let f = flow.frame(s);
+        // SAFETY: the kernel reads `f.len()` bytes of `f`.
         unsafe {
             libc::send(
                 fd.as_raw_fd(),
@@ -722,8 +731,11 @@ fn start_counter(
         let mut seen = HashSet::new();
         let mut buf = [0u8; 2048];
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
             let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
             let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            // SAFETY: the kernel writes at most `buf.len()` bytes into `buf` and at most
+            // `len` bytes, the size of `sll`, into `sll`.
             let n = unsafe {
                 libc::recvfrom(
                     fd.as_raw_fd(),

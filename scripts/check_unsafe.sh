@@ -51,18 +51,6 @@ if awk -v p="$UNSAFE_PERCENTAGE" -v m="$MAX_UNSAFE_PERCENTAGE" 'BEGIN { exit !(p
     FAIL=1
 fi
 
-# Check for unsafe functions without safety documentation
-echo -e "\n${BLUE}Checking for undocumented unsafe functions...${NC}"
-UNDOCUMENTED=$(grep -B 3 "pub unsafe fn\|pub(crate) unsafe fn\|unsafe fn" src/ -r --include="*.rs" | \
-    grep -v "# Safety" | \
-    grep "unsafe fn" || true)
-
-if [ -n "$UNDOCUMENTED" ]; then
-    echo -e "${YELLOW}⚠️  WARNING: Found unsafe functions without '# Safety' documentation:${NC}"
-    echo "$UNDOCUMENTED" | grep "unsafe fn"
-    echo -e "\n${YELLOW}Consider adding safety documentation to these functions.${NC}"
-fi
-
 if [ "$UNSAFE_BLOCKS" -lt "$MAX_UNSAFE_BLOCKS" ]; then
     echo -e "\n${GREEN}Unsafe blocks decreased to $UNSAFE_BLOCKS (limit $MAX_UNSAFE_BLOCKS).${NC}"
     echo "  Lower MAX_UNSAFE_BLOCKS in scripts/check_unsafe.sh and the limit in"

@@ -421,6 +421,7 @@ impl TrafficGenerator {
 
         let mut msghdrs: Vec<libc::mmsghdr> = (0..batch_size)
             .map(|i| {
+                // SAFETY: all-zero bytes are a valid `mmsghdr`: null pointers and zero lengths.
                 let mut hdr: libc::mmsghdr = unsafe { std::mem::zeroed() };
                 hdr.msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
                 hdr.msg_hdr.msg_iovlen = 1 as _;
@@ -849,6 +850,7 @@ fn send_batch_sendmmsg(
 
     let mut msghdrs: Vec<libc::mmsghdr> = (0..count)
         .map(|i| {
+            // SAFETY: all-zero bytes are a valid `mmsghdr`: null pointers and zero lengths.
             let mut hdr: libc::mmsghdr = unsafe { std::mem::zeroed() };
             hdr.msg_hdr.msg_name = &sockaddr as *const _ as *mut libc::c_void;
             hdr.msg_hdr.msg_namelen = sockaddr_len as libc::socklen_t;
