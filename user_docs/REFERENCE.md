@@ -303,7 +303,7 @@ Facility names are case-sensitive.
 | `mcrctl config load --file <FILE> [--replace]` | Load the rules of a file. |
 | `mcrctl config save [--file <FILE>]` | Write the current rules to a file. |
 
-`config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
+`config load` adds the rules whose input (interface, group, port, source) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
 
 `config load` returns when each worker has its rules. If the input interface of a rule does not exist, the rule is stored, and the reply names the interface. If a worker does not confirm its rules within 5 seconds, or refuses them, the command returns an error, and the rules stay stored.
 
@@ -390,6 +390,7 @@ All top-level fields are optional. If the file has a field name that MCR does no
 | `rules[].input.group` | Required | The destination address of the packets to relay. |
 | `rules[].input.port` | Required | The destination UDP port. Use 0 for an ESP rule. |
 | `rules[].input.protocol` | UDP | Set `"esp"` for ESP (IP protocol 50). Other values give UDP. |
+| `rules[].input.source` | None | Relay only packets from this source address. A rule with a source has priority over a rule without one for the same group and port. |
 | `rules[].outputs` | Required | The list of outputs. It can be empty. |
 | `rules[].outputs[].group` | Required | The destination address of the copy. Forward mode does not use it. |
 | `rules[].outputs[].port` | Required | The destination UDP port of the copy. It cannot be 0. Forward mode and ESP rules do not use it. |
@@ -401,9 +402,7 @@ All top-level fields are optional. If the file has a field name that MCR does no
 | `multicast_ttl` | `1` | The TTL of Republish copies to a group. The supervisor reads it only at startup. |
 | `pim`, `igmp`, `msdp`, `control_plane` | None | See [Protocol configuration](#protocol-configuration). |
 
-Two rules in one file cannot have the same input interface, group, port and protocol. The conditions of [Add a rule](#add-a-rule) for group addresses and interface names apply.
-
-A rule in a configuration file has no source filter. Use `mcrctl add --input-source` for a rule with a source filter.
+Two rules in one file cannot have the same input interface, group, port, protocol and source. The conditions of [Add a rule](#add-a-rule) for group addresses and interface names apply.
 
 ### Protocol configuration
 
