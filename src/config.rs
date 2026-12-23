@@ -18,6 +18,7 @@ use crate::{ForwardingRule, OutputDestination, RuleSource};
 
 /// Startup/running configuration (JSON5 file format)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Optional core pinning per interface.
     /// Interfaces not listed get 1 worker on auto-assigned core.
@@ -55,6 +56,7 @@ pub struct Config {
 
 /// PIM-SM configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PimConfig {
     /// Enable PIM-SM
     #[serde(default)]
@@ -79,6 +81,7 @@ pub struct PimConfig {
 
 /// Per-interface PIM configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PimInterfaceConfig {
     /// Interface name
     pub name: String,
@@ -102,6 +105,7 @@ fn default_hello_period() -> u64 {
 
 /// Static RP configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct StaticRpConfig {
     /// Multicast group or prefix (e.g., "239.0.0.0/8" or "239.1.1.1")
     pub group: String,
@@ -112,6 +116,7 @@ pub struct StaticRpConfig {
 
 /// IGMP configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IgmpConfig {
     /// Interfaces to act as IGMP querier on
     #[serde(default)]
@@ -144,6 +149,7 @@ fn default_query_response_interval() -> u32 {
 
 /// MSDP (Multicast Source Discovery Protocol) configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MsdpConfig {
     /// Enable MSDP
     #[serde(default)]
@@ -168,6 +174,7 @@ pub struct MsdpConfig {
 
 /// Per-peer MSDP configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MsdpPeerConfig {
     /// Peer's IP address
     pub address: Ipv4Addr,
@@ -198,6 +205,7 @@ fn default_msdp_hold_time() -> u32 {
 /// Settings for external control plane integration including RPF providers,
 /// external neighbor injection, and event subscriptions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ControlPlaneConfig {
     /// RPF provider configuration: "disabled" or "static"
     #[serde(default = "default_rpf_provider")]
@@ -236,6 +244,7 @@ fn default_event_buffer_size() -> usize {
 
 /// Rule as stored in config file
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigRule {
     /// Optional human-friendly name for display/logging
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,6 +267,7 @@ pub struct ConfigRule {
 
 /// Input specification for a rule
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct InputSpec {
     /// Network interface name
     pub interface: String,
@@ -275,6 +285,7 @@ pub struct InputSpec {
 
 /// Output specification for a rule
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct OutputSpec {
     /// Multicast group address
     pub group: Ipv4Addr,
@@ -895,6 +906,50 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A misspelled name is an error, in each section: if it were ignored,
+    /// the setting would have its default and no one would know.
+    #[test]
+    fn an_unknown_name_is_refused_in_each_section() {
+        let rule = |input: &str, output: &str, more: &str| {
+            format!(
+                r#"{{ rules: [{{ input: {{ interface: "eth0", group: "239.1.1.1", port: 5000 {input} }},
+                    outputs: [{{ group: "239.1.1.2", port: 5000, interface: "eth1" {output} }}] {more} }}] }}"#
+            )
+        };
+        Config::parse(&rule("", "", "")).expect("the correct file is valid");
+        for (name, file) in [
+            ("igpm", r#"{ igpm: {} }"#.to_string()),
+            ("source", rule(r#", source: "10.0.0.9""#, "", "")),
+            ("tll", rule("", ", tll: 5", "")),
+            ("ttlpolicy", rule("", "", r#", ttlpolicy: "preserve""#)),
+            ("enable", "{ pim: { enable: true } }".to_string()),
+            (
+                "priority",
+                r#"{ pim: { interfaces: [{ name: "eth0", priority: 9 }] } }"#.to_string(),
+            ),
+            (
+                "address",
+                r#"{ pim: { static_rp: [{ group: "239.0.0.0/8", rp: "10.0.0.1", address: "10.0.0.1" }] } }"#
+                    .to_string(),
+            ),
+            ("enabled", "{ igmp: { enabled: true } }".to_string()),
+            ("holdtime", "{ msdp: { holdtime: 9 } }".to_string()),
+            (
+                "port",
+                r#"{ msdp: { peers: [{ address: "10.0.0.2", port: 639 }] } }"#.to_string(),
+            ),
+            ("rpf", "{ control_plane: { rpf: 1 } }".to_string()),
+        ] {
+            let error = Config::parse(&file)
+                .expect_err(&format!("{name} is not a setting"))
+                .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{name}`")) && error.contains("expected"),
+                "the error names the field and the permitted ones: {error}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_minimal_config() {

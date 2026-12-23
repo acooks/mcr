@@ -181,7 +181,6 @@ cat > "$MCR_CONFIG" << EOF
 
     // Enable IGMP on the IPIP tunnel (should trigger warning)
     igmp: {
-        enabled: true,
         querier_interfaces: ["ipip_tun", "veth_mcr"]
     },
 

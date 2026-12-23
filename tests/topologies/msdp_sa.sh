@@ -160,7 +160,6 @@ cat > "$CONFIG_RP1" << EOF
         ]
     },
     igmp: {
-        enabled: true,
         querier_interfaces: ["$VETH_S_P"]
     },
     msdp: {
@@ -193,7 +192,6 @@ cat > "$CONFIG_RP2" << EOF
         ]
     },
     igmp: {
-        enabled: true,
         querier_interfaces: ["$VETH_R"]
     },
     msdp: {
