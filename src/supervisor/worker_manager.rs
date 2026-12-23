@@ -1599,10 +1599,9 @@ mod tests {
         f
     }
 
-    /// The numbers of the frames in the receive ring of a capture socket.
-    fn received(capture: &CaptureSocket) -> Vec<u8> {
+    /// The numbers of the frames waiting in a receive ring.
+    fn received(ring: &mut RxRing) -> Vec<u8> {
         let mut got = Vec::new();
-        let mut ring = RxRing::map(capture.fd.as_raw_fd()).unwrap();
         ring.take(VNET_HDR_LEN, FRAMES, |frame, _| {
             if frame.len() == VNET_HDR_LEN + numbered_frame(0).len() {
                 got.push(frame[frame.len() - 1]);
@@ -1610,6 +1609,10 @@ mod tests {
             true
         });
         got
+    }
+
+    fn ring_of(capture: &CaptureSocket) -> RxRing {
+        RxRing::map(capture.fd.as_raw_fd()).unwrap()
     }
 
     /// A plain packet socket that sends on `interface` and receives nothing.
@@ -1702,7 +1705,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
 
             for (_, a, b) in &groups {
-                let (got_a, got_b) = (received(a), received(b));
+                let (got_a, got_b) = (received(&mut ring_of(a)), received(&mut ring_of(b)));
                 let mut all = [got_a.clone(), got_b.clone()].concat();
                 all.sort();
                 assert_eq!(
@@ -1728,6 +1731,62 @@ mod tests {
             assert!(mgr.interfaces["fo0"].fanout_group.upgrade().is_none());
             let next = mgr.open_capture_socket("fo0").unwrap();
             assert_ne!(next.group.id, id, "a closed group is not reused");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A worker can join only the fragments that it receives. Thus all
+    /// fragments from one source to one destination go to one socket of the
+    /// group, also when they arrive on two CPUs. Whole packets go by CPU.
+    #[test]
+    #[ignore]
+    fn fragments_go_to_one_worker_whole_packets_go_by_cpu() {
+        std::thread::spawn(|| {
+            use std::io::Write;
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "ip link add fo0 type veth peer name fo1 && ip link set fo0 up && ip link set fo1 up",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let mut mgr = create_test_manager();
+            mgr.get_or_create_interface("fo0", false);
+            let sockets = [(); 2].map(|()| mgr.open_capture_socket("fo0").unwrap());
+            let mut rings = sockets
+                .each_ref()
+                .map(ring_of);
+            let mut sender = std::fs::File::from(sender_on("fo1"));
+            let mut share = |flags_offset: [[u8; 2]; 2], source: u8| {
+                let mut two_cpus = true;
+                for n in 0..32u8 {
+                    let cpu = n % 2;
+                    two_cpus &= run_on(usize::from(cpu));
+                    let mut f = numbered_frame(n);
+                    f[20..22].copy_from_slice(&flags_offset[usize::from(cpu)]);
+                    f[29] = source;
+                    sender.write_all(&f).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let got = rings.each_mut().map(|r| received(r).len());
+                assert_eq!(got[0] + got[1], 32, "each frame once: {got:?}");
+                (got, two_cpus)
+            };
+
+            const FIRST: [u8; 2] = [0x20, 0];
+            const LAST: [u8; 2] = [0, 1];
+            let (whole, two_cpus) = share([[0, 0], [0x40, 0]], 1); // the second with DF
+            if two_cpus {
+                assert_eq!(whole, [16, 16], "whole packets go by CPU");
+            }
+            let (a, _) = share([FIRST, LAST], 1);
+            let (b, _) = share([FIRST, LAST], 2);
+            assert!(a.contains(&32), "one socket: {a:?}");
+            assert!(b.contains(&32), "one socket: {b:?}");
+            assert_ne!(a, b, "another source goes to the other socket");
         })
         .join()
         .unwrap();

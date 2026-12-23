@@ -80,14 +80,14 @@ succeed.
 
 | Field | `worker-stats` name | Meaning |
 | --- | --- | --- |
-| `fragments` | `fragments_dropped` | IPv4 fragments that MCR dropped. |
+| `fragments` | `fragments_dropped` | IPv4 fragments that MCR dropped: no rule names their addresses, or the packet stayed incomplete. |
 | `capture` | `capture_dropped` | Frames the kernel dropped because the queue of the capture socket was full. |
 | `oversize` | `oversize_dropped` | The same counter as in `[STATS]`. |
 | `egress_full` | `egress_full_dropped` | Copies dropped because the send buffer of the egress socket was full. |
 
-MCR reassembles only the fragments of an ESP datagram that an ESP rule
-matches. It drops all other fragments. Thus MCR does not relay a UDP datagram
-that is larger than the MTU of the input link.
+MCR reassembles the fragments of a UDP or ESP datagram that a rule names, and
+relays the complete datagram. `rx` counts each fragment and `matched` counts
+the complete datagram.
 
 Frames in `capture` did not get to the worker. They do not count in `rx`.
 
@@ -185,7 +185,7 @@ Read the `[STATS]` and `[STATS:DROP]` lines together.
 | `capture` increases | The input is faster than the worker. The kernel drops the excess and the worker relays the remaining packets. |
 | `egress_full` increases, `capture` does not | The worker keeps up with its input. One output is slower than the traffic sent to it. |
 | `tx_err` increases | Sends fail. The log has `Send error: errno=N` lines. |
-| `fragments` increases | The input has datagrams larger than the MTU of the input link. |
+| `fragments` increases | Fragments arrive that no rule names, or fragments are lost before they get to MCR. |
 | `oversize` increases | The input has frames longer than 1972 bytes. |
 
 In normal operation `rx_err`, `tx_err`, `capture` and `egress_full` do not

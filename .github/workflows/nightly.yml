@@ -201,6 +201,9 @@ jobs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
 
+    - name: Install test programs
+      run: sudo apt-get update && sudo apt-get install -y wireguard-tools
+
     - name: Build integration test binaries
       run: |
         cargo build --release --bins

@@ -153,10 +153,10 @@ mcrctl add \
     --outputs 239.1.1.1:5000:eth0
 ```
 
-**Packet size:** Each packet must fit in the tunnel.
-If a packet is too large, the kernel at the near end splits it, and the MCR at the far end drops the parts and counts them in `fragments`.
-The near end counts the packet as sent.
+**Packet size:** Use packets that fit in the tunnel if you can.
 WireGuard usually has an MTU of 1420, so the sender can put 1392 bytes of data in a UDP packet.
+If a packet is too large, the kernel at the near end splits it, and the MCR at the far end puts the parts together.
+Each such packet costs two packets in the tunnel, and it is lost if one of its parts is lost.
 
 **Tunnel restart:** With WireGuard, set `PersistentKeepalive = 25` for the peer at the far end.
 Without it, a restart of the tunnel at the far end can stop the feed for about 15 seconds, until the near end notices it.

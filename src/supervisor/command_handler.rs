@@ -567,7 +567,7 @@ pub fn handle_supervisor_command(
         SupervisorCommand::GetStats => {
             // Aggregate stats from all data plane workers
             // Multiple workers may report stats for the same flow (same input_group:port)
-            // With PACKET_FANOUT_CPU, each worker handles a subset of packets, so we sum
+            // With PACKET_FANOUT, each worker handles a subset of packets, so we sum
             // both counters and rates to get the total system throughput
             use std::collections::HashMap as StdHashMap;
 
