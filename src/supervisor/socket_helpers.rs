@@ -13,6 +13,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use tokio::net::UnixStream;
 
 use crate::logging::{Facility, Logger};
+use crate::worker::rx_ring;
 
 // AF_PACKET fanout / auxdata socket constants. bionic's libc omits these, so
 // define them from the stable linux/if_packet.h UAPI values (identical on glibc).
@@ -214,6 +215,26 @@ pub(crate) fn create_af_packet_socket(
         Facility::Supervisor,
         &format!("BPF tap filter attached for {}", interface_name),
     );
+
+    // Before the bind too: a bound socket whose interface comes up while the
+    // kernel makes the ring stays deaf (see `RxRing::create`). The worker
+    // maps the ring. Without one, it reads the socket with recvmmsg.
+    let fd = recv_socket.as_raw_fd();
+    if let Err(e) = rx_ring::enable_vnet_hdr(fd) {
+        logger.warning(
+            Facility::Supervisor,
+            &format!(
+                "interface {interface_name}: PACKET_VNET_HDR failed ({e}); \
+                 frames whose sender offloads the checksum are relayed unfinished"
+            ),
+        );
+    }
+    if let Err(e) = rx_ring::RxRing::create(fd) {
+        logger.warning(
+            Facility::Supervisor,
+            &format!("interface {interface_name}: no receive ring ({e})"),
+        );
+    }
 
     // Bind to interface using raw libc bind
     // SAFETY: libc::bind is safe when:
