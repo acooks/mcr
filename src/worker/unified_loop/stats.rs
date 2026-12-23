@@ -599,7 +599,6 @@ mod tests {
     #[test]
     #[ignore]
     fn a_new_capture_socket_never_holds_an_unfiltered_frame() {
-        use std::io::Read;
         use std::sync::atomic::{AtomicBool, Ordering};
         let unfiltered = in_netns(
             &[
@@ -623,9 +622,8 @@ mod tests {
                     for _ in 0..100 {
                         let (capture, _, _) =
                             socket_helpers::create_af_packet_socket("nf0", None, &logger).unwrap();
-                        // The socket does not block: with no frame, this is an error.
-                        let got = Socket::from(capture).read(&mut [0u8; 2048]);
-                        unfiltered += usize::from(got.is_ok());
+                        let ring = RxRing::map(capture.as_raw_fd()).unwrap();
+                        unfiltered += usize::from(ring.ready());
                     }
                     stop.store(true, Ordering::Relaxed);
                     unfiltered
