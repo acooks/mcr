@@ -1228,6 +1228,8 @@ impl WorkerManager {
 mod tests {
     use super::*;
     use crate::logging::{MPSCRingBuffer, Severity};
+    use crate::worker::packet_parser::VNET_HDR_LEN;
+    use crate::worker::rx_ring::{RxRing, FRAMES};
     use std::sync::atomic::AtomicU8;
     use std::sync::{Arc, RwLock};
 
@@ -1597,20 +1599,37 @@ mod tests {
         f
     }
 
-    /// The numbers of the frames queued on a non-blocking capture socket.
-    fn received(fd: &std::os::fd::OwnedFd) -> Vec<u8> {
+    /// The numbers of the frames in the receive ring of a capture socket.
+    fn received(capture: &CaptureSocket) -> Vec<u8> {
         let mut got = Vec::new();
-        let mut buf = [0u8; 2048];
-        loop {
-            // SAFETY: recv writes at most buf.len() bytes into buf.
-            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if n < 0 {
-                return got;
+        let mut ring = RxRing::map(capture.fd.as_raw_fd()).unwrap();
+        ring.take(VNET_HDR_LEN, FRAMES, |frame, _| {
+            if frame.len() == VNET_HDR_LEN + numbered_frame(0).len() {
+                got.push(frame[frame.len() - 1]);
             }
-            if n as usize == numbered_frame(0).len() {
-                got.push(buf[n as usize - 1]);
-            }
-        }
+            true
+        });
+        got
+    }
+
+    /// A plain packet socket that sends on `interface` and receives nothing.
+    fn sender_on(interface: &str) -> std::os::fd::OwnedFd {
+        let socket = socket2::Socket::new(socket2::Domain::PACKET, socket2::Type::RAW, None);
+        let socket = socket.unwrap();
+        // SAFETY: an all-zero sockaddr_ll is valid; the fields used are set.
+        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        addr.sll_family = libc::AF_PACKET as u16;
+        addr.sll_ifindex = socket_helpers::get_interface_index(interface).unwrap();
+        // SAFETY: `addr` is a sockaddr_ll of the size passed.
+        let rc = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                (&addr as *const libc::sockaddr_ll).cast(),
+                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
+        socket.into()
     }
 
     /// Pin the calling thread to `cpu`. False if the CPU is not available.
@@ -1664,9 +1683,7 @@ mod tests {
                 "two supervisors, two groups"
             );
 
-            let (sender, _, _) =
-                socket_helpers::create_af_packet_socket("fo1", None, &create_test_logger())
-                    .unwrap();
+            let sender = sender_on("fo1");
             let two_cpus = run_on(1);
             for n in 0..64u8 {
                 if n == 32 {
@@ -1685,7 +1702,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
 
             for (_, a, b) in &groups {
-                let (got_a, got_b) = (received(&a.fd), received(&b.fd));
+                let (got_a, got_b) = (received(a), received(b));
                 let mut all = [got_a.clone(), got_b.clone()].concat();
                 all.sort();
                 assert_eq!(
