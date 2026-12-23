@@ -47,7 +47,29 @@ An announcement packet that arrives behind the key frame can wait for about this
 - `tree_fanout` sends to 3 outputs.
 - `supervisor_resilience` takes the only output down, and deletes it and makes it again. No test does this to one of many outputs and examines the others.
 
-The second case matters here. When a Forward or an encap output is deleted and made again, the tests expect MCR to restart the worker one time. One worker serves all 50 sites, so all sites can lose packets. A link that only goes down and up does not restart the worker. Nobody has measured this with many outputs.
+## Step 3 measured: one site fails
+
+`tests/performance/one_to_many/measure.py` plays the feed to 50 VLAN interfaces and makes one of them fail. Four runs for each mode on 2026-12-23, with `mcrd` of commit `b1dcd27`. The computer was busy with other work (load 27 to 30 on 20 CPUs), but no run lost a packet before the fault.
+
+| Event at one site | The other 49 sites |
+| --- | --- |
+| Its link goes down, and up again | Lost nothing, in 8 of 8 runs |
+| Its interface is deleted, and made again 2 s later | **All 49 lost the feed one time for 0.4 s to 0.9 s, in 8 of 8 runs** |
+
+The site itself got the feed again in 0.1 s or less after its interface was back, or in 0.5 s if the interruption came only then.
+
+In one Republish run, each of the 49 sites also lost 39 packets within 25 ms after the interface was made again. The cause is not known.
+
+**Why:** a send to a deleted interface fails. The worker then exits on purpose, so that its replacement opens new sockets (`count_send` in `src/worker/unified_loop/egress.rs`). One worker serves all 50 sites, so all of them wait for the replacement.
+
+**Also seen:** while the interface is missing, a Forward worker logs a warning for each packet, about 750 lines per second here.
+
+The tests `test_forward_output_recreate_recovers` and `test_encap_output_recreate_recovers` have one output, and they expect this restart.
+
+```bash
+cargo build --release --bins
+sudo python3 tests/performance/one_to_many/measure.py target/release
+```
 
 ## Not in the scenario
 
