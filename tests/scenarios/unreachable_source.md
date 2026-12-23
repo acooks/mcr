@@ -62,7 +62,9 @@ A network card usually receives all packets of one stream on one CPU, so this is
 
 ### Step 5: the wait after the interface returns
 
-MCR tries to start the worker again after 0.25 s, 0.5 s, 1 s and so on, up to 16 s. The kernel tells MCR when an interface appears, but MCR uses this only for a worker that never started, not for one that it starts again. So the wait increases with the time that the interface was away, to 16 s.
+MCR tries to start the worker again after 0.25 s, 0.5 s, 1 s and so on, up to 16 s. The kernel tells MCR when an interface appears, but this did not reach a retry that already waited. So the wait increased with the time that the interface was away, to 16 s.
+
+With the correction on the branch `netlink-restart`, the data returned 0.01 to 0.03 s after `eth0`, after 5 s and after 20 s away (three runs each).
 
 ### Step 7: size of the log
 
