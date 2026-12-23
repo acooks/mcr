@@ -33,12 +33,16 @@ use tokio::sync::mpsc;
 
 use crate::logging::{Facility, Logger};
 
-use super::socket_helpers::global_interface_cache;
+use super::socket_helpers::{global_interface_cache, interface_flags};
 
 // Netlink constants not exposed by libc
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const IFLA_IFNAME: u16 = 3;
+const IFLA_PROP_LIST: u16 = 52;
+const IFLA_ALT_IFNAME: u16 = 53;
+/// The bits of `nla_type` that are flags, not the type.
+const NLA_FLAGS: u16 = 0xc000;
 
 /// Kernel `struct ifinfomsg` — payload of RTM_NEWLINK / RTM_DELLINK.
 #[repr(C)]
@@ -63,6 +67,15 @@ const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
 
+/// Whether a link can carry packets, as one netlink message reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkState {
+    /// The primary name, then the altnames
+    pub names: Vec<String>,
+    /// The link exists, is set up, and has a carrier.
+    pub up: bool,
+}
+
 /// Events from the netlink monitor to the supervisor
 #[derive(Debug, Clone)]
 pub enum InterfaceEvent {
@@ -72,6 +85,10 @@ pub enum InterfaceEvent {
     /// had: the supervisor uses it to find the workers bound to the removed
     /// device, whatever name (primary or altname) their rules use.
     Down { name: String, ifindex: i32 },
+    /// The state of a link, for the log. Each link message gives one, in
+    /// addition to the events above: `Up` also reports a link that was set
+    /// down or lost its carrier.
+    State(LinkState),
     /// The monitor's receive queue overran and link events were lost: the
     /// supervisor re-checks every worker and pending spawn against the
     /// interfaces as they are now.
@@ -199,6 +216,55 @@ fn parse_ifname_from_nlmsg(payload: &[u8]) -> Option<String> {
     None
 }
 
+/// The state of the link in one message, or `None` for a message that says
+/// nothing about it.
+fn parse_link_state(msg_type: u16, payload: &[u8]) -> Option<LinkState> {
+    // A bridge reports its ports with the same message types. A port that
+    // leaves its bridge gives an RTM_DELLINK, but the link still exists.
+    if payload.len() < IFINFOMSG_SIZE || i32::from(payload[0]) == libc::AF_BRIDGE {
+        return None;
+    }
+    let flags = u32::from_ne_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    let up = match msg_type {
+        RTM_NEWLINK => link_is_up(flags),
+        RTM_DELLINK => false,
+        _ => return None,
+    };
+    let mut names: Vec<String> = parse_ifname_from_nlmsg(payload).into_iter().collect();
+    for (kind, value) in attributes(&payload[IFINFOMSG_SIZE..]) {
+        if kind == IFLA_PROP_LIST {
+            names.extend(
+                attributes(value)
+                    .filter(|(kind, _)| *kind == IFLA_ALT_IFNAME)
+                    .filter_map(|(_, name)| {
+                        let name = std::ffi::CStr::from_bytes_until_nul(name).ok()?;
+                        Some(name.to_str().ok()?.to_string())
+                    }),
+            );
+        }
+    }
+    Some(LinkState { names, up })
+}
+
+/// Whether a link with these flags can carry packets. The kernel clears
+/// IFF_RUNNING when the carrier is lost, for example with the cable out.
+pub(super) fn link_is_up(flags: u32) -> bool {
+    const BOTH: u32 = interface_flags::IFF_UP | interface_flags::IFF_RUNNING;
+    flags & BOTH == BOTH
+}
+
+/// The (type, value) pairs of a chain of netlink attributes.
+fn attributes(mut data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let header = data.get(..4)?;
+        let len = usize::from(u16::from_ne_bytes([header[0], header[1]]));
+        let kind = u16::from_ne_bytes([header[2], header[3]]) & !NLA_FLAGS;
+        let value = data.get(4..len)?;
+        data = data.get(align4(len)..).unwrap_or(&[]);
+        Some((kind, value))
+    })
+}
+
 /// Extract ifi_index from the ifinfomsg in a netlink message payload.
 ///
 /// ifi_index is at offset 4 within ifinfomsg (after ifi_family, _pad, ifi_type).
@@ -269,6 +335,22 @@ fn parse_netlink_events(data: &[u8]) -> Vec<InterfaceEvent> {
     events
 }
 
+/// The states of the links that the messages in `data` report, in order.
+fn parse_link_states(data: &[u8]) -> Vec<LinkState> {
+    let mut states = Vec::new();
+    let mut offset = 0;
+    while offset + NLMSGHDR_SIZE <= data.len() {
+        let (msg_len, msg_type) = read_nlmsghdr(data, offset);
+        if msg_len < NLMSGHDR_SIZE || msg_len > data.len() - offset {
+            break;
+        }
+        let payload = &data[offset + NLMSGHDR_SIZE..offset + msg_len];
+        states.extend(parse_link_state(msg_type, payload));
+        offset += align4(msg_len);
+    }
+    states
+}
+
 /// Internal function that runs the netlink monitoring loop.
 async fn run_netlink_monitor(
     logger: &Logger,
@@ -329,6 +411,9 @@ async fn run_netlink_monitor(
                 if !events.is_empty() {
                     global_interface_cache().invalidate();
                 }
+                for state in parse_link_states(&buf[..n]) {
+                    let _ = tx.send(InterfaceEvent::State(state)).await;
+                }
                 for event in events {
                     match &event {
                         InterfaceEvent::Up(name) => {
@@ -349,7 +434,7 @@ async fn run_netlink_monitor(
                                 ),
                             );
                         }
-                        InterfaceEvent::Resync => {}
+                        InterfaceEvent::State(_) | InterfaceEvent::Resync => {}
                     }
                     let _ = tx.send(event).await;
                 }
@@ -464,6 +549,49 @@ mod tests {
         let mut payload = vec![0u8; IFINFOMSG_SIZE];
         payload[4..8].copy_from_slice(&42i32.to_ne_bytes());
         assert_eq!(parse_ifindex_from_nlmsg(&payload), Some(42));
+    }
+
+    /// A link is up only with both its flags, a removed link is down, and a
+    /// port that leaves a bridge says nothing about its link.
+    #[test]
+    fn link_state_comes_from_the_flags_and_the_message() {
+        const UP: u32 = interface_flags::IFF_UP;
+        const RUNNING: u32 = interface_flags::IFF_RUNNING;
+        let state = |family: i32, flags: u32, msg_type| {
+            let mut msg = build_nlmsg(msg_type, 3, Some("eth0"));
+            msg[NLMSGHDR_SIZE] = family as u8;
+            msg[NLMSGHDR_SIZE + 8..NLMSGHDR_SIZE + 12].copy_from_slice(&flags.to_ne_bytes());
+            let states = parse_link_states(&msg);
+            assert!(states.iter().all(|s| s.names == ["eth0"]), "{states:?}");
+            states.first().map(|s| s.up)
+        };
+        let unspec = libc::AF_UNSPEC;
+        assert_eq!(state(unspec, UP | RUNNING, RTM_NEWLINK), Some(true));
+        assert_eq!(state(unspec, UP, RTM_NEWLINK), Some(false), "no carrier");
+        assert_eq!(state(unspec, 0, RTM_NEWLINK), Some(false), "set down");
+        assert_eq!(state(unspec, UP | RUNNING, RTM_DELLINK), Some(false));
+        assert_eq!(state(libc::AF_BRIDGE, UP | RUNNING, RTM_DELLINK), None);
+    }
+
+    #[test]
+    fn link_state_has_the_altnames() {
+        let attribute = |kind: u16, value: &[u8]| {
+            let mut a = (4 + value.len() as u16).to_ne_bytes().to_vec();
+            a.extend_from_slice(&kind.to_ne_bytes());
+            a.extend_from_slice(value);
+            a.resize(align4(a.len()), 0);
+            a
+        };
+        let mut payload = vec![0u8; IFINFOMSG_SIZE];
+        payload.extend(attribute(IFLA_IFNAME, b"eth0\0"));
+        let altnames = [
+            attribute(IFLA_ALT_IFNAME, b"enp1s0\0"),
+            attribute(IFLA_ALT_IFNAME, b"lan\0"),
+        ];
+        // The kernel sets NLA_F_NESTED (0x8000) on the list.
+        payload.extend(attribute(IFLA_PROP_LIST | 0x8000, &altnames.concat()));
+        let state = parse_link_state(RTM_NEWLINK, &payload).unwrap();
+        assert_eq!(state.names, ["eth0", "enp1s0", "lan"]);
     }
 
     #[test]

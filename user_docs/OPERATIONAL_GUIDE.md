@@ -28,6 +28,23 @@ If you send `stderr` to a file, rotate the file with a tool such as
 A log message longer than 160 bytes is cut. A statistics line with very
 large counters can lose its last fields.
 
+## Link Failures
+
+The supervisor logs one line when an interface of a rule goes down, and one line when it is up again:
+
+```text
+[2026-01-01 12:00:00.000] [Warning] [Supervisor] Interface 'eth0' is down: no packets are relayed from it or to it
+[2026-01-01 12:00:05.000] [Info] [Supervisor] Interface 'eth0' is up again after 5.00 s
+```
+
+An interface is down when it is deleted, set down, or has no carrier, for example because the cable is out.
+Use these lines to explain a gap in the packets that a receiver got.
+The gap can be a little longer than the time in the log, because the relay needs a moment to start again.
+
+- The kernel can report a loss of carrier up to about one second late, and can leave out a very short one.
+- MCR logs changes only. An interface that is already down when MCR starts, or when you add its rule, can give no line.
+- Interfaces that no rule uses give no lines.
+
 ## When a Worker Reports
 
 Each worker logs a `[STATS]`, a `[STATS:DROP]` and a `[STATS:ENCAP]` line
