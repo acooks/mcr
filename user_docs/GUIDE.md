@@ -268,13 +268,12 @@ A rule can name an interface by its primary name or by an altname.
 
 Some packets are lost during the recovery:
 
-- A worker finds a dead egress socket at the first send on that socket.
-- From that send until the new worker starts, every copy to that output is lost.
-- The capture socket restarts with the worker. This causes a short gap in the input.
+- **Output:** Copies to that output are lost until the interface is back, and for up to about 0.3 s more. The other outputs lose nothing.
+- **Input:** The worker of the interface restarts, so all its outputs have a gap.
 
-While the interface is absent, the supervisor tries the restart again after a backoff.
+While an input interface is absent, the supervisor tries the restart again after a backoff.
 The backoff starts at 0.25 s and doubles to a maximum of 16 s.
-Thus packets flow again up to one backoff interval after the interface returns.
+Thus packets flow again up to one backoff interval after the input interface returns.
 That delay is about as long as the absence of the interface, and at most about 16 s.
 
 ## More Information

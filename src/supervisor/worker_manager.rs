@@ -23,6 +23,9 @@ use super::socket_helpers;
 pub(super) const INITIAL_BACKOFF_MS: u64 = 250;
 /// Maximum backoff delay for restarting failed workers (16 seconds)
 pub(super) const MAX_BACKOFF_MS: u64 = 16000;
+/// A worker that ran this long and then failed is restarted at once. One
+/// that fails sooner may fail again at once, so its restarts back off.
+const STABLE_RUN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Type alias for an async command stream to a worker
 pub(super) type CmdStream = Arc<tokio::sync::Mutex<UnixStream>>;
@@ -96,6 +99,8 @@ pub(super) struct Worker {
     /// The capture socket. The supervisor keeps it, and its fanout group,
     /// open until it reaps the worker.
     pub(super) capture: CaptureSocket,
+    /// When the worker was started
+    pub(super) started: std::time::Instant,
     /// Killed for a re-bind and not yet reaped: gets no commands, and the
     /// health tick restarts it without backoff once it has exited.
     pub(super) stopping: bool,
@@ -568,6 +573,7 @@ impl WorkerManager {
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
                 capture: spawned.capture,
+                started: std::time::Instant::now(),
                 stopping: false,
             },
         );
@@ -685,6 +691,7 @@ impl WorkerManager {
                         worker.worker_type.clone(),
                         status,
                         worker.stopping,
+                        worker.started.elapsed() >= STABLE_RUN,
                     ));
                 }
                 Ok(None) => continue,
@@ -700,12 +707,13 @@ impl WorkerManager {
         }
 
         let mut result = Vec::new();
-        for (pid, worker_type, status, stopping) in exited_workers {
+        for (pid, worker_type, status, stopping, stable) in exited_workers {
             self.workers.remove(&pid);
 
             let WorkerType::DataPlane { interface, core_id } = worker_type;
             let backoff_key = (interface.clone(), core_id);
-            let graceful = status.success() || stopping;
+            // Status 0 soon after the start backs off too: it could repeat.
+            let graceful = stopping || (status.success() && stable);
 
             let backoff_ms = if stopping {
                 log_info!(
@@ -732,6 +740,18 @@ impl WorkerManager {
                 self.backoff_counters
                     .insert(backoff_key.clone(), INITIAL_BACKOFF_MS);
                 0 // no sleep needed
+            } else if stable {
+                log_warning!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!(
+                        "Data Plane worker PID {} (interface={}, core={}) failed (status: {}), restarting immediately",
+                        pid, interface, core_id, status
+                    )
+                );
+                self.backoff_counters
+                    .insert(backoff_key.clone(), INITIAL_BACKOFF_MS);
+                0
             } else {
                 let backoff = self
                     .backoff_counters
@@ -830,8 +850,8 @@ impl WorkerManager {
 
     /// Register a newly spawned worker after async restart completes.
     ///
-    /// Inserts the worker, clears the restarting entry, resets backoff,
-    /// and spawns log/stats consumers.
+    /// Inserts the worker, clears the restarting entry, and spawns
+    /// log/stats consumers.
     pub(super) fn register_spawned_worker(
         &mut self,
         spawned: SpawnedWorker,
@@ -858,6 +878,7 @@ impl WorkerManager {
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
                 capture: spawned.capture,
+                started: std::time::Instant::now(),
                 stopping: false,
             },
         );
@@ -865,9 +886,8 @@ impl WorkerManager {
         // Clear restarting state
         self.restarting.remove(&(interface.to_string(), core_id));
 
-        // Reset backoff on successful spawn
-        self.backoff_counters
-            .insert((interface.to_string(), core_id), INITIAL_BACKOFF_MS);
+        // The backoff is kept: a worker that starts can still fail at once.
+        // It is reset when a worker that ran for STABLE_RUN exits.
 
         log_debug!(
             self.logger,
@@ -1479,8 +1499,35 @@ mod tests {
                 ifindex,
                 group: Arc::new(FanoutGroup { id: 1 }),
             },
+            started: std::time::Instant::now(),
             stopping: false,
         }
+    }
+
+    /// A worker that ran for STABLE_RUN and then failed is restarted at once.
+    /// One that fails again and again soon after its start waits longer each
+    /// time, until one has run for STABLE_RUN.
+    #[tokio::test]
+    async fn only_a_worker_that_fails_soon_after_its_start_waits() {
+        let mut mgr = create_test_manager();
+        let mut waits = Vec::new();
+        // The third one exits with status 0, which must not loop either.
+        for (i, stable) in [true, false, false, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            let child = Command::new(if i == 2 { "true" } else { "false" })
+                .spawn()
+                .unwrap();
+            let mut worker = test_worker(child, "eth9", 1);
+            if stable {
+                worker.started -= STABLE_RUN;
+            }
+            worker.child.wait().await.unwrap();
+            mgr.workers.insert(worker.pid, worker);
+            waits.push(mgr.detect_exited_workers()[0].backoff_ms);
+        }
+        assert_eq!(waits, [0, 250, 500, 1000, 0, 250]);
     }
 
     /// A worker bound to an ifindex its interface no longer has is stopped

@@ -2585,6 +2585,8 @@ pub async fn run(
     // Using tokio::time::interval instead of sleep ensures the timer isn't reset
     // when other select! branches complete (critical bug fix!)
     let mut health_check_interval = tokio::time::interval(Duration::from_millis(250));
+    // Wakes the health check when a worker exits, before the next tick
+    let mut child_exit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
     let periodic_sync_secs = std::env::var("MCR_PERIODIC_SYNC_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -2632,10 +2634,15 @@ pub async fn run(
                 }
             }
 
-            // Periodic worker health check (every 250ms)
+            // Worker health check: when a child exits, and every 250ms
             // Fast: detect exited workers (non-blocking try_wait) and drain pending spawns,
             // then spawn async restart tasks so backoff sleep doesn't block the select loop.
-            _ = health_check_interval.tick() => {
+            _ = async {
+                tokio::select! {
+                    _ = health_check_interval.tick() => {}
+                    _ = child_exit.recv() => {}
+                }
+            } => {
                 let (exited, pending) = {
                     let mut manager = worker_manager.lock().unwrap();
                     (manager.detect_exited_workers(), manager.drain_pending_spawns())

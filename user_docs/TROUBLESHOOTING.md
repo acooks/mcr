@@ -280,7 +280,9 @@ larger. A `net.core.wmem_max` below 212992 makes it smaller.
 Data Plane worker PID 4242 (interface=eth0, core=0) failed (status: exit status: 1), restarting after 250ms
 ```
 
-The delay starts at 250 ms and doubles to a maximum of 16 s.
+The first restart of a worker that ran for 10 s or more is immediate. If the
+new worker fails within 10 s, the delay starts at 250 ms. It doubles for each
+such failure, to a maximum of 16 s.
 
 **Cause:** The last line of the worker in the log gives the reason. It starts
 with `Data Plane worker process failed:`.
