@@ -1,6 +1,6 @@
 # Scenario C: Remote Site over a VPN
 
-**The figures are assumptions.** Nothing here is measured yet.
+**The figures are assumptions.**
 
 A branch office is connected to the main office by a WireGuard tunnel over the internet. The staff at the branch watch a live video feed and hear spoken announcements from the main office. Their players join a multicast group on the branch network, as at the main office.
 
@@ -28,14 +28,40 @@ source --239.20.0.1--> MCR A --10.100.0.2:6000--> wg0 ==internet== wg0 --> MCR B
 | 5 tunnel restarts | `wg0` is deleted and made again, first at one end, then at the other, as `wg-quick down` and `up` do | The same. The other outputs of MCR A notice nothing. |
 | 6 crash | The MCR worker at one end is killed | Picture and sound return quickly |
 
-## What we expect to find
+## Measured
 
-These come from the documentation and the code. The measurement must show if they are right.
+`tests/performance/remote_site/measure.py` plays the steps with a real WireGuard tunnel between two network namespaces. One run for each step on 2026-12-23, with `mcrd` of #122. The computer was busy (load 23 to 35).
 
-- **Step 2 probably fails.** At the main office, Linux splits each large packet into two fragments to fit the tunnel. At the branch, MCR reads packets before Linux puts them together, and it drops fragments of UDP. So the branch would get speech but no video. MCR B would count `fragments`, but MCR A would count each copy as sent.
-- **Step 3 depends on the line.** A key frame of 75 KB needs about 30 ms at 20 Mbit/s. An announcement behind it can wait that long. WireGuard probably does not copy the marking to the encrypted packet, so the line cannot put speech in front.
-- **Step 5 at the main office** is the case that #120 changed: MCR A must continue with its other outputs.
-- **Step 5 at the branch** is different: there, `wg0` is an input. The worker must restart when the interface is back. The wait between attempts grows with the length of the absence.
+| Step | Result at the branch |
+| --- | --- |
+| 1 normal | **One packet lost each second**, 10 of 3,520 video packets in 10 s. Each one makes a video frame incomplete. |
+| 2 large packets | **No video at all.** All 3,515 packets lost. Speech was complete. |
+| 3 key frame | Nothing lost because of it. Speech arrived up to 52 ms after it was sent, of which 20 ms is the line. |
+| 4 internet fails | The feed returned 0.9 s after the line |
+| 5 tunnel restarts at the main office | The feed returned 0.3 s after the tunnel. The local output of MCR A lost nothing. |
+| 5 tunnel restarts at the branch | 0.35 s with `PersistentKeepalive = 25` at the branch, **12.5 s without it** |
+| 6 crash | The feed returned in less than 0.1 s, at both ends |
+
+### Step 1: one packet lost each second
+
+MCR B reads packets from the interface and has no socket on the port. So Linux at the branch also gets each packet, finds no program for it, and answers "port unreachable", at most one time each second. At the main office, that answer makes the next `send` of MCR A fail with `ECONNREFUSED` (errno 111). MCR A counts the failure in `tx_err` and drops the copy.
+
+The failed `send` also clears the error. In a separate check, 8 of 1,000 packets were not sent. With one more try after this error, all 1,000 were sent.
+
+### Step 2: no video
+
+Linux at the main office splits each packet into two fragments, because 1,428 bytes do not fit in 1,420. MCR B drops fragments of UDP: `fragments=7010`. MCR A counts each copy as sent, and neither end logs a warning.
+
+### Step 5: the wait without a keepalive
+
+WireGuard sends nothing when its interface is made, unless `PersistentKeepalive` is set. The main office continues with the old session until it notices that no answer comes, after about 15 s. This is WireGuard, not MCR.
+
+### Run it
+
+```bash
+cargo build --release --bins
+sudo python3 tests/performance/remote_site/measure.py target/release
+```
 
 ## Which tests serve it now
 
