@@ -28,7 +28,7 @@ The block limit is the current block count. Thus a new unsafe block makes the ch
 
 | Limit | Value |
 | ----- | ----- |
-| Maximum unsafe blocks in `src/` | 158 |
+| Maximum unsafe blocks in `src/` | 151 |
 | Maximum fraction of lines in `src/` that contain `unsafe` | 0.5% |
 
 ## Checks
@@ -51,7 +51,6 @@ The script fails if the unsafe blocks or the unsafe percentage are more than the
 
 The script also gives these warnings. A warning does not cause a failure.
 
-- An `unsafe fn` that has no `# Safety` text in the three lines before it.
 - A block count that is less than the limit. Then lower the limit to the count.
 - A use of `transmute`.
 - More than five lines with a raw pointer type (`*const`, `*mut`).
@@ -62,7 +61,8 @@ The `lint` job in `.github/workflows/rust.yml` runs the script on each push and 
 
 `just clippy` runs Clippy with `-D warnings`.
 The default Clippy lint `missing_safety_doc` rejects a public `unsafe fn` without a `# Safety` section.
-The file `.clippy.toml` sets no options.
+The lint `undocumented_unsafe_blocks`, which `Cargo.toml` turns on, rejects an unsafe block without a `// SAFETY:` comment directly before it.
+The comment says why the block is safe, not what it does. If you cannot say why, change the code.
 
 ### `just unsafe-report`
 
@@ -86,7 +86,7 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 | `worker/unified_loop/encap.rs` | 4 | `ioctl(SIOCGIFMTU)`. |
 | `worker/rx_ring.rs` | 14 | The capture receive ring: `setsockopt`, `mmap` and `munmap`, reads and writes of the slot headers the kernel shares, `unsafe impl Send`. The test module holds 5 of the blocks. |
 | `supervisor/socket_helpers.rs` | 22 | Socket creation, `setsockopt` and `getsockopt` (including `PACKET_FANOUT`), file descriptor ownership. One of the lines is a documentation comment. |
-| `supervisor/protocol_state.rs` | 17 | `ioctl` for interface flags, `sendto`, `recvmsg`, `recvfrom`, control message access, `AsyncFd::register`. The test module holds 1 of the blocks (`unshare`). |
+| `supervisor/protocol_state.rs` | 10 | `ioctl` for interface flags, `sendto`, `recvfrom`, `AsyncFd::register`. The test module holds 1 of the blocks (`unshare`). |
 | `logging/ringbuffer.rs` | 6 | Access to ring buffer slots through `UnsafeCell`. The file also has one `unsafe impl Sync`. |
 | `supervisor/netlink_monitor.rs` | 7 | Netlink socket: `socket`, `bind`, `recv`, `close`, `AsyncFd::register`. |
 | `worker/mod.rs` | 9 | `prctl(PR_SET_KEEPCAPS)` for the privilege drop, file descriptor ownership. The test module holds 4 of the blocks (`fork`, `prctl`, `_exit`). |
@@ -100,10 +100,10 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
 | Measure | Value |
 | ------- | ----- |
-| Unsafe blocks | 158 |
-| Unsafe lines | 164 |
-| All lines in `src/` | 44077 |
-| Unsafe percentage | 0.37% |
+| Unsafe blocks | 151 |
+| Unsafe lines | 158 |
+| All lines in `src/` | 46079 |
+| Unsafe percentage | 0.34% |
 
 The block count is equal to the limit.
 There is no `unsafe fn` in `src/`.
@@ -153,7 +153,7 @@ pub unsafe fn dangerous_operation() {
 Use this list when you review a change that has unsafe code.
 
 - [ ] The unsafe code is necessary. Safe code cannot do the task.
-- [ ] A `# Safety` section gives the invariants.
+- [ ] A `# Safety` section gives the invariants of an `unsafe fn`, and a `// SAFETY:` comment says why each unsafe block is safe.
 - [ ] The unsafe block is as small as possible.
 - [ ] The code obeys each invariant.
 - [ ] Tests run the unsafe code path.
@@ -162,7 +162,7 @@ Use this list when you review a change that has unsafe code.
 ## Related recipes
 
 - `just unsafe-report`: unsafe code in the dependency tree (`cargo-geiger`).
-- `just audit`: known vulnerabilities in the dependencies (`cargo-audit`).
+- `just audit`: known vulnerabilities in the dependencies (`cargo-deny`).
 
 ## References
 

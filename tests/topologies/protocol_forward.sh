@@ -137,7 +137,6 @@ cat > "$MCR_CONFIG" << 'EOF'
     // IGMP querier on MCR's downstream interface (toward receiver)
     // AF_PACKET receives IGMP reports on veth_out (local side of veth pair)
     igmp: {
-        enabled: true,
         querier_interfaces: ["veth_out"],
         query_interval: 5,
         query_response_interval: 2
@@ -331,7 +330,7 @@ log_info '=== Results ==='
 PASS=true
 
 # Check for IGMP group
-if "$CONTROL_CLIENT_BINARY" --socket-path "$MCR_SOCK" igmp groups 2>/dev/null | grep -q "$MULTICAST_GROUP"; then
+if grep -q "$MULTICAST_GROUP" < <("$CONTROL_CLIENT_BINARY" --socket-path "$MCR_SOCK" igmp groups 2>/dev/null); then
     log_info "✓ IGMP group $MULTICAST_GROUP detected"
 else
     log_error "✗ IGMP group $MULTICAST_GROUP NOT detected"
@@ -339,7 +338,7 @@ else
 fi
 
 # Check for route
-if "$CONTROL_CLIENT_BINARY" --socket-path "$MCR_SOCK" mroute 2>/dev/null | grep -q "$MULTICAST_GROUP"; then
+if grep -q "$MULTICAST_GROUP" < <("$CONTROL_CLIENT_BINARY" --socket-path "$MCR_SOCK" mroute 2>/dev/null); then
     log_info "✓ Multicast route for $MULTICAST_GROUP created"
 else
     log_error "✗ Multicast route for $MULTICAST_GROUP NOT created"

@@ -61,10 +61,8 @@ pub use stats::UnifiedStats;
 use stats::{add_flow, FlowCounters};
 
 // User data ranges for different operation types
-/// `PACKET_VNET_HDR` from linux/if_packet.h. libc defines it for Linux
+/// `PACKET_STATISTICS` from linux/if_packet.h. libc defines it for Linux
 /// targets but not for Android, whose kernel takes the same value.
-const PACKET_VNET_HDR: libc::c_int = 15;
-/// `PACKET_STATISTICS` from linux/if_packet.h, likewise.
 const PACKET_STATISTICS: libc::c_int = 6;
 
 const SHUTDOWN_USER_DATA: u64 = u64::MAX;
@@ -88,6 +86,8 @@ const RECV_BUF_LEN: usize = 2048;
 /// How often a capture socket that reported ENETDOWN is checked for having
 /// lost its device, until it receives a frame again.
 const CAPTURE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often a worker looks for an output interface that does not exist.
+const OUTPUT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// The two ECN bits of an IPv4 TOS byte (RFC 3168).
 const ECN_MASK: u8 = 0x03;
 
@@ -233,6 +233,7 @@ impl std::hash::Hasher for FxHasher {
 }
 
 type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// std's randomly keyed SipHash, run once over the key's bytes in `finish`
 /// instead of once per field. On the egress socket key that costs about 200
@@ -306,6 +307,8 @@ struct Iface {
     info: Option<(i32, [u8; 6])>,
     /// Encap oversize guard: the MTU (None when it cannot be read), once read.
     mtu: Option<Option<u16>>,
+    /// Set while the interface does not exist: when to look for it again.
+    gone_until: Option<Instant>,
 }
 
 impl Iface {
@@ -359,10 +362,11 @@ fn arphrd_of_bound_socket(fd: RawFd) -> Option<u32> {
 /// `getsockname` of a bound AF_PACKET socket, or `None` if `fd` is not one or
 /// the call fails.
 fn bound_packet_addr(fd: RawFd) -> Option<libc::sockaddr_ll> {
-    // SAFETY: an all-zero sockaddr_ll is valid; getsockname fills it and writes
-    // the actual address length back into `len`.
+    // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+    // SAFETY: getsockname writes at most `len` bytes, the size of `addr`, into
+    // `addr`, and the length of the address into `len`.
     let r = unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
     if r != 0 || addr.sll_family != libc::AF_PACKET as u16 {
         return None;
@@ -389,16 +393,13 @@ pub struct UnifiedDataPlane {
     capture_readable: bool,
     // The capture socket's receive ring, or None to read it with recvmmsg.
     rx_ring: Option<super::rx_ring::RxRing>,
-    // Packets queued on the capture socket before its ring was set up; the
-    // ring never sees them, so they are read with recvmmsg first.
-    queued_before_ring: bool,
     decap_poll_armed: bool,
     decap_readable: bool,
     // Bumped whenever the decap listener is replaced or closed.
     decap_generation: u32,
 
-    // Fragmented ESP datagrams awaiting their remaining fragments.
-    esp_reassembly: super::esp_reassembly::EspReassembler,
+    // Fragmented datagrams awaiting their remaining fragments.
+    reassembly: super::reassembly::Reassembler,
 
     // Interface this worker captures on, and the ifindex its capture socket
     // was bound to at startup. The pair stops matching when the interface is
@@ -450,6 +451,9 @@ pub struct UnifiedDataPlane {
     // key (the same flow wrapped toward different interfaces); every one
     // wraps, so each key holds a list.
     encap_rules: FastMap<RuleKey, Vec<Installed>>,
+
+    // Source and destination of each rule that relays UDP.
+    udp_inputs: FastSet<(Option<Ipv4Addr>, Ipv4Addr)>,
 
     // Output interfaces by IfaceId, and their ids by name.
     ifaces: Vec<Iface>,
@@ -604,6 +608,9 @@ impl UnifiedDataPlane {
                 if let Ok(fd_str) = std::env::var("MCR_STATS_PIPE_FD") {
                     if let Ok(stats_fd) = fd_str.parse::<i32>() {
                         // Validate FD exists before using it
+                        // SAFETY: the supervisor sets the variable to a descriptor
+                        // that it opened for this process, so it is not -1, and
+                        // nothing here closes it while it is borrowed.
                         let borrowed_fd = unsafe { BorrowedFd::borrow_raw(stats_fd) };
                         match fcntl(borrowed_fd, FcntlArg::F_GETFD) {
                             Ok(_) => {
@@ -646,30 +653,8 @@ impl UnifiedDataPlane {
             ),
         );
 
-        let vnet_hdr = bound_ifindex != 0 && {
-            let on: libc::c_int = 1;
-            // SAFETY: `on` outlives the call and its size is passed.
-            let r = unsafe {
-                libc::setsockopt(
-                    recv_socket.as_raw_fd(),
-                    libc::SOL_PACKET,
-                    PACKET_VNET_HDR,
-                    &on as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if r < 0 {
-                logger.warning(
-                    Facility::DataPlane,
-                    &format!(
-                        "interface {interface_name}: PACKET_VNET_HDR failed ({}); \
-                         frames whose sender offloads the checksum are relayed unfinished",
-                        std::io::Error::last_os_error()
-                    ),
-                );
-            }
-            r == 0
-        };
+        // The supervisor asks for the header before it makes the ring.
+        let vnet_hdr = super::rx_ring::has_vnet_hdr(recv_socket.as_raw_fd());
 
         let ring = IoUring::new(config.queue_depth)?;
         let wait_flags = wait_flags(&ring);
@@ -682,9 +667,8 @@ impl UnifiedDataPlane {
             decap_poll_armed: false,
             decap_readable: false,
             decap_generation: 0,
-            esp_reassembly: Default::default(),
+            reassembly: Default::default(),
             rx_ring: None,
-            queued_before_ring: false,
             flow_pending: None,
             sock_cache: Vec::with_capacity(SOCK_CACHE_LEN),
             sock_next: 0,
@@ -700,6 +684,7 @@ impl UnifiedDataPlane {
             decap_received: Vec::new(),
             rules: FastMap::default(),
             encap_rules: FastMap::default(),
+            udp_inputs: FastSet::default(),
             ifaces: Vec::new(),
             iface_ids: FastMap::default(),
             flow_counters: SeededMap::default(),
@@ -727,11 +712,10 @@ impl UnifiedDataPlane {
             sent: Vec::new(),
         };
 
-        // Submit initial command read
-        match super::rx_ring::RxRing::new(unified.recv_socket.as_raw_fd()) {
+        // The supervisor made the ring (see `RxRing::create`); map it.
+        match super::rx_ring::RxRing::map(unified.recv_socket.as_raw_fd()) {
             Ok(ring) => {
                 unified.rx_ring = Some(ring);
-                unified.queued_before_ring = true;
                 unified.logger.info(
                     Facility::DataPlane,
                     &format!(
@@ -746,6 +730,7 @@ impl UnifiedDataPlane {
                 &format!("capture: no receive ring ({e}); reading with recvmmsg"),
             ),
         }
+        // Submit initial command read
         unified.submit_command_read()?;
         unified.ring.submit()?;
 
@@ -793,6 +778,7 @@ impl UnifiedDataPlane {
             let port = rule.input_port;
             let installed = self.install(rule);
             self.rules.insert(key, installed);
+            self.refresh_udp_inputs();
             if is_decap {
                 self.ensure_decap_socket(port);
             }
@@ -814,6 +800,7 @@ impl UnifiedDataPlane {
             .map(|(key, _)| *key);
         if let Some(key) = key_to_remove {
             self.rules.remove(&key);
+            self.refresh_udp_inputs();
             self.reconcile_decap_socket();
             return Ok(true);
         }
@@ -851,6 +838,7 @@ impl UnifiedDataPlane {
             ip: None,
             info: None,
             mtu: None,
+            gone_until: None,
         });
         self.iface_ids.insert(Arc::clone(name), id);
         id
@@ -908,6 +896,7 @@ impl UnifiedDataPlane {
                 self.rules.insert(key, installed);
             }
         }
+        self.refresh_udp_inputs();
         self.reconcile_decap_socket();
         Ok(())
     }
@@ -1407,18 +1396,13 @@ impl UnifiedDataPlane {
 
     /// Read one batch from the capture socket and relay it.
     fn drain_capture(&mut self) -> Result<()> {
-        if self.rx_ring.is_some() && !self.queued_before_ring {
+        if self.rx_ring.is_some() {
             return self.drain_ring();
         }
         let mut batch = std::mem::take(&mut self.recv_batch);
         let handled = match batch.recv(self.recv_socket.as_raw_fd()) {
             Ok(n) => {
                 self.capture_readable = n == RECV_BATCH;
-                if self.queued_before_ring && n < RECV_BATCH {
-                    // The queue is empty: read the ring from now on.
-                    self.queued_before_ring = false;
-                    self.capture_readable = true;
-                }
                 let mut handled = Ok(());
                 for (buf, len, truncated) in batch.datagrams(n) {
                     handled = if truncated {
@@ -1522,12 +1506,12 @@ impl UnifiedDataPlane {
             self.stats.bytes_received += bytes_received as u64;
         }
 
-        // A fragment of an ESP datagram a rule wants is held until the
+        // A fragment of a datagram a rule may want is held until the
         // datagram is complete; the reassembled packet is then the frame,
         // so the payload offsets below are taken from the bytes they index.
         let reassembled;
         if self.is_ipv4_fragment(frame) {
-            match self.reassemble_esp(frame) {
+            match self.reassemble(frame) {
                 Some(whole) => {
                     reassembled = whole;
                     frame = &reassembled;
@@ -1545,10 +1529,10 @@ impl UnifiedDataPlane {
             // Once per matched packet, not per output
             self.stats.rules_matched += 1;
         }
-        let sent = self.send_targets(frame);
+        self.send_targets(frame);
 
         self.push_stats_by_count();
-        sent
+        Ok(())
     }
 
     /// Whether `frame` holds an IPv4 fragment (MF set or a nonzero offset).
@@ -1558,34 +1542,65 @@ impl UnifiedDataPlane {
         })
     }
 
-    /// Hold an ESP fragment for a destination an ESP rule matches until its
-    /// datagram is complete, and return the reassembled packet then. Any
-    /// other fragment, or one that cannot be reassembled, is dropped and
-    /// counted.
-    fn reassemble_esp(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+    /// Hold a fragment whose addresses a rule names until its datagram is
+    /// complete, and return the reassembled packet then. Only the first
+    /// fragment holds the UDP port, so the port is matched when the datagram
+    /// is complete. Any other fragment, or one that cannot be reassembled,
+    /// is dropped and counted.
+    #[cold]
+    #[inline(never)]
+    fn reassemble(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
         let ip = packet.get(self.l2_header_len..)?;
-        let wanted = ip.len() >= 20 && ip[9] == 50 && {
-            let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
-            let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
-            lookup_rule(&self.rules, src, dst, 50, 0).is_some()
-                || lookup_rule(&self.encap_rules, src, dst, 50, 0).is_some()
-        };
-        let offer = if wanted {
-            self.esp_reassembly
-                .offer(packet, self.l2_header_len, std::time::Instant::now())
-        } else {
-            super::esp_reassembly::Offer::Dropped
-        };
-        match offer {
-            super::esp_reassembly::Offer::Complete(whole) => Some(whole),
-            super::esp_reassembly::Offer::Held => None,
-            super::esp_reassembly::Offer::Dropped => {
-                if self.config.track_stats {
-                    self.stats.fragments_dropped += 1;
-                }
-                None
+        let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+        let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+        let wanted = match ip[9] {
+            17 => [Some(src), None].into_iter().any(|src| {
+                self.udp_inputs.contains(&(src, dst))
+                    || self.udp_inputs.contains(&(src, Ipv4Addr::UNSPECIFIED))
+            }),
+            50 => {
+                lookup_rule(&self.rules, src, dst, 50, 0).is_some()
+                    || lookup_rule(&self.encap_rules, src, dst, 50, 0).is_some()
             }
+            _ => false,
+        };
+        if !wanted {
+            if self.config.track_stats {
+                self.stats.fragments_dropped += 1;
+            }
+            return None;
         }
+        let offer = self
+            .reassembly
+            .offer(packet, self.l2_header_len, std::time::Instant::now());
+        self.count_dropped_fragments();
+        match offer {
+            super::reassembly::Offer::Complete(whole) => Some(whole),
+            super::reassembly::Offer::Held | super::reassembly::Offer::Dropped => None,
+        }
+    }
+
+    fn count_dropped_fragments(&mut self) {
+        let dropped = self.reassembly.take_dropped();
+        if self.config.track_stats {
+            self.stats.fragments_dropped += dropped;
+        }
+    }
+
+    /// Collect the source and destination of each rule that relays UDP, for
+    /// `reassemble`. Called when the rules have changed.
+    fn refresh_udp_inputs(&mut self) {
+        self.udp_inputs.clear();
+        self.udp_inputs.extend(
+            self.rules
+                .iter()
+                .filter(|((_, _, protocol, _), installed)| {
+                    *protocol == 17
+                        && !installed.rule.outputs.is_empty()
+                        && !matches!(installed.rule.egress, crate::EgressMode::Decap)
+                })
+                .map(|((src, dst, _, _), _)| (*src, *dst)),
+        );
     }
 
     /// Process a received packet and determine where to forward it.
@@ -1914,6 +1929,8 @@ impl UnifiedDataPlane {
 
         // Write length prefix
         while written < 4 {
+            // SAFETY: the kernel reads `4 - written` bytes, which is what is left of
+            // `len_bytes` from `written` on.
             let result = unsafe {
                 libc::write(
                     fd,
@@ -1933,6 +1950,8 @@ impl UnifiedDataPlane {
         // Write payload
         written = 0;
         while written < payload.len() {
+            // SAFETY: the kernel reads `payload.len() - written` bytes, which is what
+            // is left of `payload` from `written` on.
             let result = unsafe {
                 libc::write(
                     fd,
@@ -3542,6 +3561,10 @@ mod tests {
 
     /// Give `dp` a decap listener for `port` on lo, as the supervisor does
     /// before a rule that names the port.
+    ///
+    /// Use a port below 32768 that no other test uses. Linux gives the ports
+    /// from there to any program that asks for a free one, so a fixed port in
+    /// that range is sometimes in use.
     pub(super) fn give_decap_listener(dp: &mut UnifiedDataPlane, port: u16) {
         let (fd, _) = socket_helpers::open_decap_listener("lo", port).unwrap();
         dp.cmd_fds.push_back(fd);
@@ -3618,6 +3641,70 @@ mod tests {
         assert_eq!(dp.sent.len(), 1, "only the packet that fit is relayed");
     }
 
+    /// `packet`, an Ethernet frame, in two fragments split at 16 bytes of
+    /// IP payload.
+    fn split_frame(packet: &[u8]) -> [Vec<u8>; 2] {
+        let fragment = |flags_offset: u16, body: &[u8]| {
+            let mut f = packet[..34].to_vec();
+            f[16..18].copy_from_slice(&((20 + body.len()) as u16).to_be_bytes());
+            f[20..22].copy_from_slice(&flags_offset.to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        };
+        [
+            fragment(0x2000, &packet[34..50]),
+            fragment(2, &packet[50..]),
+        ]
+    }
+
+    /// A UDP datagram in fragments is relayed whole, one time, if a rule
+    /// matches its addresses and its port. Fragments that no rule can match
+    /// are dropped at once and not held.
+    #[test]
+    fn udp_fragments_are_reassembled_for_a_rule_only() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let tx = loopback_capture(&dp);
+        let send = |dp: &mut UnifiedDataPlane, group, port| {
+            for f in split_frame(&make_udp_packet(group, port, [10, 0, 0, 1])) {
+                tx.send(&f).unwrap();
+            }
+            dp.drain_capture().unwrap();
+        };
+        let rule = create_test_rule("udp-1", "239.0.0.1", 5000);
+        dp.add_rule(rule.clone()).unwrap();
+
+        send(&mut dp, [239, 0, 0, 1], 5000);
+        assert_eq!((dp.sent.len(), dp.stats.rules_matched), (1, 1));
+        assert_eq!(dp.stats.fragments_dropped, 0);
+
+        send(&mut dp, [239, 0, 0, 1], 5001); // another port
+        assert_eq!((dp.sent.len(), dp.stats.rules_not_matched), (1, 1));
+
+        send(&mut dp, [239, 0, 0, 2], 5000); // another group
+        assert_eq!(dp.stats.fragments_dropped, 2);
+
+        dp.remove_rule(&rule.rule_id).unwrap();
+        send(&mut dp, [239, 0, 0, 1], 5000);
+        assert_eq!(dp.stats.fragments_dropped, 4);
+
+        // Any destination and any source; then one source, not this one.
+        let any = ForwardingRule {
+            input_group: Ipv4Addr::UNSPECIFIED,
+            ..rule.clone()
+        };
+        dp.sync_rules(vec![any]).unwrap();
+        send(&mut dp, [239, 0, 0, 9], 5000);
+        assert_eq!((dp.sent.len(), dp.stats.fragments_dropped), (2, 4));
+        let other_source = ForwardingRule {
+            input_source: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            ..rule
+        };
+        dp.sync_rules(vec![other_source]).unwrap();
+        send(&mut dp, [239, 0, 0, 1], 5000);
+        assert_eq!((dp.sent.len(), dp.stats.fragments_dropped), (2, 6));
+        assert_eq!(dp.reassembly.pending(), 0);
+    }
+
     /// Replacing the decap listener ends its poll: the ring holds the old
     /// socket, bound to the old port, until the poll ends. The ended poll's
     /// completion carries the old generation and leaves the new
@@ -3625,15 +3712,15 @@ mod tests {
     #[test]
     fn a_replaced_decap_listener_is_no_longer_polled() {
         let (mut dp, _sup) = create_test_data_plane();
-        give_decap_listener(&mut dp, 47311);
-        dp.add_rule(create_decap_rule("dec-1", 47311)).unwrap();
+        give_decap_listener(&mut dp, 27311);
+        dp.add_rule(create_decap_rule("dec-1", 27311)).unwrap();
         dp.arm_polls();
         dp.ring.submit().unwrap(); // the main loop submits in the same pass
         assert!(dp.decap_poll_armed);
         let old = DECAP_POLL_BASE + u64::from(dp.decap_generation);
 
-        give_decap_listener(&mut dp, 47312);
-        dp.sync_rules(vec![create_decap_rule("dec-2", 47312)])
+        give_decap_listener(&mut dp, 27312);
+        dp.sync_rules(vec![create_decap_rule("dec-2", 27312)])
             .unwrap();
         assert!(!dp.decap_poll_armed, "the old poll is not the new one's");
         let mut ended = None;
@@ -3734,7 +3821,7 @@ mod tests {
     /// completions.
     #[test]
     fn a_flooded_capture_socket_does_not_hold_off_commands_or_decap() {
-        const PORT: u16 = 47313;
+        const PORT: u16 = 27313;
         let stats = run_worker(|tx, sup| {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let target = tx.peer_addr().unwrap();
@@ -3750,6 +3837,7 @@ mod tests {
                         let mut iov: libc::iovec = unsafe { std::mem::zeroed() };
                         iov.iov_base = payload.as_mut_ptr().cast();
                         iov.iov_len = payload.len();
+                        // SAFETY: as above.
                         let mut hdrs: [libc::mmsghdr; RECV_BATCH] = unsafe { std::mem::zeroed() };
                         for h in hdrs.iter_mut() {
                             h.msg_hdr.msg_iov = &mut iov;
@@ -3929,8 +4017,8 @@ mod tests {
     fn decap_refork_keeps_the_inner_tos_byte() {
         let (mut dp, _sup) = create_test_data_plane();
         dp.l2_header_len = 0; // layerless ingress (ARPHRD_NONE)
-        give_decap_listener(&mut dp, 45997);
-        dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
+        give_decap_listener(&mut dp, 25997);
+        dp.add_rule(create_decap_rule("dec-refork", 25997)).unwrap();
         let mut relay = create_esp_rule("relay-1", "239.0.0.42");
         relay.input_source = Some("10.0.0.1".parse().unwrap());
         dp.add_rule(relay).unwrap();

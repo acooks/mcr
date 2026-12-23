@@ -567,7 +567,7 @@ pub fn handle_supervisor_command(
         SupervisorCommand::GetStats => {
             // Aggregate stats from all data plane workers
             // Multiple workers may report stats for the same flow (same input_group:port)
-            // With PACKET_FANOUT_CPU, each worker handles a subset of packets, so we sum
+            // With PACKET_FANOUT, each worker handles a subset of packets, so we sum
             // both counters and rates to get the total system throughput
             use std::collections::HashMap as StdHashMap;
 
@@ -767,6 +767,7 @@ pub fn handle_supervisor_command(
                         r.input_interface == new_rule.input_interface
                             && r.input_group == new_rule.input_group
                             && r.input_port == new_rule.input_port
+                            && r.input_source == new_rule.input_source
                     });
                     if exists {
                         skipped += 1;
@@ -1217,6 +1218,39 @@ mod tests {
             CommandAction::BroadcastToDataPlane(RelayCommand::RemoveRule { .. })
         ));
         assert!(master_rules.lock().unwrap().is_empty());
+    }
+
+    /// `config load` skips a rule whose input is in a current rule. A rule
+    /// for another sender has another input, so it is added.
+    #[test]
+    fn a_loaded_rule_for_another_sender_is_added() {
+        let config = |source: &str| {
+            crate::Config::parse(&format!(
+                r#"{{ rules: [{{ input: {{ interface: "lo", group: "232.1.1.1", port: 5000,
+                    source: "{source}" }}, outputs: [] }}] }}"#
+            ))
+            .unwrap()
+        };
+        let master_rules = Mutex::new(HashMap::new());
+        let load = |source: &str| {
+            handle_supervisor_command(
+                crate::SupervisorCommand::LoadConfig {
+                    config: config(source),
+                    replace: false,
+                },
+                &master_rules,
+                &Mutex::new(HashMap::new()),
+                &std::sync::atomic::AtomicU8::new(crate::logging::Severity::Info as u8),
+                &std::sync::RwLock::new(HashMap::new()),
+                &Mutex::new(HashMap::new()),
+                None,
+                None,
+            );
+            master_rules.lock().unwrap().len()
+        };
+        assert_eq!(load("10.0.0.8"), 1);
+        assert_eq!(load("10.0.0.9"), 2, "another sender");
+        assert_eq!(load("10.0.0.9"), 2, "the same sender again");
     }
 
     #[test]

@@ -33,9 +33,12 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
+    // SAFETY: all-zero bytes are a valid `ifreq`.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     let name_bytes = interface_name.as_bytes();
     let copy_len = name_bytes.len().min(libc::IFNAMSIZ - 1);
+    // SAFETY: `copy_len` is at most IFNAMSIZ - 1, so the copy fits in `ifr_name`
+    // and leaves its last byte zero. The two do not overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(
             name_bytes.as_ptr(),
@@ -44,6 +47,8 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
         );
     }
     // ioctl request type differs by libc (c_ulong on glibc, c_int on bionic); `as _` fits both.
+    // SAFETY: `ifr` is a valid `ifreq` that outlives the call, and SIOCGIFMTU
+    // writes only in it.
     let ret = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFMTU as _, &mut ifr) };
     if ret < 0 {
         return Err(anyhow::anyhow!(
@@ -52,6 +57,8 @@ fn get_interface_mtu(interface_name: &str) -> Result<u16> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: SIOCGIFMTU succeeded, so the kernel set `ifru_mtu`. Any bytes are
+    // a valid `c_int`.
     let mtu = unsafe { ifr.ifr_ifru.ifru_mtu };
     Ok(mtu.clamp(0, u16::MAX as libc::c_int) as u16)
 }
@@ -263,9 +270,9 @@ impl UnifiedDataPlane {
             frame.extend_from_slice(inner);
             self.process_received_packet(&frame)?;
             if !self.targets.is_empty() {
-                let sent = self.send_targets(&frame);
+                self.send_targets(&frame);
                 self.push_stats_by_count();
-                return sent;
+                return Ok(());
             }
         }
         if self.targets.is_empty() {
@@ -294,9 +301,9 @@ impl UnifiedDataPlane {
                 }
             }
         }
-        let sent = self.send_targets(inner);
+        self.send_targets(inner);
         self.push_stats_by_count();
-        sent
+        Ok(())
     }
 }
 
@@ -476,8 +483,8 @@ mod tests {
         // body (shim + inner IP frame) through the decap recv completion and
         // expect the inner frame re-emitted at L2.
         let (mut dp, _sup) = create_test_data_plane();
-        give_decap_listener(&mut dp, 45999);
-        dp.add_rule(create_decap_rule("dec-sock", 45999)).unwrap();
+        give_decap_listener(&mut dp, 25999);
+        dp.add_rule(create_decap_rule("dec-sock", 25999)).unwrap();
         assert!(
             dp.decap_socket.is_some(),
             "decap rule must bind the UDP listener"
@@ -511,8 +518,8 @@ mod tests {
         // (the local-delivery fallback) must NOT be used when a rule matches.
         let (mut dp, _sup) = create_test_data_plane();
         dp.l2_header_len = 0; // layerless interface ingress (ARPHRD_NONE)
-        give_decap_listener(&mut dp, 45997);
-        dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
+        give_decap_listener(&mut dp, 25995);
+        dp.add_rule(create_decap_rule("dec-refork", 25995)).unwrap();
 
         // Relay rule for the inner flow: (src 10.0.0.1, 239.0.0.42, ESP).
         let mut relay = create_test_rule("relay-1", "239.0.0.42", 0);
@@ -585,8 +592,8 @@ mod tests {
         // delivering it locally.
         let (mut dp, _sup) = create_test_data_plane();
         dp.l2_header_len = 14; // Ethernet-framed ingress
-        give_decap_listener(&mut dp, 45997);
-        dp.add_rule(create_decap_rule("dec-refork", 45997)).unwrap();
+        give_decap_listener(&mut dp, 25994);
+        dp.add_rule(create_decap_rule("dec-refork", 25994)).unwrap();
 
         // Relay rule for the inner flow: (src 10.0.0.1, 239.0.0.42, ESP).
         let mut relay = create_test_rule("relay-1", "239.0.0.42", 0);
@@ -654,8 +661,8 @@ mod tests {
     #[test]
     fn decap_udp_listener_bad_shim_dropped() {
         let (mut dp, _sup) = create_test_data_plane();
-        give_decap_listener(&mut dp, 45998);
-        dp.add_rule(create_decap_rule("dec-sock2", 45998)).unwrap();
+        give_decap_listener(&mut dp, 25998);
+        dp.add_rule(create_decap_rule("dec-sock2", 25998)).unwrap();
         let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
         let mut dgram = vec![0xDE, 0xAD, crate::ENCAP_SHIM_VERSION, 0];
         dgram.extend_from_slice(&42u32.to_be_bytes());
@@ -672,8 +679,8 @@ mod tests {
     #[test]
     fn the_capture_tap_leaves_a_wrapper_to_the_decap_listener() {
         let (mut dp, _sup) = create_test_data_plane();
-        give_decap_listener(&mut dp, 45000);
-        dp.add_rule(create_decap_rule("dec-1", 45000)).unwrap();
+        give_decap_listener(&mut dp, 25000);
+        dp.add_rule(create_decap_rule("dec-1", 25000)).unwrap();
 
         let inner = make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..].to_vec();
         let mut shim = Vec::new();
@@ -682,7 +689,7 @@ mod tests {
         shim.push(0);
         shim.extend_from_slice(&42u32.to_be_bytes());
         shim.extend_from_slice(&inner);
-        let packet = make_udp_packet_with_payload([10, 0, 0, 2], 45000, [10, 9, 0, 9], &shim);
+        let packet = make_udp_packet_with_payload([10, 0, 0, 2], 25000, [10, 9, 0, 9], &shim);
 
         recv_frame(&mut dp, &packet).unwrap();
 
@@ -696,7 +703,7 @@ mod tests {
     #[test]
     fn a_decap_rule_without_a_listener_from_the_supervisor_binds_none() {
         let (mut dp, _sup) = create_test_data_plane();
-        dp.add_rule(create_decap_rule("dec-none", 47331)).unwrap();
+        dp.add_rule(create_decap_rule("dec-none", 27331)).unwrap();
         assert!(dp.decap_socket.is_none());
     }
 
@@ -705,9 +712,9 @@ mod tests {
     #[test]
     fn the_last_decap_rule_gone_closes_the_listener() {
         let (mut dp, _sup) = create_test_data_plane();
-        give_decap_listener(&mut dp, 47332);
-        dp.add_rule(create_decap_rule("dec-1", 47332)).unwrap();
-        give_decap_listener(&mut dp, 47333);
+        give_decap_listener(&mut dp, 27332);
+        dp.add_rule(create_decap_rule("dec-1", 27332)).unwrap();
+        give_decap_listener(&mut dp, 27333);
         assert!(dp.remove_rule("dec-1").unwrap());
         assert!(dp.decap_socket.is_none());
         assert!(dp.decap_received.is_empty());
@@ -760,7 +767,7 @@ mod tests {
 
     #[test]
     fn a_decap_listener_sent_on_the_command_stream_unwraps() {
-        a_sent_listener_unwraps(47334, false);
+        a_sent_listener_unwraps(27334, false);
     }
 
     /// A decap rule on a port below 1024 unwraps, though the worker cannot
@@ -780,8 +787,8 @@ mod tests {
     #[test]
     fn decap_udp_listener_truncated_shim_dropped() {
         let (mut dp, _sup) = create_test_data_plane();
-        give_decap_listener(&mut dp, 45996);
-        dp.add_rule(create_decap_rule("dec-short", 45996)).unwrap();
+        give_decap_listener(&mut dp, 25996);
+        dp.add_rule(create_decap_rule("dec-short", 25996)).unwrap();
         let mut dgram = crate::ENCAP_SHIM_MAGIC.to_be_bytes().to_vec();
         dgram.push(crate::ENCAP_SHIM_VERSION);
         dgram.push(0);

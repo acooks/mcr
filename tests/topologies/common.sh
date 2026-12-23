@@ -159,11 +159,6 @@ ensure_binaries_built() {
     fi
 }
 
-# Default test parameters
-DEFAULT_PACKET_SIZE=1400      # Leaves room for headers (UDP 8 + IP 20 + Ethernet 14)
-DEFAULT_PACKET_COUNT=1000000  # 1M packets for quick tests
-DEFAULT_SEND_RATE=500000      # 500k pps target
-
 # Timeout constants (in seconds) - can be overridden before sourcing
 TIMEOUT_INTERFACE_READY="${TIMEOUT_INTERFACE_READY:-5}"    # Wait for interface UP state
 TIMEOUT_BRIDGE_FORWARD="${TIMEOUT_BRIDGE_FORWARD:-10}"     # Wait for bridge STP forwarding
@@ -266,7 +261,8 @@ wait_for_bridge_forwarding() {
     local ports=("$@")
 
     local timeout=$TIMEOUT_BRIDGE_FORWARD
-    local start=$(date +%s)
+    local start
+    start=$(date +%s)
 
     log_info "Waiting for bridge $bridge ports to reach forwarding state..."
 
@@ -274,7 +270,8 @@ wait_for_bridge_forwarding() {
         while true; do
             # Get port state from bridge link output
             # State can be: disabled, blocking, listening, learning, forwarding
-            local state=$(sudo ip netns exec "$netns" bridge link show dev "$port" 2>/dev/null | grep -oP 'state \K\w+' || echo "unknown")
+            local state
+            state=$(sudo ip netns exec "$netns" bridge link show dev "$port" 2>/dev/null | grep -oP 'state \K\w+' || echo "unknown")
 
             if [ "$state" = "forwarding" ]; then
                 log_info "Bridge port $port is forwarding"
@@ -327,7 +324,7 @@ start_mcr() {
             elapsed=$((elapsed + 1))
         done
         # Ensure interface is UP
-        while ! sudo ip netns exec "$netns" ip link show "$interface" | grep -q 'state UP'; do
+        while ! grep -q 'state UP' < <(sudo ip netns exec "$netns" ip link show "$interface"); do
             if [ $elapsed -ge $((timeout * 2)) ]; then
                 log_error "Timeout waiting for interface $interface to be UP in namespace $netns"
                 return 1
@@ -376,7 +373,8 @@ start_mcr() {
 wait_for_sockets() {
     log_info "Waiting for MCR instances to start..."
     local timeout=$TIMEOUT_SOCKET_READY
-    local start=$(date +%s)
+    local start
+    start=$(date +%s)
 
     for socket in "$@"; do
         # Derive log file from socket path (e.g., /tmp/mcr1.sock -> /tmp/mcr1.log)
@@ -499,7 +497,8 @@ extract_stat() {
     # For ingress stats, prefer FINAL stats for accuracy
     if [[ "$stat_type" == "STATS:Ingress" ]]; then
         # Try to get FINAL stats first (old format)
-        local final_value=$(grep "\[STATS:Ingress FINAL\]" "$log_file" | tail -1 | grep -oP "$field=\K[0-9]+" || echo "")
+        local final_value
+        final_value=$(grep "\[STATS:Ingress FINAL\]" "$log_file" | tail -1 | grep -oP "$field=\K[0-9]+" || echo "")
         if [ -n "$final_value" ]; then
             echo "$final_value"
             return
@@ -519,7 +518,8 @@ extract_stat() {
     # For egress stats
     if [[ "$stat_type" == "STATS:Egress" ]]; then
         # Try to get FINAL stats first (old format)
-        local final_value=$(grep "\[STATS:Egress FINAL\]" "$log_file" | tail -1 | grep -oP "$field=\K[0-9]+" || echo "")
+        local final_value
+        final_value=$(grep "\[STATS:Egress FINAL\]" "$log_file" | tail -1 | grep -oP "$field=\K[0-9]+" || echo "")
         if [ -n "$final_value" ]; then
             echo "$final_value"
             return
@@ -555,7 +555,8 @@ validate_stat() {
     local min_value="$4"
     local description="$5"
 
-    local actual=$(extract_stat "$log_file" "$stat_type" "$field")
+    local actual
+    actual=$(extract_stat "$log_file" "$stat_type" "$field")
 
     if [ "$actual" -ge "$min_value" ]; then
         log_info "✅ $description: $actual (>= $min_value)"
@@ -575,7 +576,8 @@ validate_stat_max() {
     local max_value="$4"
     local description="$5"
 
-    local actual=$(extract_stat "$log_file" "$stat_type" "$field")
+    local actual
+    actual=$(extract_stat "$log_file" "$stat_type" "$field")
 
     if [ "$actual" -le "$max_value" ]; then
         log_info "✅ $description: $actual (<= $max_value)"
@@ -598,7 +600,8 @@ validate_stat_percent() {
     local description="$6"
 
     local min_value=$((expected * percent / 100))
-    local actual=$(extract_stat "$log_file" "$stat_type" "$field")
+    local actual
+    actual=$(extract_stat "$log_file" "$stat_type" "$field")
 
     if [ "$actual" -ge "$min_value" ]; then
         log_info "✅ $description: $actual (>= ${percent}% of $expected)"
@@ -620,7 +623,8 @@ validate_stat_range() {
     local max_value="$5"
     local description="$6"
 
-    local actual=$(extract_stat "$log_file" "$stat_type" "$field")
+    local actual
+    actual=$(extract_stat "$log_file" "$stat_type" "$field")
 
     if [ "$actual" -ge "$min_value" ] && [ "$actual" -le "$max_value" ]; then
         log_info "✅ $description: $actual (in range [$min_value, $max_value])"
@@ -736,12 +740,13 @@ wait_for_pim_neighbor() {
     local socket="$1"
     local neighbor_ip="$2"
     local timeout="${3:-20}"
-    local start=$(date +%s)
+    local start
+    start=$(date +%s)
 
     log_info "Waiting for PIM neighbor $neighbor_ip..."
 
     while true; do
-        if "$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null | grep -q "$neighbor_ip"; then
+        if grep -q "$neighbor_ip" < <("$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null); then
             log_info "PIM neighbor $neighbor_ip discovered"
             return 0
         fi
@@ -763,12 +768,13 @@ wait_for_pim_neighbor_expiry() {
     local socket="$1"
     local neighbor_ip="$2"
     local timeout="${3:-120}"
-    local start=$(date +%s)
+    local start
+    start=$(date +%s)
 
     log_info "Waiting for PIM neighbor $neighbor_ip to expire..."
 
     while true; do
-        if ! "$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null | grep -q "$neighbor_ip"; then
+        if ! grep -q "$neighbor_ip" < <("$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null); then
             log_info "PIM neighbor $neighbor_ip expired"
             return 0
         fi
@@ -782,33 +788,41 @@ wait_for_pim_neighbor_expiry() {
     done
 }
 
-# Wait for MSDP peer to reach Active or Established state
-# Usage: wait_for_msdp_peer_active <socket> <peer_ip> [timeout]
-# Example: wait_for_msdp_peer_active /tmp/mcr1.sock 10.3.0.2 30
-wait_for_msdp_peer_active() {
+# Print the state of an MSDP peer: disabled, connecting or established.
+# Prints nothing if there is no such peer or no reply.
+# Usage: msdp_peer_state <socket> <peer_ip>
+msdp_peer_state() {
+    "$CONTROL_CLIENT_BINARY" --socket-path "$1" msdp peers 2>/dev/null | python3 -c '
+import json, sys
+try:
+    peers = json.load(sys.stdin)["MsdpPeers"]
+except (ValueError, KeyError):
+    peers = []
+print(*(p["state"] for p in peers if p["address"] == sys.argv[1]))
+' "$2" || true
+}
+
+# Wait until the session with an MSDP peer is established
+# Usage: wait_for_msdp_peer_established <socket> <peer_ip> [timeout]
+# Example: wait_for_msdp_peer_established /tmp/mcr1.sock 10.3.0.2 30
+wait_for_msdp_peer_established() {
     local socket="$1"
     local peer_ip="$2"
     local timeout="${3:-30}"
-    local start=$(date +%s)
+    local start state
+    start=$(date +%s)
 
-    log_info "Waiting for MSDP peer $peer_ip to become Active/Established..."
+    log_info "Waiting for the session with MSDP peer $peer_ip..."
 
     while true; do
-        local peer_output
-        peer_output=$("$CONTROL_CLIENT_BINARY" --socket-path "$socket" msdp peers 2>/dev/null || echo "")
-
-        # Check if peer is in Active, Established, or connected state (case-insensitive)
-        # MSDP states: disabled -> connecting -> established -> active
-        if echo "$peer_output" | grep -q "$peer_ip"; then
-            if echo "$peer_output" | grep -qiE "(active|established)"; then
-                log_info "MSDP peer $peer_ip is Active/Established"
-                return 0
-            fi
+        state=$(msdp_peer_state "$socket" "$peer_ip")
+        if [ "$state" = "established" ]; then
+            log_info "MSDP peer $peer_ip is established after $(($(date +%s) - start)) s"
+            return 0
         fi
 
         if [ "$(($(date +%s) - start))" -gt "$timeout" ]; then
-            log_error "Timeout waiting for MSDP peer $peer_ip to become Active/Established"
-            echo "$peer_output" >&2
+            log_error "MSDP peer $peer_ip is not established after $timeout s. State: ${state:-no such peer}"
             return 1
         fi
 
@@ -827,7 +841,7 @@ verify_msdp_sa_entry() {
     local sa_output
     sa_output=$("$CONTROL_CLIENT_BINARY" --socket-path "$socket" msdp sa-cache 2>/dev/null || echo "")
 
-    if echo "$sa_output" | grep -q "$source" && echo "$sa_output" | grep -q "$group"; then
+    if grep -q "$source" <<< "$sa_output" && grep -q "$group" <<< "$sa_output"; then
         log_info "✅ MSDP SA entry found: ($source, $group)"
         return 0
     else
@@ -846,7 +860,8 @@ wait_for_msdp_sa_entry() {
     local source="$2"
     local group="$3"
     local timeout="${4:-20}"
-    local start=$(date +%s)
+    local start
+    start=$(date +%s)
 
     log_info "Waiting for MSDP SA entry ($source, $group)..."
 
@@ -854,7 +869,7 @@ wait_for_msdp_sa_entry() {
         local sa_output
         sa_output=$("$CONTROL_CLIENT_BINARY" --socket-path "$socket" msdp sa-cache 2>/dev/null || echo "")
 
-        if echo "$sa_output" | grep -q "$source" && echo "$sa_output" | grep -q "$group"; then
+        if grep -q "$source" <<< "$sa_output" && grep -q "$group" <<< "$sa_output"; then
             log_info "MSDP SA entry ($source, $group) found"
             return 0
         fi
@@ -877,12 +892,13 @@ wait_for_igmp_group() {
     local socket="$1"
     local group="$2"
     local timeout="${3:-15}"
-    local start=$(date +%s)
+    local start
+    start=$(date +%s)
 
     log_info "Waiting for IGMP group $group..."
 
     while true; do
-        if "$CONTROL_CLIENT_BINARY" --socket-path "$socket" igmp groups 2>/dev/null | grep -q "$group"; then
+        if grep -q "$group" < <("$CONTROL_CLIENT_BINARY" --socket-path "$socket" igmp groups 2>/dev/null); then
             log_info "IGMP group $group detected"
             return 0
         fi
@@ -904,12 +920,13 @@ wait_for_mroute() {
     local socket="$1"
     local group="$2"
     local timeout="${3:-15}"
-    local start=$(date +%s)
+    local start
+    start=$(date +%s)
 
     log_info "Waiting for multicast route for $group..."
 
     while true; do
-        if "$CONTROL_CLIENT_BINARY" --socket-path "$socket" mroute 2>/dev/null | grep -q "$group"; then
+        if grep -q "$group" < <("$CONTROL_CLIENT_BINARY" --socket-path "$socket" mroute 2>/dev/null); then
             log_info "Multicast route for $group found"
             return 0
         fi
@@ -947,7 +964,7 @@ verify_pim_dr() {
     neighbors_output=$("$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null || echo "")
 
     # Check if the expected DR is marked as DR in the output
-    if echo "$neighbors_output" | grep -q "DR.*$expected_dr\|$expected_dr.*DR\|is_dr.*true"; then
+    if grep -q "DR.*$expected_dr\|$expected_dr.*DR\|is_dr.*true" <<< "$neighbors_output"; then
         log_info "✅ DR election correct: $expected_dr is DR"
         return 0
     else

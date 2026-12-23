@@ -70,6 +70,7 @@ Obey the [Unsafe Code Policy](UNSAFE_CODE_POLICY.md).
 ### Dependencies
 
 Add a dependency only when it is necessary. Examine its performance, its security record and its maintenance status first.
+`just audit` rejects a dependency with a known vulnerability, with a licence that `deny.toml` does not list, or from a source other than crates.io.
 
 ## Environment
 
@@ -93,10 +94,13 @@ A pull request must pass both jobs before the merge.
 | Job | Checks |
 | --- | ------ |
 | `test` | `just test` |
-| `lint` | `cargo fmt --all -- --check`, `rumdl check`, Clippy with `-D warnings`, `cargo audit`, `cargo outdated` |
+| `lint` | `just lint` and `just audit` |
 
-A failure of `cargo outdated` does not fail the `lint` job.
+The `justfile` defines each check. The `lint` job, the pre-commit hook and the nightly run call the same recipes.
+
+The lint tools are always the newest version. Thus a new rule can fail a pull request that did not cause it. Correct what the rule finds.
+Each night, `nightly.yml` runs the same checks with the newest stable Rust. If only that run fails, correct what it finds and raise the version in `rust-toolchain.toml`.
 
 Install the pre-commit hook with `just setup-hooks`.
 Before each commit, the hook checks the format, runs Clippy, and runs the library unit tests.
-If `rumdl` is installed, the hook also lints the staged Markdown files.
+If a Markdown file is staged, the hook also runs `just lint-docs`.

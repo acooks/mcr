@@ -240,6 +240,8 @@ impl UnifiedDataPlane {
         }
 
         self.count_capture_drops();
+        self.reassembly.sweep(now);
+        self.count_dropped_fragments();
         let elapsed_ms = now.duration_since(self.start_time).as_millis();
         self.logger.info(
             Facility::DataPlane,
@@ -398,6 +400,8 @@ mod tests {
     use super::super::RECV_BATCH;
     use super::*;
     use crate::supervisor::socket_helpers;
+    use crate::worker::packet_parser::VNET_HDR_LEN;
+    use crate::worker::rx_ring::{RxRing, FRAMES};
     use socket2::Socket;
     use std::net::Ipv4Addr;
     use std::os::fd::{FromRawFd, IntoRawFd};
@@ -592,10 +596,49 @@ mod tests {
         );
     }
 
-    /// Frames the kernel drops from a full capture queue are counted. The
-    /// capture socket's buffer is cut to the kernel's minimum, so most of
-    /// 200 frames sent into its veth without reading are dropped there.
-    /// The count balances: dropped plus still queued is 200. (The kernel's
+    /// No frame reaches the capture socket before its filter is on: with a
+    /// flood of frames that the filter refuses, each new socket is empty.
+    #[test]
+    #[ignore]
+    fn a_new_capture_socket_never_holds_an_unfiltered_frame() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let unfiltered = in_netns(
+            &[
+                "ip link add nf0 type veth peer name nf1",
+                "ip link set nf0 up",
+                "ip link set nf1 up",
+            ],
+            || {
+                let logger = crate::logging::Logger::stderr_json();
+                let sender = Socket::from(witness_tap("nf1"));
+                let mut frame = [0xffu8; 64];
+                frame[12..14].copy_from_slice(&[0x88, 0xb5]);
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            let _ = sender.send(&frame);
+                        }
+                    });
+                    let mut unfiltered = 0;
+                    for _ in 0..100 {
+                        let (capture, _, _) =
+                            socket_helpers::create_af_packet_socket("nf0", None, &logger).unwrap();
+                        let ring = RxRing::map(capture.as_raw_fd()).unwrap();
+                        unfiltered += usize::from(ring.ready());
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    unfiltered
+                })
+            },
+        );
+        assert_eq!(unfiltered, 0, "sockets of 100 with an unfiltered frame");
+    }
+
+    /// Frames the kernel drops from a full receive ring are counted. More
+    /// frames than the ring has slots are sent into its veth without reading,
+    /// so the rest are dropped there. The count balances: dropped plus still
+    /// in the ring is the number sent. (The kernel's
     /// `tp_packets` would not: it includes the drops.) A second read adds
     /// nothing because the first reset the kernel's count. The filter takes
     /// only the test's ethertype: a new link also carries the kernel's own
@@ -603,6 +646,7 @@ mod tests {
     #[test]
     #[ignore]
     fn frames_dropped_from_a_full_capture_queue_are_counted() {
+        const SENT: usize = FRAMES + 200;
         let (dropped, again, queued) = in_netns(
             &[
                 "ip link add cq0 type veth peer name cq1",
@@ -643,7 +687,6 @@ mod tests {
                 crate::worker::tap_filter::attach(capture.as_raw_fd(), &only_test_frames).unwrap();
                 // SAFETY: the fd was just made and is owned by nothing else.
                 let capture = unsafe { Socket::from_raw_fd(capture.into_raw_fd()) };
-                capture.set_recv_buffer_size(0).unwrap();
                 let (mut dp, _sup) = create_test_data_plane();
                 dp.recv_socket = capture;
                 let sender = witness_tap("cq1");
@@ -654,7 +697,7 @@ mod tests {
                     &[0xab; 1000],
                 ]
                 .concat();
-                for _ in 0..200 {
+                for _ in 0..SENT {
                     // SAFETY: send reads frame.len() bytes from frame.
                     unsafe {
                         libc::send(sender.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0)
@@ -663,25 +706,17 @@ mod tests {
                 dp.count_capture_drops();
                 let dropped = dp.stats.capture_dropped;
                 dp.count_capture_drops();
-                let mut queued = 0;
-                let mut buf = [0u8; 2048];
-                // SAFETY: recv writes at most buf.len() bytes into buf.
-                while unsafe {
-                    libc::recv(
-                        dp.recv_socket.as_raw_fd(),
-                        buf.as_mut_ptr().cast(),
-                        buf.len(),
-                        libc::MSG_DONTWAIT,
-                    )
-                } > 0
-                {
-                    queued += 1;
-                }
+                let mut ring = RxRing::map(dp.recv_socket.as_raw_fd()).unwrap();
+                let queued = ring.take(VNET_HDR_LEN, SENT, |_, _| true);
                 (dropped, dp.stats.capture_dropped, queued)
             },
         );
-        assert!(dropped > 150, "dropped {dropped} of 200");
-        assert_eq!(dropped + queued, 200, "dropped {dropped}, queued {queued}");
+        assert!(dropped > 150, "dropped {dropped} of {SENT}");
+        assert_eq!(
+            dropped as usize + queued,
+            SENT,
+            "dropped {dropped}, queued {queued}"
+        );
         assert_eq!(again, dropped, "a second read adds nothing");
     }
 }

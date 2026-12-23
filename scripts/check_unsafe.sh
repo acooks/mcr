@@ -9,7 +9,7 @@ set -euo pipefail
 # "unsafe {". A new unsafe block makes the check fail. To add one, raise
 # this value and the value in developer_docs/UNSAFE_CODE_POLICY.md in the
 # same commit, and give the reason in the commit message.
-MAX_UNSAFE_BLOCKS=158       # Maximum allowed unsafe blocks in src/
+MAX_UNSAFE_BLOCKS=151       # Maximum allowed unsafe blocks in src/
 MAX_UNSAFE_PERCENTAGE=0.5   # Maximum percentage of codebase with unsafe
 
 # Colors
@@ -49,18 +49,6 @@ if awk -v p="$UNSAFE_PERCENTAGE" -v m="$MAX_UNSAFE_PERCENTAGE" 'BEGIN { exit !(p
     echo -e "\n${RED}❌ FAIL: Unsafe code percentage too high!${NC}"
     echo "  Found: ${UNSAFE_PERCENTAGE}%, Maximum allowed: ${MAX_UNSAFE_PERCENTAGE}%"
     FAIL=1
-fi
-
-# Check for unsafe functions without safety documentation
-echo -e "\n${BLUE}Checking for undocumented unsafe functions...${NC}"
-UNDOCUMENTED=$(grep -B 3 "pub unsafe fn\|pub(crate) unsafe fn\|unsafe fn" src/ -r --include="*.rs" | \
-    grep -v "# Safety" | \
-    grep "unsafe fn" || true)
-
-if [ -n "$UNDOCUMENTED" ]; then
-    echo -e "${YELLOW}⚠️  WARNING: Found unsafe functions without '# Safety' documentation:${NC}"
-    echo "$UNDOCUMENTED" | grep "unsafe fn"
-    echo -e "\n${YELLOW}Consider adding safety documentation to these functions.${NC}"
 fi
 
 if [ "$UNSAFE_BLOCKS" -lt "$MAX_UNSAFE_BLOCKS" ]; then

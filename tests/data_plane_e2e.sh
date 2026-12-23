@@ -35,7 +35,6 @@ LISTENER_OUTPUT_FILE="/tmp/mcr_e2e_listener_${TEST_ID}.txt"
 # Network configuration
 IP_IN_HOST="192.168.100.1/24"
 IP_IN_NS="192.168.100.2/24"
-IP_IN_NS_ADDR="192.168.100.2"  # Without CIDR for traffic generator
 IP_IN_HOST_ADDR="192.168.100.1"  # Without CIDR for host-side generator
 IP_OUT_HOST="192.168.101.1/24"
 IP_OUT_HOST_ADDR="192.168.101.1"  # Without CIDR for host-side listener
@@ -135,7 +134,6 @@ sudo ip netns exec "$NS_NAME" "$RELAY_BINARY" supervisor \
     --control-socket-path "$SUPERVISOR_SOCKET" \
     --num-workers 1 \
     --interface "$INPUT_INTERFACE" &
-SUPERVISOR_PID=$!
 
 echo "--- Waiting for supervisor socket to be created ---"
 WAIT_START_TIME=$(date +%s)

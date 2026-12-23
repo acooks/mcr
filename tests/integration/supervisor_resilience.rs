@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
+use crate::common::packet::{inject_multicast, ipv4_dst, ipv4_payload, udp_datagram, Capture};
 use crate::common::{is_process_running, ControlClient, McrInstance, NetworkNamespace, VethPair};
 
 /// Helper to forcibly kill a worker process by PID and wait for it to die
@@ -235,99 +236,120 @@ async fn test_rules_persist_after_worker_restart() -> Result<()> {
     Ok(())
 }
 
-/// Test: Supervisor handles multiple simultaneous worker failures
+/// Purpose: when the workers of several interfaces die at the same moment,
+/// MCR brings them all back, with their rules.
 ///
-/// Starts supervisor with multiple workers, kills all of them, and
-/// verifies the supervisor restarts all of them.
+/// Two input interfaces have a rule and a worker each. Both workers are
+/// killed. Within 10 s, both interfaces must have a new worker and relay
+/// packets again. The 10 s only say that recovery happens: how fast it must
+/// be is not decided here.
 #[tokio::test]
 async fn test_supervisor_handles_multiple_worker_failures() -> Result<()> {
     require_root!();
-
-    // Start with multiple workers
-    let num_workers = 2u32;
-    let mcr = McrInstance::builder()
-        .num_workers(num_workers)
-        .start_async()
-        .await
-        .context("Failed to start supervisor")?;
-
+    const LIMIT: Duration = Duration::from_secs(10);
+    let ns = NetworkNamespace::enter()?;
+    ns.enable_loopback().await?;
+    // MCR has the ends in0p, in1p and outp.
+    let mut links = Vec::new();
+    for (n, end) in ["in0", "in1", "out"].into_iter().enumerate() {
+        let mcr_end = format!("{end}p");
+        let link = VethPair::create(end, &mcr_end).await?;
+        link.set_addr(end, &format!("10.0.{n}.1/24"))
+            .await?
+            .set_addr(&mcr_end, &format!("10.0.{n}.2/24"))
+            .await?
+            .up()
+            .await?;
+        links.push(link);
+    }
+    let mcr = McrInstance::builder().start_async().await?;
     let client = ControlClient::new(mcr.control_socket());
 
-    sleep(Duration::from_millis(500)).await;
-
-    // Add a rule first to trigger worker spawning (lazy spawn mode)
-    let rule = ForwardingRule {
-        rule_id: "multi-failure-test-rule".to_string(),
-        name: Some("multi-failure-test".to_string()),
-        input_interface: "lo".to_string(),
-        input_group: "239.0.0.1".parse()?,
-        input_port: 5000,
-        input_protocol: 17,
-        input_source: None,
-        outputs: vec![],
-        egress: multicast_relay::EgressMode::Republish,
-        ttl_policy: multicast_relay::TtlPolicy::Decrement,
-        source: RuleSource::Static,
-    };
-    client.add_rule(rule).await?;
-    println!("[TEST] Rule added to trigger worker spawning");
-
-    sleep(Duration::from_millis(500)).await;
-
-    // Get original worker PIDs
-    let original_workers = client.list_workers().await?;
-    let original_dp_workers: Vec<_> = original_workers
-        .iter()
-        .filter(|w| w.worker_type == "DataPlane")
-        .collect();
-
-    let worker_count = original_dp_workers.len();
-    println!("[TEST] Started with {} data plane workers", worker_count);
-
-    if worker_count < 2 {
-        println!("[TEST] Skipping multi-failure test: need at least 2 workers");
-        return Ok(());
+    // Input link, group of the packets, group of the copies
+    let flows = [
+        (
+            "in0",
+            Ipv4Addr::new(239, 1, 1, 1),
+            Ipv4Addr::new(239, 2, 1, 1),
+        ),
+        (
+            "in1",
+            Ipv4Addr::new(239, 1, 1, 2),
+            Ipv4Addr::new(239, 2, 1, 2),
+        ),
+    ];
+    for (link, group, copy) in flows {
+        let rule = ForwardingRule {
+            rule_id: format!("rule-{link}"),
+            name: None,
+            input_interface: format!("{link}p"),
+            input_group: group,
+            input_port: 5000,
+            input_protocol: 17,
+            input_source: None,
+            outputs: vec![OutputDestination {
+                group: copy,
+                port: 5000,
+                interface: "outp".into(),
+                ttl: None,
+                source_ip: None,
+                dst_mac: None,
+            }],
+            egress: multicast_relay::EgressMode::Republish,
+            ttl_policy: multicast_relay::TtlPolicy::Decrement,
+            source: RuleSource::Static,
+        };
+        client.add_rule(rule).await?;
     }
 
-    let original_pids: std::collections::HashSet<u32> =
-        original_dp_workers.iter().map(|w| w.pid).collect();
-    println!("[TEST] Original PIDs: {:?}", original_pids);
-
-    // Kill all data plane workers
-    for worker in &original_dp_workers {
-        kill_worker(worker.pid).await?;
-    }
-    println!("[TEST] All {} workers killed", worker_count);
-
-    // Wait for all to be restarted (up to 10 seconds)
-    for attempt in 0..100 {
-        sleep(Duration::from_millis(100)).await;
-
-        if let Ok(current_workers) = client.list_workers().await {
-            let current_dp_workers: Vec<_> = current_workers
-                .iter()
-                .filter(|w| w.worker_type == "DataPlane")
-                .collect();
-            let current_pids: std::collections::HashSet<u32> =
-                current_dp_workers.iter().map(|w| w.pid).collect();
-
-            // Check if all original PIDs have been replaced
-            if current_pids.len() >= worker_count
-                && current_pids.is_disjoint(&original_pids)
-                && current_dp_workers.iter().all(|w| is_process_running(w.pid))
-            {
-                println!(
-                    "[TEST] All workers restarted after {} attempts. New PIDs: {:?}",
-                    attempt + 1,
-                    current_pids
+    let wire = Capture::open("out")?;
+    // Send on each link until a copy arrives, or fail at the deadline.
+    let all_relay = |when: &str, deadline: Instant| -> Result<()> {
+        for (link, group, copy) in flows {
+            let packet = udp_datagram(Ipv4Addr::new(10, 0, 9, 9), group, 5000, when.as_bytes());
+            let is_copy = |ip: &[u8]| {
+                ipv4_dst(ip) == copy && ipv4_payload(ip).get(8..) == Some(when.as_bytes())
+            };
+            loop {
+                inject_multicast(link, &packet)?;
+                let seen = wire.collect_until(Duration::from_millis(100), is_copy);
+                if seen.last().is_some_and(|ip| is_copy(ip)) {
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "{link} does not relay {when} the workers were killed"
                 );
-                println!("[TEST] Multiple worker failures test PASSED");
-                return Ok(());
             }
         }
+        Ok(())
+    };
+    all_relay("before", Instant::now() + LIMIT)?;
+
+    let mut old = Vec::new();
+    for (link, ..) in flows {
+        let pid = worker_pid(&client, &format!("{link}p")).await;
+        old.push(pid.with_context(|| format!("no worker for {link}p"))?);
+    }
+    assert_ne!(old[0], old[1], "each interface has a worker of its own");
+    for pid in &old {
+        kill(Pid::from_raw(*pid as i32), Signal::SIGKILL)?;
     }
 
-    anyhow::bail!("Supervisor did not restart all workers within timeout")
+    let deadline = Instant::now() + LIMIT;
+    for (link, ..) in flows {
+        while !worker_pid(&client, &format!("{link}p"))
+            .await
+            .is_some_and(|pid| !old.contains(&pid) && is_process_running(pid))
+        {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "{link}p has no new worker {LIMIT:?} after both workers were killed"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    all_relay("after", deadline)
 }
 
 /// Test: Worker spawns when interface appears after rule is added
@@ -575,6 +597,7 @@ fn mac(s: &str) -> [u8; 6] {
 
 fn ifindex(name: &str) -> Result<i32> {
     let c = std::ffi::CString::new(name)?;
+    // SAFETY: the name is a C string that outlives the call.
     let i = unsafe { libc::if_nametoindex(c.as_ptr()) };
     if i == 0 {
         anyhow::bail!("no interface {}", name);
@@ -585,15 +608,20 @@ fn ifindex(name: &str) -> Result<i32> {
 /// AF_PACKET socket bound to `name`, receiving ETH_P_ALL.
 fn packet_socket(name: &str) -> Result<OwnedFd> {
     let proto = (libc::ETH_P_ALL as u16).to_be();
+    // SAFETY: `socket` takes no pointers.
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto as i32) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("AF_PACKET socket");
     }
+    // SAFETY: the socket was opened above, and nothing else owns it.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
     let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
     sll.sll_protocol = proto;
     sll.sll_ifindex = ifindex(name)?;
+    // SAFETY: the address is a valid `sockaddr_ll` that outlives the call, and
+    // its size is passed.
     let r = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -608,6 +636,8 @@ fn packet_socket(name: &str) -> Result<OwnedFd> {
         tv_sec: 0,
         tv_usec: 100_000,
     };
+    // SAFETY: the kernel only reads `tv`, which outlives the call, and its size
+    // is passed.
     unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
@@ -675,6 +705,7 @@ fn send_frames(src: &str, flow: Flow, seq: u32, count: u32, gap: Duration) -> Re
     let fd = packet_socket(src)?;
     for s in seq..seq + count {
         let f = flow.frame(s);
+        // SAFETY: the kernel reads `f.len()` bytes of `f`.
         unsafe {
             libc::send(
                 fd.as_raw_fd(),
@@ -700,8 +731,11 @@ fn start_counter(
         let mut seen = HashSet::new();
         let mut buf = [0u8; 2048];
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: all-zero bytes are a valid `sockaddr_ll`.
             let mut sll: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
             let mut len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            // SAFETY: the kernel writes at most `buf.len()` bytes into `buf` and at most
+            // `len` bytes, the size of `sll`, into `sll`.
             let n = unsafe {
                 libc::recvfrom(
                     fd.as_raw_fd(),
@@ -904,6 +938,18 @@ impl Rig {
         assert_eq!(n, 1, "in0 worker respawned {n} times, want exactly 1");
         Ok(())
     }
+
+    /// Final checks for a re-created output: traffic recovered, and the in0
+    /// worker, which also serves the other outputs, kept running.
+    async fn expect_no_respawn(&self, got: usize, pid0: u32) -> Result<()> {
+        let pid1 = worker_pid(&self.client(), self.input).await;
+        let n = respawns(&self.mcr, self.input);
+        println!("[TEST] after re-create: {got}/50 forwarded; in0 worker {pid0} -> {pid1:?}; respawns={n}");
+        assert!(got >= 49, "after re-create only {got}/50 forwarded");
+        assert_eq!(pid1, Some(pid0), "the in0 worker was replaced");
+        assert_eq!(n, 0, "in0 worker respawned {n} times, want 0");
+        Ok(())
+    }
 }
 
 /// (A) Delete and re-create the capture device, no rule re-add: the worker
@@ -937,8 +983,8 @@ async fn test_ingress_recreate_with_readd_recovers() -> Result<()> {
 }
 
 /// (C, Forward) Delete and re-create a Forward output. The worker's
-/// AF_PACKET send socket is bound to the old ifindex; the first send after
-/// the re-create fails and the in0 worker must be respawned once.
+/// AF_PACKET send socket is bound to the old ifindex; the worker must open a
+/// new one on the new device, and must not restart for it.
 #[tokio::test]
 async fn test_forward_output_recreate_recovers() -> Result<()> {
     require_root!();
@@ -950,7 +996,7 @@ async fn test_forward_output_recreate_recovers() -> Result<()> {
     send_frames("src", Flow::Unicast, 1_500, 10, Duration::from_millis(10))?;
     sleep(RB_SETTLE).await;
     let got = trial("src", "sink", Flow::Unicast, 2_000)?;
-    rig.expect_one_respawn(got, pid0).await
+    rig.expect_no_respawn(got, pid0).await
 }
 
 /// (C, Encap) Delete and re-create an encap output (Republish UDP
@@ -965,7 +1011,158 @@ async fn test_encap_output_recreate_recovers() -> Result<()> {
     send_frames("src", Flow::Group, 1_500, 10, Duration::from_millis(10))?;
     sleep(RB_SETTLE).await;
     let got = trial("src", "sink1", Flow::Group, 2_000)?;
-    rig.expect_one_respawn(got, pid0).await
+    rig.expect_no_respawn(got, pid0).await
+}
+
+/// (C, several outputs) One worker sends to three outputs, a packet each
+/// millisecond or so. The middle one is deleted and made again three times,
+/// the last time with the ifindex it had before. The other two outputs lose
+/// nothing, the output gets the traffic again each time, and the worker is
+/// the same one.
+async fn one_of_three_outputs_recreated(egress: multicast_relay::EgressMode) -> Result<()> {
+    let ns = NetworkNamespace::enter()?;
+    ns.enable_loopback().await?;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    // Fixed ifindexes, so that the last re-create can use an old one.
+    let make = |n: u8, index: u32| -> Result<()> {
+        let (out, sink) = (format!("o{n}"), format!("s{n}"));
+        let index = index.to_string();
+        ip(&[
+            "link", "add", &out, "index", &index, "type", "veth", "peer", "name", &sink,
+        ])?;
+        ip(&["addr", "add", &format!("10.78.{n}.1/24"), "dev", &out])?;
+        ip(&["link", "set", &sink, "up"])?;
+        ip(&["link", "set", &out, "up"])
+    };
+    for n in 0..3u8 {
+        make(n, 100 + u32::from(n))?;
+    }
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    let client = ControlClient::new(mcr.control_socket());
+    let mut rule = forward_rule();
+    rule.input_group = RB_GROUP;
+    rule.egress = egress;
+    rule.outputs = (0..3)
+        .map(|n| OutputDestination {
+            group: RB_GROUP,
+            port: 0,
+            interface: Arc::from(format!("o{n}")),
+            ttl: None,
+            source_ip: None,
+            dst_mac: None,
+        })
+        .collect();
+    client.add_rule(rule).await?;
+    sleep(Duration::from_millis(1000)).await;
+    let pid0 = worker_pid(&client, "in0").await;
+    assert!(pid0.is_some(), "no in0 worker");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others = [
+        start_counter("s0", Arc::clone(&stop))?,
+        start_counter("s2", Arc::clone(&stop))?,
+    ];
+    const SENT: u32 = 5_000;
+    let sender =
+        std::thread::spawn(|| send_frames("src", Flow::Group, 0, SENT, Duration::from_millis(1)));
+    let mut back = Vec::new();
+    for index in [201, 202, 202] {
+        sleep(Duration::from_millis(300)).await;
+        ip(&["link", "del", "o1"])?;
+        sleep(Duration::from_millis(300)).await;
+        make(1, index)?;
+        let seen_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let counter = start_counter("s1", Arc::clone(&seen_stop))?;
+        // The worker looks for a missing output four times a second.
+        sleep(Duration::from_millis(700)).await;
+        seen_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        back.push(counter.join().unwrap().len());
+    }
+    assert!(!sender.is_finished(), "the traffic ended before the faults");
+    sender.join().unwrap()?;
+    sleep(Duration::from_millis(500)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let lost = others.map(|c| SENT as usize - c.join().unwrap().len());
+    let (pid1, n) = (worker_pid(&client, "in0").await, respawns(&mcr, "in0"));
+    println!("[TEST] {egress:?}: other outputs lost {lost:?} of {SENT}; the output got {back:?}; in0 worker {pid0:?} -> {pid1:?}");
+    assert_eq!(lost, [0, 0], "the other outputs lost packets");
+    assert!(
+        back.iter().all(|&got| got > 0),
+        "no traffic after a re-create: {back:?}"
+    );
+    assert_eq!((pid1, n), (pid0, 0), "the in0 worker was replaced");
+    let log = std::fs::read_to_string(mcr.log_path())?;
+    let lines = log.lines().filter(|l| l.contains("'o1'")).count();
+    assert!(lines < 20, "{lines} log lines about the missing output");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_recreated_forward_output_does_not_disturb_the_others() -> Result<()> {
+    require_root!();
+    one_of_three_outputs_recreated(multicast_relay::EgressMode::Forward).await
+}
+
+#[tokio::test]
+async fn test_a_recreated_republish_output_does_not_disturb_the_others() -> Result<()> {
+    require_root!();
+    one_of_three_outputs_recreated(multicast_relay::EgressMode::Republish).await
+}
+
+/// A worker that has run for a while and is then killed is replaced at once:
+/// few packets are lost. When its replacements are killed soon after their
+/// start, the supervisor waits longer each time, so that a worker that
+/// always fails does not take all the CPU.
+#[tokio::test]
+async fn test_a_killed_worker_is_replaced_at_once_but_not_in_a_loop() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    // Longer than STABLE_RUN in worker_manager.rs (10 s)
+    sleep(Duration::from_secs(10)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counter = start_counter("sink", Arc::clone(&stop))?;
+    const SENT: u32 = 1_000;
+    let sender = std::thread::spawn(|| {
+        send_frames("src", Flow::Unicast, 10_000, SENT, Duration::from_millis(1))
+    });
+    sleep(Duration::from_millis(200)).await;
+    kill(Pid::from_raw(pid0 as i32), Signal::SIGKILL)?;
+    sender.join().unwrap()?;
+    sleep(Duration::from_millis(500)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let lost = SENT as usize - counter.join().unwrap().len();
+
+    let mut last = pid0;
+    for _ in 0..3 {
+        let mut next = None;
+        for _ in 0..100 {
+            next = worker_pid(&rig.client(), "in0")
+                .await
+                .filter(|p| *p != last);
+            if next.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        last = next.context("no new worker")?;
+        kill(Pid::from_raw(last as i32), Signal::SIGKILL)?;
+    }
+    sleep(Duration::from_millis(300)).await;
+    let log = std::fs::read_to_string(rig.mcr.log_path())?;
+    let waits: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("failed (status"))
+        .filter_map(|l| l.split("restarting ").nth(1))
+        .collect();
+    println!("[TEST] lost {lost} of {SENT} packets, about 1 each ms; restarts: {waits:?}");
+    // With the wait for the health check and 250 ms of backoff, 250 or more.
+    assert!(lost < 200, "lost {lost} packets while the worker restarted");
+    assert_eq!(
+        waits,
+        ["immediately", "after 250ms", "after 500ms", "after 1000ms"]
+    );
+    Ok(())
 }
 
 /// (D) Admin-down then admin-up of `dev` under 5 s of continuous input: the
@@ -1074,6 +1271,58 @@ async fn test_ingress_down_then_delete_recovers() -> Result<()> {
     sleep(RB_SETTLE).await;
     let got = trial("src", "sink", Flow::Unicast, 2_000)?;
     rig.expect_one_respawn(got, pid0).await
+}
+
+/// (Link comes up as a worker starts) A rule is added for an input that is
+/// down, and the input comes up 0 to 45 ms later, while its worker starts.
+/// Whatever the moment, the worker receives. A capture socket that got its
+/// ring after its bind stayed deaf when the link came up in the ~10 ms the
+/// kernel takes to make the ring: the worker ran, relayed nothing and
+/// reported no error.
+#[tokio::test]
+async fn test_ingress_up_while_its_worker_starts_is_received() -> Result<()> {
+    const INPUTS: u32 = 16;
+    const FRAMES: u32 = 20;
+    require_root!();
+    let _ns = NetworkNamespace::enter()?;
+    _ns.enable_loopback().await?;
+    rb_veth("out0", MAC_OUT0, "sink", MAC_SINK)?;
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    let client = ControlClient::new(mcr.control_socket());
+    for i in 0..INPUTS {
+        let input = format!("in{i}");
+        rb_veth(&format!("src{i}"), MAC_SRC, &input, MAC_IN0)?;
+        ip(&["link", "set", &input, "down"])?;
+        let mut rule = forward_rule_on(&input, "out0");
+        rule.rule_id = format!("esp-{input}");
+        let (added, up) = tokio::join!(client.add_rule(rule), async {
+            sleep(Duration::from_millis(3 * u64::from(i))).await;
+            ip(&["link", "set", &input, "up"])
+        });
+        added?;
+        up?;
+    }
+    sleep(Duration::from_secs(1)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counter = start_counter("sink", Arc::clone(&stop))?;
+    for i in 0..INPUTS {
+        let gap = Duration::from_millis(5);
+        send_frames(&format!("src{i}"), Flow::Unicast, 1_000 * i, FRAMES, gap)?;
+    }
+    sleep(Duration::from_secs(1)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = counter.join().unwrap();
+
+    let short: Vec<_> = (0..INPUTS)
+        .map(|i| {
+            let mine = 1_000 * i..1_000 * i + FRAMES;
+            (format!("in{i}"), mine.filter(|n| seen.contains(n)).count())
+        })
+        .filter(|(_, got)| *got < FRAMES as usize)
+        .collect();
+    assert!(short.is_empty(), "(input, relayed of {FRAMES}): {short:?}");
+    Ok(())
 }
 
 /// (D, output by altname) As the output case, with the rule naming out0 by

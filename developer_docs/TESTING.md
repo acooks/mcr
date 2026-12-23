@@ -15,7 +15,7 @@ The file `justfile` is the source of each recipe. Run `just --list` to see the r
 | ---- | -------- | ------- | ---- | -- |
 | Unit tests | `#[cfg(test)]` modules in `src/` | `just test-unit` | No | Yes |
 | Ignored unit tests | `#[ignore]` tests in `src/` | [Section 3](#3-unit-tests) | Yes, or a namespace | Yes |
-| Property tests | `tests/proptests/packet_parser.rs` | `cargo test --test proptests` | No | No |
+| Property tests | `tests/proptests/packet_parser.rs` | `cargo test --test proptests` | No | Yes |
 | Integration tests | `tests/integration.rs`, `tests/integration/` | `just test-integration` | Yes | Yes |
 | Topology tests | `tests/topologies/*.sh` | `just test-topologies` | Yes | Yes |
 | Baseline throughput test | `tests/topologies/baseline_test.sh` | `just test-performance` | Yes | Yes |
@@ -63,7 +63,7 @@ unshare --map-auto --map-root-user "$TEST_BINARY" --ignored worker_drops_privile
 cargo test --test proptests
 ```
 
-The `proptest` crate makes many random inputs for the packet parser, the MSDP SA parser and ESP reassembly. More property tests, for the IGMP and PIM parsers, are in the unit tests. `PROPTEST_CASES` sets the number of inputs. The nightly job `parser-properties` uses 100000. No recipe and no CI job runs these tests.
+The `proptest` crate makes many random inputs for the packet parser, the MSDP SA parser and reassembly. More property tests, for the IGMP and PIM parsers, are in the unit tests. `PROPTEST_CASES` sets the number of inputs. The nightly job `parser-properties` uses 100000. The CI `test` job runs the tests of this section with 256 inputs. No recipe runs them.
 
 ## 5. Integration tests
 
@@ -134,9 +134,10 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 | Workflow and job | Trigger | Runs |
 | ---------------- | ------- | ---- |
 | `rust.yml`, `test` | Push and pull request to `main` | The ignored unit tests as root in a new network namespace, then `just test`, then uploads the coverage to Codecov |
-| `rust.yml`, `lint` | Push and pull request to `main` | `cargo fmt --check`, `rumdl check`, `cargo clippy --all-targets -- -D warnings`, `scripts/check_unsafe.sh`, `cargo audit`, `cargo outdated` (cannot fail) |
+| `rust.yml`, `lint` | Push and pull request to `main` | `just lint`, `just audit` |
 | `performance.yml`, `quick-perf` | Push to `main` | `tests/data_plane_e2e.sh` |
 | `performance.yml`, `full-perf` | After `quick-perf` | `setup_kernel_tuning.sh`, then `tests/topologies/chain_3hop.sh` |
+| `nightly.yml`, `newest-tools` | 02:00 UTC each day | `just lint` and `just audit` with the newest stable Rust |
 | `nightly.yml`, `parser-properties` | 02:00 UTC each day | The property tests with 100000 inputs each |
 | `nightly.yml`, `topology-tests` | 02:00 UTC each day | Nine scripts, one job each (see below) |
 | `nightly.yml`, `baseline-analysis` | After `topology-tests` | Collects the metrics. Fails if a topology test failed. |
@@ -147,17 +148,18 @@ The workflows are in `.github/workflows/`. You can also start each workflow manu
 The `topology-tests` job runs `baseline_test.sh --rate 50000 --packets 50000` and these scripts:
 `chain_3hop`, `tree_fanout`, `high_fanout_50`, `tree_converge`, `multi_worker`, `fault_tolerance`, `edge_cases`, `dynamic_rules`.
 
-The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so run `just clippy` before a commit.
-
 ## 10. `just` recipes
 
 | Recipe | Action | Root |
 | ------ | ------ | ---- |
 | `just` or `just dev` | `fmt`, `clippy`, `build-release`, `test-unit`. | No |
-| `just check` | `fmt`, `clippy`, `lint-docs`, `build-release`, `test-unit`. | No |
+| `just lint` | `fmt`, `clippy`, `lint-docs`, `unsafe-check`, `lint-workflows`, `lint-scripts`. | No |
+| `just check` | `lint`, `build-release`, `test-unit`. | No |
 | `just fmt` | `cargo fmt --all -- --check`. It does not change files. | No |
-| `just clippy` | Clippy on all targets with the feature `testing` and `-D warnings`. | No |
+| `just clippy` | Clippy on all targets with `-D warnings`, without and with the feature `testing`. | No |
 | `just lint-docs` / `just fix-docs` | `rumdl check` / `rumdl fmt` with `.markdownlint.json`. | No |
+| `just lint-scripts` | `shellcheck` on the shell scripts. | No |
+| `just lint-workflows` | `actionlint` on the GitHub workflows. | No |
 | `just build` | Debug build of all targets. | No |
 | `just build-release` | `scripts/build_all.sh`: `cargo build --release --bins`. | No |
 | `just test-unit` | Unit tests. See section 3. | No |
@@ -171,7 +173,8 @@ The CI Clippy step does not use the feature `testing`. `just clippy` uses it, so
 | `just test-performance` | `tests/topologies/baseline_test.sh`. | Yes |
 | `just test` or `just coverage` | All tests with a coverage report. See section 8. | Yes |
 | `just coverage-quick` | `cargo llvm-cov --lib` with a report. | No |
-| `just audit` / `just outdated` | `cargo audit` / `cargo outdated`. | No |
+| `just audit` | `cargo deny check`: advisories, licences and sources of the dependencies. The rules are in `deny.toml`. | No |
+| `just outdated` | `cargo outdated`. | No |
 | `just unsafe-check` | `scripts/check_unsafe.sh`. See the [Unsafe Code Policy](UNSAFE_CODE_POLICY.md). | No |
 | `just unsafe-report` | `cargo geiger`, output in `target/geiger-report.txt`. | No |
 | `just clean` | `cargo clean`. | No |

@@ -143,6 +143,24 @@ mcrctl add \
     --outputs 10.100.0.2:6000:wg0
 ```
 
+At the far end, a second MCR can relay the feed to a group again. Its input is its own tunnel address:
+
+```bash
+mcrctl add \
+    --input-interface wg0 \
+    --input-group 10.100.0.2 \
+    --input-port 6000 \
+    --outputs 239.1.1.1:5000:eth0
+```
+
+**Packet size:** Use packets that fit in the tunnel if you can.
+WireGuard usually has an MTU of 1420, so the sender can put 1392 bytes of data in a UDP packet.
+If a packet is too large, the kernel at the near end splits it, and the MCR at the far end puts the parts together.
+Each such packet costs two packets in the tunnel, and it is lost if one of its parts is lost.
+
+**Tunnel restart:** With WireGuard, set `PersistentKeepalive = 25` for the peer at the far end.
+Without it, a restart of the tunnel at the far end can stop the feed for about 15 seconds, until the near end notices it.
+
 ## Deployment
 
 There are three methods to run the supervisor.
@@ -268,13 +286,12 @@ A rule can name an interface by its primary name or by an altname.
 
 Some packets are lost during the recovery:
 
-- A worker finds a dead egress socket at the first send on that socket.
-- From that send until the new worker starts, every copy to that output is lost.
-- The capture socket restarts with the worker. This causes a short gap in the input.
+- **Output:** Copies to that output are lost until the interface is back, and for up to about 0.3 s more. The other outputs lose nothing.
+- **Input:** The worker of the interface restarts, so all its outputs have a gap.
 
-While the interface is absent, the supervisor tries the restart again after a backoff.
+While an input interface is absent, the supervisor tries the restart again after a backoff.
 The backoff starts at 0.25 s and doubles to a maximum of 16 s.
-Thus packets flow again up to one backoff interval after the interface returns.
+Thus packets flow again up to one backoff interval after the input interface returns.
 That delay is about as long as the absence of the interface, and at most about 16 s.
 
 ## More Information

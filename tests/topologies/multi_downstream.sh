@@ -153,7 +153,6 @@ cat > "$CONFIG" << 'EOF'
 
     // IGMP querier on both downstream interfaces
     igmp: {
-        enabled: true,
         querier_interfaces: ["veth_out1", "veth_out2"],
         query_interval: 5,
         query_response_interval: 2

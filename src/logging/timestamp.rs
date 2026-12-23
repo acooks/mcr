@@ -69,8 +69,11 @@ fn days_to_ymd(days: u64) -> (i32, u32, u32) {
 
 /// Get local time components from a Unix timestamp using libc::localtime_r.
 fn localtime(unix_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    // SAFETY: all-zero bytes are a valid `tm`: its one pointer may be null.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let time = unix_secs as libc::time_t;
+    // SAFETY: `time` and `tm` are valid and outlive the call. If the call fails,
+    // `tm` stays all zero.
     unsafe {
         libc::localtime_r(&time, &mut tm);
     }

@@ -38,8 +38,8 @@ impl KeyValue {
         let key_bytes = key.as_bytes();
         let value_bytes = value.as_bytes();
 
-        kv.key_len = key_bytes.len().min(8) as u8;
-        kv.value_len = value_bytes.len().min(20) as u8;
+        kv.key_len = cut_len(key, 8) as u8;
+        kv.value_len = cut_len(value, 20) as u8;
 
         kv.key[..kv.key_len as usize].copy_from_slice(&key_bytes[..kv.key_len as usize]);
         kv.value[..kv.value_len as usize].copy_from_slice(&value_bytes[..kv.value_len as usize]);
@@ -119,7 +119,7 @@ impl LogEntry {
     /// Set message, handling split across message_start and message_cont
     fn set_message(&mut self, message: &str) {
         let msg_bytes = message.as_bytes();
-        let total_len = msg_bytes.len().min(160); // Max 160 bytes
+        let total_len = cut_len(message, 160);
         self.message_len = total_len as u8;
 
         if total_len <= 32 {
@@ -141,7 +141,11 @@ impl LogEntry {
             std::str::from_utf8(&self.message_start[..len]).unwrap_or("")
         } else {
             // Need to reconstruct from both parts
-            // This is safe because we know the layout
+            // SAFETY: `repr(C)` puts `message_cont` directly after `message_start`, and
+            // `set_message` keeps `len` at 160 or less, the size of the two. All of it
+            // is initialised. `ptr` is made from `message_start` alone, which Rust's
+            // proposed aliasing rules do not allow for a read past that field: the
+            // pointer should come from `self`.
             unsafe {
                 let ptr = &self.message_start as *const u8;
                 let slice = std::slice::from_raw_parts(ptr, len);
@@ -224,6 +228,17 @@ impl std::fmt::Debug for LogEntry {
 
 // Helper functions
 
+/// The length of `text` cut to at most `max` bytes, at the end of a whole
+/// character. A cut inside a character leaves bytes that are not UTF-8, and
+/// the readers above would then return nothing at all.
+fn cut_len(text: &str, max: usize) -> usize {
+    let mut len = text.len().min(max);
+    while !text.is_char_boundary(len) {
+        len -= 1;
+    }
+    len
+}
+
 /// Get monotonic nanoseconds since an arbitrary point
 fn monotonic_nanos() -> u64 {
     use std::time::Instant;
@@ -236,6 +251,7 @@ fn monotonic_nanos() -> u64 {
 fn current_thread_id() -> u32 {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        // SAFETY: `gettid` takes no pointers and always succeeds.
         unsafe { libc::gettid() as u32 }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -294,6 +310,26 @@ mod tests {
         let entry = LogEntry::new(Severity::Info, Facility::Supervisor, &very_long);
         assert_eq!(entry.message_len, 160); // Max length
         assert_eq!(entry.get_message().len(), 160);
+    }
+
+    /// A text that is too long keeps its start, also when the limit falls
+    /// inside a character: only that character is lost, not the whole text.
+    #[test]
+    fn a_long_text_is_cut_at_a_whole_character() {
+        // 'é' has 2 bytes and '🦀' has 4, so the limits fall inside them.
+        let start = "a".repeat(159);
+        let message = format!("{start}é and more");
+        let entry = LogEntry::new(Severity::Error, Facility::Test, &message);
+        assert_eq!(entry.get_message(), start);
+
+        let kv = KeyValue::new("1234567é", "interface name 123🦀");
+        assert_eq!(kv.key(), "1234567");
+        assert_eq!(kv.value(), "interface name 123");
+
+        // A character that ends exactly at the limit stays.
+        let full = format!("{}é", "a".repeat(158));
+        let entry = LogEntry::new(Severity::Error, Facility::Test, &format!("{full}more"));
+        assert_eq!(entry.get_message(), full);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 #
 # This test validates:
 # - MSDP TCP connection establishment
-# - Peer state transitions: Connecting -> Established -> Active
+# - Peer state transitions: Connecting -> Established
 # - Keepalive exchange
 # - Lower IP initiates connection (is_active), as RFC 3618 §11 specifies
 #
@@ -143,20 +143,20 @@ log_section 'Verifying MSDP Peer Establishment'
 
 VALIDATION_PASSED=0
 
-# Wait for MSDP peers to become active
+# Wait for the MSDP sessions
 # RFC 3618 §11: the peer with the lower address connects. It starts first, so
 # its first attempt can fail. It tries again after 30 s, so wait up to 60 s.
-if wait_for_msdp_peer_active "$SOCK1" "$IP2_ADDR" 60; then
-    log_info "MCR-RP1: Peer $IP2_ADDR is Active"
+if wait_for_msdp_peer_established "$SOCK1" "$IP2_ADDR" 60; then
+    log_info "MCR-RP1: Peer $IP2_ADDR is established"
 else
-    log_error "MCR-RP1: Peer $IP2_ADDR failed to become Active"
+    log_error "MCR-RP1: Peer $IP2_ADDR is not established"
     VALIDATION_PASSED=1
 fi
 
-if wait_for_msdp_peer_active "$SOCK2" "$IP1_ADDR" 60; then
-    log_info "MCR-RP2: Peer $IP1_ADDR is Active"
+if wait_for_msdp_peer_established "$SOCK2" "$IP1_ADDR" 60; then
+    log_info "MCR-RP2: Peer $IP1_ADDR is established"
 else
-    log_error "MCR-RP2: Peer $IP1_ADDR failed to become Active"
+    log_error "MCR-RP2: Peer $IP1_ADDR is not established"
     VALIDATION_PASSED=1
 fi
 
@@ -171,18 +171,18 @@ log_info "MCR-RP2 MSDP peers:"
 PEERS2=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK2" msdp peers 2>/dev/null || echo "")
 echo "$PEERS2"
 
-# Verify peer states are as expected (case-insensitive)
-if echo "$PEERS1" | grep -qiE "(active|established)"; then
-    log_info "MCR-RP1: Peer state is Active/Established"
+# Verify peer states are as expected
+if [ "$(msdp_peer_state "$SOCK1" "$IP2_ADDR")" = "established" ]; then
+    log_info "MCR-RP1: Peer state is established"
 else
-    log_error "MCR-RP1: Peer state is not Active/Established"
+    log_error "MCR-RP1: Peer state is not established"
     VALIDATION_PASSED=1
 fi
 
-if echo "$PEERS2" | grep -qiE "(active|established)"; then
-    log_info "MCR-RP2: Peer state is Active/Established"
+if [ "$(msdp_peer_state "$SOCK2" "$IP1_ADDR")" = "established" ]; then
+    log_info "MCR-RP2: Peer state is established"
 else
-    log_error "MCR-RP2: Peer state is not Active/Established"
+    log_error "MCR-RP2: Peer state is not established"
     VALIDATION_PASSED=1
 fi
 
@@ -200,19 +200,16 @@ log_info ""
 log_info "MCR-RP2 MSDP peers after keepalive interval:"
 "$CONTROL_CLIENT_BINARY" --socket-path "$SOCK2" msdp peers 2>/dev/null || true
 
-# Verify peers are still active after keepalive exchange
-PEERS1_AFTER=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK1" msdp peers 2>/dev/null || echo "")
-PEERS2_AFTER=$("$CONTROL_CLIENT_BINARY" --socket-path "$SOCK2" msdp peers 2>/dev/null || echo "")
-
-if echo "$PEERS1_AFTER" | grep -qiE "(active|established)"; then
-    log_info "MCR-RP1: Peer still Active/Established after keepalive interval"
+# Verify the sessions are still established after keepalive exchange
+if [ "$(msdp_peer_state "$SOCK1" "$IP2_ADDR")" = "established" ]; then
+    log_info "MCR-RP1: Peer still established after keepalive interval"
 else
     log_error "MCR-RP1: Peer lost after keepalive interval"
     VALIDATION_PASSED=1
 fi
 
-if echo "$PEERS2_AFTER" | grep -qiE "(active|established)"; then
-    log_info "MCR-RP2: Peer still Active/Established after keepalive interval"
+if [ "$(msdp_peer_state "$SOCK2" "$IP1_ADDR")" = "established" ]; then
+    log_info "MCR-RP2: Peer still established after keepalive interval"
 else
     log_error "MCR-RP2: Peer lost after keepalive interval"
     VALIDATION_PASSED=1
@@ -222,9 +219,9 @@ log_section 'Verifying Connection Direction'
 
 # RFC 3618 §11: lower IP (10.3.0.1) is the active side (initiates connection)
 # Check if there's an is_active field in the output
-if echo "$PEERS1" | grep -qi "active.*true\|is_active.*true"; then
+if grep -qi "active.*true\|is_active.*true" <<< "$PEERS1"; then
     log_info "MCR-RP1 ($IP1_ADDR) is the active connector (lower IP)"
-elif echo "$PEERS2" | grep -qi "active.*false\|is_active.*false"; then
+elif grep -qi "active.*false\|is_active.*false" <<< "$PEERS2"; then
     log_info "MCR-RP2 ($IP2_ADDR) is the passive side (higher IP)"
 else
     log_info "Note: Connection direction not explicitly shown in peer output"
@@ -238,7 +235,7 @@ if [ $VALIDATION_PASSED -eq 0 ]; then
     log_info "Validated:"
     log_info "  - MSDP TCP connection established between two RPs"
     log_info "  - Bidirectional peer discovery"
-    log_info "  - Peer state reached Active/Established"
+    log_info "  - Peer state reached established"
     log_info "  - Keepalive exchange maintained peer state"
     echo ""
     echo "=== PASS ==="

@@ -13,11 +13,13 @@ use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use tokio::net::UnixStream;
 
 use crate::logging::{Facility, Logger};
+use crate::worker::rx_ring;
 
 // AF_PACKET fanout / auxdata socket constants. bionic's libc omits these, so
 // define them from the stable linux/if_packet.h UAPI values (identical on glibc).
-const PACKET_FANOUT_CPU: u32 = 2;
+const PACKET_FANOUT_CBPF: u32 = 6;
 const PACKET_FANOUT: libc::c_int = 18;
+const PACKET_FANOUT_DATA: libc::c_int = 22;
 const PACKET_FANOUT_FLAG_UNIQUEID: u32 = 0x2000;
 const PACKET_FANOUT_FLAG_IGNORE_OUTGOING: u32 = 0x4000;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
@@ -180,7 +182,7 @@ pub(crate) fn create_af_packet_socket(
     fanout_group_id: Option<u16>,
     logger: &Logger,
 ) -> Result<(std::os::fd::OwnedFd, i32, u16)> {
-    use socket2::{Domain, Protocol, Socket, Type};
+    use socket2::{Domain, Socket, Type};
 
     logger.debug(
         Facility::Supervisor,
@@ -190,14 +192,49 @@ pub(crate) fn create_af_packet_socket(
         ),
     );
 
-    // Create AF_PACKET socket for receiving
-    let recv_socket = Socket::new(Domain::PACKET, Type::RAW, Some(Protocol::from(0x0003)))
+    // Protocol 0: the socket receives nothing until the bind gives it a
+    // protocol and an interface (packet(7)).
+    let recv_socket = Socket::new(Domain::PACKET, Type::RAW, None)
         .context("Failed to create AF_PACKET socket")?;
 
     set_recv_buffer_size(recv_socket.as_raw_fd(), RECV_BUFFER_SIZE, Some(logger));
 
     // Get interface index
     let iface_index = get_interface_index(interface_name)?;
+
+    // Before the bind, which starts the capture: a frame that arrives before
+    // the filter is on would reach the worker unfiltered. This filter is for a
+    // worker with no rules yet: never this host's own frames (they would
+    // loop), only IPv4 multicast. The worker replaces it on every rule change
+    // (see worker::tap_filter).
+    crate::worker::tap_filter::attach(
+        recv_socket.as_raw_fd(),
+        &crate::worker::tap_filter::program(std::iter::empty()),
+    )?;
+    logger.debug(
+        Facility::Supervisor,
+        &format!("BPF tap filter attached for {}", interface_name),
+    );
+
+    // Before the bind too: a bound socket whose interface comes up while the
+    // kernel makes the ring stays deaf (see `RxRing::create`). The worker
+    // maps the ring. Without one, it reads the socket with recvmmsg.
+    let fd = recv_socket.as_raw_fd();
+    if let Err(e) = rx_ring::enable_vnet_hdr(fd) {
+        logger.warning(
+            Facility::Supervisor,
+            &format!(
+                "interface {interface_name}: PACKET_VNET_HDR failed ({e}); \
+                 frames whose sender offloads the checksum are relayed unfinished"
+            ),
+        );
+    }
+    if let Err(e) = rx_ring::RxRing::create(fd) {
+        logger.warning(
+            Facility::Supervisor,
+            &format!("interface {interface_name}: no receive ring ({e})"),
+        );
+    }
 
     // Bind to interface using raw libc bind
     // SAFETY: libc::bind is safe when:
@@ -249,7 +286,7 @@ pub(crate) fn create_af_packet_socket(
     // a group while one of its sockets is open, and matches the ID against
     // every group in the network namespace. Thus the first socket lets the
     // kernel select a free ID, and the others join with that ID.
-    let mode = PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING;
+    let mode = PACKET_FANOUT_CBPF | PACKET_FANOUT_FLAG_IGNORE_OUTGOING;
     let fanout_arg: u32 = match fanout_group_id {
         None => (mode | PACKET_FANOUT_FLAG_UNIQUEID) << 16,
         Some(id) => (id as u32) | (mode << 16),
@@ -273,25 +310,24 @@ pub(crate) fn create_af_packet_socket(
             ));
         }
     }
+    // The program that selects the socket belongs to the group. Until it is
+    // set, the kernel gives every frame to the first socket.
+    if fanout_group_id.is_none() {
+        crate::worker::tap_filter::set_program(
+            recv_socket.as_raw_fd(),
+            libc::SOL_PACKET,
+            PACKET_FANOUT_DATA,
+            &crate::worker::tap_filter::fanout_program(),
+        )
+        .with_context(|| format!("PACKET_FANOUT_DATA failed for {interface_name}"))?;
+    }
     let group_id = fanout_group_of(recv_socket.as_raw_fd())?;
     logger.debug(
         Facility::Supervisor,
         &format!(
-            "PACKET_FANOUT configured for {} (group_id={}, mode=CPU)",
+            "PACKET_FANOUT configured for {} (group_id={})",
             interface_name, group_id
         ),
-    );
-
-    // The tap's BPF filter for a worker with no rules yet: never this host's
-    // own frames (they would loop), only IPv4 multicast. The worker replaces
-    // it on every rule change (see worker::tap_filter).
-    crate::worker::tap_filter::attach(
-        recv_socket.as_raw_fd(),
-        &crate::worker::tap_filter::program(std::iter::empty()),
-    )?;
-    logger.debug(
-        Facility::Supervisor,
-        &format!("BPF tap filter attached for {}", interface_name),
     );
 
     // Set non-blocking
@@ -768,6 +804,8 @@ pub(crate) async fn create_and_send_socketpair(supervisor_sock: &UnixStream) -> 
     send_fd(supervisor_sock, worker_fd.as_raw_fd()).await?;
     drop(worker_fd);
 
+    // SAFETY: `into_raw_fd` gives up the only owner of the descriptor, so the
+    // new stream is its only owner.
     Ok(UnixStream::from_std(unsafe {
         std::os::unix::net::UnixStream::from_raw_fd(supervisor_fd.into_raw_fd())
     })?)
@@ -948,6 +986,8 @@ pub fn create_ioctl_socket() -> Result<std::os::fd::OwnedFd> {
 /// and correctly-sized option value. The enabled flag is a c_int as required by IP_HDRINCL.
 pub fn set_ip_hdrincl(fd: RawFd) -> Result<()> {
     let enabled: libc::c_int = 1;
+    // SAFETY: the kernel only reads `enabled`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -963,6 +1003,8 @@ pub fn set_ip_hdrincl(fd: RawFd) -> Result<()> {
 /// Set IP_PKTINFO to receive interface information on incoming packets
 pub fn set_ip_pktinfo(fd: RawFd) -> Result<()> {
     let enabled: libc::c_int = 1;
+    // SAFETY: the kernel only reads `enabled`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -978,6 +1020,8 @@ pub fn set_ip_pktinfo(fd: RawFd) -> Result<()> {
 /// Set PACKET_AUXDATA on an AF_PACKET socket to receive metadata
 pub fn set_packet_auxdata(fd: RawFd) -> Result<()> {
     let enabled: libc::c_int = 1;
+    // SAFETY: the kernel only reads `enabled`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1006,6 +1050,8 @@ pub fn join_multicast_group(
         imr_ifindex: interface_index,
     };
 
+    // SAFETY: the kernel only reads `mreqn`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1045,6 +1091,8 @@ pub fn set_recv_buffer_size(
     requested_size: i32,
     logger: Option<&crate::logging::Logger>,
 ) -> i32 {
+    // SAFETY: the kernel only reads `requested_size`, which outlives the call,
+    // and its size is passed.
     let set = |option| unsafe {
         libc::setsockopt(
             fd,
@@ -1075,6 +1123,8 @@ pub fn set_recv_buffer_size(
     // Read back actual size (kernel may have adjusted it)
     let mut actual_size: i32 = 0;
     let mut len: libc::socklen_t = std::mem::size_of::<i32>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes, the size of `actual_size`,
+    // into `actual_size`.
     unsafe {
         libc::getsockopt(
             fd,
@@ -1113,6 +1163,8 @@ pub fn set_multicast_if_by_index(fd: RawFd, interface_index: i32) -> Result<()> 
         imr_ifindex: interface_index,
     };
 
+    // SAFETY: the kernel only reads `mreqn`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1133,6 +1185,8 @@ pub fn set_multicast_if_by_addr(fd: RawFd, source_ip: std::net::Ipv4Addr) -> Res
         s_addr: u32::from_ne_bytes(source_ip.octets()),
     };
 
+    // SAFETY: the kernel only reads `mcast_if`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1148,6 +1202,8 @@ pub fn set_multicast_if_by_addr(fd: RawFd, source_ip: std::net::Ipv4Addr) -> Res
 /// Set the TTL for outgoing multicast packets
 pub fn set_multicast_ttl(fd: RawFd, ttl: u8) -> Result<()> {
     let ttl_val: libc::c_int = ttl as libc::c_int;
+    // SAFETY: the kernel only reads `ttl_val`, which outlives the call, and its
+    // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
@@ -1164,6 +1220,8 @@ pub fn set_multicast_ttl(fd: RawFd, ttl: u8) -> Result<()> {
 /// This forces packets to egress on the specified interface regardless of
 /// the source IP binding. Useful for forwarding to unnumbered interfaces.
 pub fn bind_to_device(fd: RawFd, interface_name: &str) -> Result<()> {
+    // SAFETY: the kernel reads `interface_name.len()` bytes of `interface_name`.
+    // It needs no NUL at the end, because the length is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,

@@ -18,6 +18,7 @@ use crate::{ForwardingRule, OutputDestination, RuleSource};
 
 /// Startup/running configuration (JSON5 file format)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Optional core pinning per interface.
     /// Interfaces not listed get 1 worker on auto-assigned core.
@@ -55,6 +56,7 @@ pub struct Config {
 
 /// PIM-SM configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PimConfig {
     /// Enable PIM-SM
     #[serde(default)]
@@ -79,6 +81,7 @@ pub struct PimConfig {
 
 /// Per-interface PIM configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PimInterfaceConfig {
     /// Interface name
     pub name: String,
@@ -102,6 +105,7 @@ fn default_hello_period() -> u64 {
 
 /// Static RP configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct StaticRpConfig {
     /// Multicast group or prefix (e.g., "239.0.0.0/8" or "239.1.1.1")
     pub group: String,
@@ -112,6 +116,7 @@ pub struct StaticRpConfig {
 
 /// IGMP configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IgmpConfig {
     /// Interfaces to act as IGMP querier on
     #[serde(default)]
@@ -144,6 +149,7 @@ fn default_query_response_interval() -> u32 {
 
 /// MSDP (Multicast Source Discovery Protocol) configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MsdpConfig {
     /// Enable MSDP
     #[serde(default)]
@@ -168,6 +174,7 @@ pub struct MsdpConfig {
 
 /// Per-peer MSDP configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MsdpPeerConfig {
     /// Peer's IP address
     pub address: Ipv4Addr,
@@ -198,6 +205,7 @@ fn default_msdp_hold_time() -> u32 {
 /// Settings for external control plane integration including RPF providers,
 /// external neighbor injection, and event subscriptions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ControlPlaneConfig {
     /// RPF provider configuration: "disabled" or "static"
     #[serde(default = "default_rpf_provider")]
@@ -236,6 +244,7 @@ fn default_event_buffer_size() -> usize {
 
 /// Rule as stored in config file
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigRule {
     /// Optional human-friendly name for display/logging
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,6 +267,7 @@ pub struct ConfigRule {
 
 /// Input specification for a rule
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct InputSpec {
     /// Network interface name
     pub interface: String,
@@ -271,10 +281,15 @@ pub struct InputSpec {
     /// IP protocol ("esp" for ESP/50, default UDP/17)
     #[serde(default)]
     pub protocol: Option<String>,
+
+    /// Relay only packets from this sender (default: from every sender)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Ipv4Addr>,
 }
 
 /// Output specification for a rule
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct OutputSpec {
     /// Multicast group address
     pub group: Ipv4Addr,
@@ -319,8 +334,9 @@ impl Config {
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), ConfigError> {
-        // Check for duplicate rules (same input tuple including protocol)
-        let mut seen_inputs: HashMap<(String, Ipv4Addr, u16, u8), usize> = HashMap::new();
+        // Check for duplicate rules (same input tuple including protocol and source)
+        type Input = (String, Ipv4Addr, u16, u8, Option<Ipv4Addr>);
+        let mut seen_inputs: HashMap<Input, usize> = HashMap::new();
         for (idx, rule) in self.rules.iter().enumerate() {
             let protocol: u8 = match rule.input.protocol.as_deref() {
                 Some("esp") => 50,
@@ -331,6 +347,7 @@ impl Config {
                 rule.input.group,
                 rule.input.port,
                 protocol,
+                rule.input.source,
             );
             if let Some(prev_idx) = seen_inputs.get(&key) {
                 return Err(ConfigError::DuplicateRule {
@@ -484,7 +501,7 @@ impl ConfigRule {
                 self.input.port
             },
             input_protocol,
-            input_source: None, // Static rules from config don't have source filtering
+            input_source: self.input.source,
             outputs: self
                 .outputs
                 .iter()
@@ -516,6 +533,7 @@ impl ConfigRule {
                 } else {
                     None
                 },
+                source: rule.input_source,
             },
             outputs: rule
                 .outputs
@@ -543,7 +561,7 @@ impl ConfigRule {
             self.input.group,
             self.input.port,
             protocol,
-            None, // config rules have no source
+            self.input.source,
         )
     }
 }
@@ -896,6 +914,86 @@ impl std::error::Error for ConfigError {}
 mod tests {
     use super::*;
 
+    /// A misspelled name is an error, in each section: if it were ignored,
+    /// the setting would have its default and no one would know.
+    /// A rule for one sender is still a rule for that sender after it is
+    /// saved and loaded. If the file lost the sender, the loaded rule would
+    /// relay every sender.
+    #[test]
+    fn a_saved_rule_keeps_its_source() {
+        let file = r#"{ rules: [
+            { input: { interface: "eth0", group: "232.1.1.1", port: 5000, source: "10.0.0.9" }, outputs: [] },
+            { input: { interface: "eth0", group: "232.1.1.1", port: 5000, source: "10.0.0.8" }, outputs: [] },
+            { input: { interface: "eth0", group: "232.1.1.1", port: 5000 }, outputs: [] },
+        ] }"#;
+        let config = Config::parse(file).unwrap();
+        config
+            .validate()
+            .expect("rules for different senders are different rules");
+
+        let rules = config.to_forwarding_rules();
+        let sources =
+            |rules: &[ForwardingRule]| -> Vec<_> { rules.iter().map(|r| r.input_source).collect() };
+        let expected = vec![
+            Some(Ipv4Addr::new(10, 0, 0, 9)),
+            Some(Ipv4Addr::new(10, 0, 0, 8)),
+            None,
+        ];
+        assert_eq!(sources(&rules), expected);
+        let ids: std::collections::HashSet<_> = rules.iter().map(|r| &r.rule_id).collect();
+        assert_eq!(ids.len(), 3, "each rule has its own ID");
+
+        let saved = Config::from_forwarding_rules(&rules).to_json5();
+        let loaded = Config::parse(&saved).unwrap().to_forwarding_rules();
+        assert_eq!(sources(&loaded), expected);
+
+        let twice = file.replace("10.0.0.8", "10.0.0.9");
+        let error = Config::parse(&twice).unwrap().validate();
+        assert!(matches!(error, Err(ConfigError::DuplicateRule { .. })));
+    }
+
+    #[test]
+    fn an_unknown_name_is_refused_in_each_section() {
+        let rule = |input: &str, output: &str, more: &str| {
+            format!(
+                r#"{{ rules: [{{ input: {{ interface: "eth0", group: "239.1.1.1", port: 5000 {input} }},
+                    outputs: [{{ group: "239.1.1.2", port: 5000, interface: "eth1" {output} }}] {more} }}] }}"#
+            )
+        };
+        Config::parse(&rule("", "", "")).expect("the correct file is valid");
+        for (name, file) in [
+            ("igpm", r#"{ igpm: {} }"#.to_string()),
+            ("src", rule(r#", src: "10.0.0.9""#, "", "")),
+            ("tll", rule("", ", tll: 5", "")),
+            ("ttlpolicy", rule("", "", r#", ttlpolicy: "preserve""#)),
+            ("enable", "{ pim: { enable: true } }".to_string()),
+            (
+                "priority",
+                r#"{ pim: { interfaces: [{ name: "eth0", priority: 9 }] } }"#.to_string(),
+            ),
+            (
+                "address",
+                r#"{ pim: { static_rp: [{ group: "239.0.0.0/8", rp: "10.0.0.1", address: "10.0.0.1" }] } }"#
+                    .to_string(),
+            ),
+            ("enabled", "{ igmp: { enabled: true } }".to_string()),
+            ("holdtime", "{ msdp: { holdtime: 9 } }".to_string()),
+            (
+                "port",
+                r#"{ msdp: { peers: [{ address: "10.0.0.2", port: 639 }] } }"#.to_string(),
+            ),
+            ("rpf", "{ control_plane: { rpf: 1 } }".to_string()),
+        ] {
+            let error = Config::parse(&file)
+                .expect_err(&format!("{name} is not a setting"))
+                .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{name}`")) && error.contains("expected"),
+                "the error names the field and the permitted ones: {error}"
+            );
+        }
+    }
+
     #[test]
     fn test_parse_minimal_config() {
         let config: Config = Config::parse("{}").unwrap();
@@ -974,6 +1072,7 @@ mod tests {
                         group: "239.1.1.1".parse().unwrap(),
                         port: 5000,
                         protocol: None,
+                        source: None,
                     },
                     outputs: vec![],
                     egress: EgressMode::Republish,
@@ -986,6 +1085,7 @@ mod tests {
                         group: "239.1.1.1".parse().unwrap(),
                         port: 5000,
                         protocol: None,
+                        source: None,
                     },
                     outputs: vec![],
                     egress: EgressMode::Republish,
@@ -1015,6 +1115,7 @@ mod tests {
                 group: in_group.parse().unwrap(),
                 port: 5000,
                 protocol: None,
+                source: None,
             },
             outputs: vec![OutputSpec {
                 group: out_group.parse().unwrap(),
@@ -1060,6 +1161,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![],
                 egress: EgressMode::Republish,
@@ -1090,6 +1192,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![],
                 egress: EgressMode::Republish,
@@ -1122,6 +1225,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![],
                 egress: EgressMode::Republish,
@@ -1154,6 +1258,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![],
                 egress: EgressMode::Republish,
@@ -1186,6 +1291,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "239.2.2.2".parse().unwrap(),
@@ -1221,6 +1327,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 0,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![],
                 egress: EgressMode::Republish,
@@ -1248,6 +1355,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "239.2.2.2".parse().unwrap(),
@@ -1288,6 +1396,7 @@ mod tests {
                     group: "192.168.1.1".parse().unwrap(), // Unicast input is allowed
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "239.1.1.1".parse().unwrap(), // Multicast output
@@ -1321,6 +1430,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "10.0.0.1".parse().unwrap(), // Unicast is allowed
@@ -1391,6 +1501,7 @@ mod tests {
                 group: "239.1.1.1".parse().unwrap(),
                 port: 5000,
                 protocol: None,
+                source: None,
             },
             outputs: vec![OutputSpec {
                 group: "239.2.2.2".parse().unwrap(),
@@ -1422,6 +1533,7 @@ mod tests {
                 group: "239.1.1.1".parse().unwrap(),
                 port: 5000,
                 protocol: None,
+                source: None,
             },
             outputs: vec![],
             egress: EgressMode::Republish,
@@ -1435,6 +1547,7 @@ mod tests {
                 group: "239.1.1.1".parse().unwrap(),
                 port: 5000,
                 protocol: None,
+                source: None,
             },
             outputs: vec![],
             egress: EgressMode::Republish,
@@ -1452,6 +1565,7 @@ mod tests {
                 group: "239.1.1.1".parse().unwrap(),
                 port: 5001, // Different port
                 protocol: None,
+                source: None,
             },
             outputs: vec![],
             egress: EgressMode::Republish,
@@ -1471,6 +1585,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "239.2.2.2".parse().unwrap(),
@@ -1503,6 +1618,7 @@ mod tests {
                     group: "239.1.1.1".parse().unwrap(),
                     port: 5000,
                     protocol: None,
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "239.2.2.2".parse().unwrap(),
@@ -2319,6 +2435,7 @@ mod tests {
                 group: "239.255.0.100".parse().unwrap(),
                 port: 0,
                 protocol: Some("esp".to_string()),
+                source: None,
             },
             outputs: vec![OutputSpec {
                 group: "239.255.0.100".parse().unwrap(),
@@ -2352,6 +2469,7 @@ mod tests {
                 group: "239.255.0.100".parse().unwrap(),
                 port: 5000, // Non-zero, but ESP should override to 0
                 protocol: Some("esp".to_string()),
+                source: None,
             },
             outputs: vec![OutputSpec {
                 group: "239.255.0.100".parse().unwrap(),
@@ -2382,6 +2500,7 @@ mod tests {
                     group: "239.255.0.100".parse().unwrap(),
                     port: 0,
                     protocol: Some("esp".to_string()),
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "239.255.0.100".parse().unwrap(),
@@ -2416,6 +2535,7 @@ mod tests {
                     group: "239.255.0.100".parse().unwrap(),
                     port: 0,
                     protocol: None, // UDP (default)
+                    source: None,
                 },
                 outputs: vec![OutputSpec {
                     group: "239.255.0.100".parse().unwrap(),
@@ -2453,6 +2573,7 @@ mod tests {
                         group: "239.1.1.1".parse().unwrap(),
                         port: 0,
                         protocol: None, // This will fail validation for UDP port=0, use port=5000
+                        source: None,
                     },
                     outputs: vec![OutputSpec {
                         group: "239.1.1.1".parse().unwrap(),
@@ -2470,6 +2591,7 @@ mod tests {
                         group: "239.1.1.1".parse().unwrap(),
                         port: 0,
                         protocol: Some("esp".to_string()),
+                        source: None,
                     },
                     outputs: vec![OutputSpec {
                         group: "239.1.1.1".parse().unwrap(),
@@ -2572,6 +2694,7 @@ mod tests {
                 group: "239.1.1.1".parse().unwrap(),
                 port: 5000,
                 protocol: Some("unknown_proto".to_string()),
+                source: None,
             },
             outputs: vec![OutputSpec {
                 group: "239.1.1.1".parse().unwrap(),

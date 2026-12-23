@@ -24,7 +24,7 @@ MCR cannot relay without these kernel features:
 | `AF_PACKET` receive ring (`PACKET_RX_RING`, TPACKET_V2) | A worker reads captured packets from a ring mapped into its memory. |
 | `recvmmsg` | A worker reads up to 64 packets in one call from the decap listener, and from a capture socket that cannot have a ring. |
 | `AF_PACKET` sockets with a classic BPF socket filter | The capture socket, and the egress socket of Forward mode. |
-| `PACKET_FANOUT` in CPU mode, with `PACKET_FANOUT_FLAG_UNIQUEID` (Linux 4.13) | The kernel divides the packets of one interface between the workers of that interface. The kernel selects the group ID, so the groups of different interfaces and of different supervisors do not mix. |
+| `PACKET_FANOUT` with a classic BPF program, and `PACKET_FANOUT_FLAG_UNIQUEID` (Linux 4.13) | The kernel divides the packets of one interface between the workers of that interface. The kernel selects the group ID, so the groups of different interfaces and of different supervisors do not mix. |
 
 MCR uses these features when the kernel has them:
 
@@ -70,7 +70,7 @@ These values are constants. No option changes them.
 | Flows with statistics in one worker | 100000 | A new flow removes the tenth of the flows with the fewest packets. They are counted in `flow_counters_evicted`. |
 | Egress sockets in one worker | 10000 | One socket is closed and counted in `egress_sockets_evicted`. |
 
-A worker drops IPv4 fragments and counts them in `fragments_dropped`. The exception is ESP: a worker puts together the fragments of an ESP packet that matches a rule.
+A worker puts together the fragments of a UDP or ESP packet if a rule with outputs names its source and destination address, and relays the complete packet. It holds a maximum of 64 incomplete packets, each for 2 seconds. It drops all other fragments, and those of packets that stay incomplete, and counts them in `fragments_dropped`.
 
 ## Environment variables
 
@@ -252,7 +252,7 @@ A flow has a row only after one of its packets matches a rule with outputs. Thus
 | `rules_matched` | Packets that matched a rule. |
 | `rules_not_matched` | UDP and ESP packets that matched no rule. |
 | `packets_filtered` | Frames that are not IPv4 UDP or ESP packets. |
-| `fragments_dropped` | IPv4 fragments that the worker dropped. |
+| `fragments_dropped` | IPv4 fragments that the worker dropped: no rule names their addresses, or the packet stayed incomplete. |
 | `rules_default_dropped` | Packets that matched a rule without outputs. |
 | `ttl_expired_dropped` | Forward copies that the `decrement` TTL policy dropped. |
 | `capture_dropped` | Frames that the kernel dropped because the queue of the capture socket was full. |
@@ -303,7 +303,7 @@ Facility names are case-sensitive.
 | `mcrctl config load --file <FILE> [--replace]` | Load the rules of a file. |
 | `mcrctl config save [--file <FILE>]` | Write the current rules to a file. |
 
-`config load` adds the rules whose input (interface, group, port) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
+`config load` adds the rules whose input (interface, group, port, source) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
 
 `config load` returns when each worker has its rules. If the input interface of a rule does not exist, the rule is stored, and the reply names the interface. If a worker does not confirm its rules within 5 seconds, or refuses them, the command returns an error, and the rules stay stored.
 
@@ -380,7 +380,7 @@ The configuration file is JSON5: comments and trailing commas are permitted. The
 }
 ```
 
-All top-level fields are optional. MCR ignores a field name that it does not know.
+All top-level fields are optional. If the file has a field name that MCR does not know, in any section, the file is not valid: the supervisor does not start, and `mcrctl config check` and `mcrctl config load` give an error. The error names the field and the permitted names.
 
 | Field | Default | Description |
 | :---- | :------ | :---------- |
@@ -390,6 +390,7 @@ All top-level fields are optional. MCR ignores a field name that it does not kno
 | `rules[].input.group` | Required | The destination address of the packets to relay. |
 | `rules[].input.port` | Required | The destination UDP port. Use 0 for an ESP rule. |
 | `rules[].input.protocol` | UDP | Set `"esp"` for ESP (IP protocol 50). Other values give UDP. |
+| `rules[].input.source` | None | Relay only packets from this source address. A rule with a source has priority over a rule without one for the same group and port. |
 | `rules[].outputs` | Required | The list of outputs. It can be empty. |
 | `rules[].outputs[].group` | Required | The destination address of the copy. Forward mode does not use it. |
 | `rules[].outputs[].port` | Required | The destination UDP port of the copy. It cannot be 0. Forward mode and ESP rules do not use it. |
@@ -401,9 +402,7 @@ All top-level fields are optional. MCR ignores a field name that it does not kno
 | `multicast_ttl` | `1` | The TTL of Republish copies to a group. The supervisor reads it only at startup. |
 | `pim`, `igmp`, `msdp`, `control_plane` | None | See [Protocol configuration](#protocol-configuration). |
 
-Two rules in one file cannot have the same input interface, group, port and protocol. The conditions of [Add a rule](#add-a-rule) for group addresses and interface names apply.
-
-A rule in a configuration file has no source filter. Use `mcrctl add --input-source` for a rule with a source filter.
+Two rules in one file cannot have the same input interface, group, port, protocol and source. The conditions of [Add a rule](#add-a-rule) for group addresses and interface names apply.
 
 ### Protocol configuration
 

@@ -30,23 +30,44 @@ test: coverage
 # CODE QUALITY
 # =============================================================================
 
+# All checks of the source. CI and the pre-commit hook use these recipes.
+lint: fmt clippy lint-docs unsafe-check lint-workflows lint-scripts
+    @echo ""
+    @echo "✅ Lint checks passed!"
+
 # Check formatting
 fmt:
     @echo "--- Checking formatting ---"
     cargo fmt --all -- --check
 
-# Run clippy linter
+# Run clippy linter, without and with the feature that the tests use
 clippy:
     @echo "--- Running clippy ---"
+    cargo clippy --all-targets -- -D warnings
     cargo clippy --all-targets --features testing -- -D warnings
 
 # Lint markdown documentation
 lint-docs:
     @echo "--- Linting documentation ---"
-    @if ! command -v rumdl &> /dev/null; then \
-        echo "Error: rumdl not installed. Run: cargo install rumdl"; exit 1; \
-    fi
+    @just _need rumdl "cargo install --locked rumdl"
     rumdl check --config .markdownlint.json
+
+# Lint the shell scripts
+lint-scripts:
+    @echo "--- Linting shell scripts ---"
+    @just _need shellcheck "pipx install shellcheck-py"
+    git ls-files '*.sh' scripts/pre-commit | xargs shellcheck --severity=warning
+
+# Lint the GitHub workflows, with the shell commands in them
+lint-workflows:
+    @echo "--- Linting GitHub workflows ---"
+    @just _need shellcheck "pipx install shellcheck-py"
+    @just _need actionlint "pipx install actionlint-py"
+    SHELLCHECK_OPTS="--severity=warning" actionlint
+
+# Stop if TOOL is not installed
+_need TOOL INSTALL:
+    @command -v {{TOOL}} >/dev/null || { echo "Error: {{TOOL}} not installed. Run: {{INSTALL}}"; exit 1; }
 
 # Auto-fix documentation formatting
 fix-docs:
@@ -55,7 +76,7 @@ fix-docs:
     @echo "✅ Done. Review changes with 'git diff'"
 
 # Full code quality check (slow)
-check: fmt clippy lint-docs build-release test-unit
+check: lint build-release test-unit
     @echo ""
     @echo "✅ Code quality checks passed!"
 
@@ -278,11 +299,11 @@ coverage-quick:
 # SECURITY & MAINTENANCE
 # =============================================================================
 
-# Security audit
+# Check the dependencies: advisories, licences and sources (deny.toml)
 audit:
-    @echo "--- Security audit ---"
-    @command -v cargo-audit >/dev/null || cargo install cargo-audit
-    cargo audit
+    @echo "--- Checking the dependencies ---"
+    @just _need cargo-deny "cargo install --locked cargo-deny"
+    cargo deny check
 
 # Check for outdated dependencies
 outdated:

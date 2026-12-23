@@ -64,7 +64,7 @@ fi
 
 # Check capabilities are set
 CAPS=$(getcap "$MCRD" 2>/dev/null || true)
-if [[ -z "$CAPS" ]] || ! echo "$CAPS" | grep -q "cap_net_raw"; then
+if [[ -z "$CAPS" ]] || ! grep -q "cap_net_raw" <<< "$CAPS"; then
     echo "ERROR: Capabilities not set on mcrd"
     echo "Run: just set-caps"
     exit 1
@@ -123,7 +123,7 @@ echo "  PASS: workers $(echo $WORKERS) run as nobody with CAP_NET_RAW only"
 echo ""
 echo "Test 3: Testing control socket..."
 PING=$("$MCRCTL" --socket-path "$CONTROL_SOCKET" ping 2>&1 || true)
-if ! echo "$PING" | grep -qi "pong"; then
+if ! grep -qi "pong" <<< "$PING"; then
     fail "Ping failed: $PING"
 fi
 echo "  PASS: Control socket responding"

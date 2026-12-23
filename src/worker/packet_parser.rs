@@ -796,7 +796,9 @@ fn parse_udp(
             });
         }
         let calculated = calculate_udp_checksum(ip_header, &data[..length as usize]);
-        if calculated != checksum {
+        // As for the IP header: the sum over correct data, its checksum
+        // included, is 0.
+        if calculated != 0 {
             return Err(ParseError::UdpChecksumMismatch {
                 expected: checksum,
                 actual: calculated,
@@ -893,14 +895,9 @@ pub fn calculate_ip_checksum(data: &[u8]) -> u16 {
 fn calculate_udp_checksum(ip_header: &Ipv4Header, udp_data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
 
-    // Pseudo-header: src IP
-    for byte in ip_header.src_ip.octets() {
-        sum += (byte as u32) << 8;
-    }
-
-    // Pseudo-header: dst IP
-    for byte in ip_header.dst_ip.octets() {
-        sum += (byte as u32) << 8;
+    // Pseudo-header: source and destination address, as 16-bit words
+    for ip in [ip_header.src_ip, ip_header.dst_ip].map(u32::from) {
+        sum += (ip >> 16) + (ip & 0xffff);
     }
 
     // Pseudo-header: protocol (UDP = 17)
@@ -1288,6 +1285,45 @@ mod tests {
         let udp_data = vec![0u8; 24]; // Dummy UDP data
         let _checksum = calculate_udp_checksum(&ip_header, &udp_data);
         // Just verify it doesn't panic - we've exercised the code path
+    }
+
+    /// RFC 768: the checksum covers a pseudo-header (source, destination,
+    /// protocol, length), the UDP header and the data. A correct one passes,
+    /// and a change to any part it covers does not.
+    #[test]
+    fn a_udp_checksum_is_validated() {
+        let mut packet = create_test_packet();
+        packet.pop(); // an odd length
+        let total = (packet.len() - 14) as u16;
+        let length = total - 20;
+        packet[16..18].copy_from_slice(&total.to_be_bytes());
+        packet[38..40].copy_from_slice(&length.to_be_bytes());
+        let fix_ip_checksum = |p: &mut Vec<u8>| {
+            p[24..26].copy_from_slice(&[0, 0]);
+            let sum = !ones_sum(&p[14..34]);
+            p[24..26].copy_from_slice(&sum.to_be_bytes());
+        };
+        let mut covered = packet[26..34].to_vec();
+        covered.extend_from_slice(&[0, 17]);
+        covered.extend_from_slice(&length.to_be_bytes());
+        covered.extend_from_slice(&packet[34..]);
+        packet[40..42].copy_from_slice(&(!ones_sum(&covered)).to_be_bytes());
+        fix_ip_checksum(&mut packet);
+        parse_packet(&packet, true).unwrap();
+
+        // A source address byte, the source port, and the last data byte.
+        for changed in [29, 34, packet.len() - 1] {
+            let mut packet = packet.clone();
+            packet[changed] ^= 1;
+            fix_ip_checksum(&mut packet);
+            assert!(
+                matches!(
+                    parse_packet(&packet, true),
+                    Err(ParseError::UdpChecksumMismatch { .. })
+                ),
+                "byte {changed}"
+            );
+        }
     }
 
     #[test]

@@ -18,6 +18,10 @@
 use std::os::fd::RawFd;
 use std::sync::atomic::{fence, Ordering};
 
+/// `PACKET_VNET_HDR` from linux/if_packet.h. libc defines it for Linux
+/// targets but not for Android, whose kernel takes the same value.
+const PACKET_VNET_HDR: libc::c_int = 15;
+
 /// `TPACKET_V2` from `enum tpacket_versions`.
 const TPACKET_V2: libc::c_int = 1;
 
@@ -30,6 +34,48 @@ pub const FRAME_SIZE: usize = 2048;
 /// replaces, and about 4 ms of packets at 250k a second.
 pub const FRAMES: usize = 1024;
 
+/// Set the SOL_PACKET option `opt` of `fd` to `val`.
+fn set_option<T>(fd: RawFd, opt: libc::c_int, val: &T) -> std::io::Result<()> {
+    // SAFETY: `val` is a live reference and its size is passed.
+    let r = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_PACKET,
+            opt,
+            (val as *const T).cast(),
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Have the kernel put a virtio_net_hdr before each frame of `fd`, an
+/// AF_PACKET socket. The kernel refuses it once the socket has a ring.
+pub fn enable_vnet_hdr(fd: RawFd) -> std::io::Result<()> {
+    let on: libc::c_int = 1;
+    set_option(fd, PACKET_VNET_HDR, &on)
+}
+
+/// Whether `fd` is an AF_PACKET socket with PACKET_VNET_HDR on.
+pub fn has_vnet_hdr(fd: RawFd) -> bool {
+    let mut on: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `on` and `len` outlive the call, and `len` is the size of `on`.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_PACKET,
+            PACKET_VNET_HDR,
+            (&mut on as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    r == 0 && on != 0
+}
+
 /// A TPACKET_V2 receive ring mapped from an AF_PACKET socket.
 pub struct RxRing {
     map: *mut u8,
@@ -41,26 +87,18 @@ pub struct RxRing {
 unsafe impl Send for RxRing {}
 
 impl RxRing {
-    /// Switch `fd`, an AF_PACKET socket, to TPACKET_V2 and map a receive
-    /// ring of [`FRAMES`] slots of [`FRAME_SIZE`] bytes. A socket with
+    /// Give `fd`, an AF_PACKET socket, a TPACKET_V2 receive ring of
+    /// [`FRAMES`] slots of [`FRAME_SIZE`] bytes; [`RxRing::map`] then maps
+    /// it, in this process or in one that `fd` is passed to. A socket with
     /// PACKET_VNET_HDR must have it set before this. Fails if the socket
     /// already has a ring or is not AF_PACKET.
-    pub fn new(fd: RawFd) -> std::io::Result<Self> {
-        let set = |opt: libc::c_int, val: *const libc::c_void, len: usize| {
-            // SAFETY: `val` points at `len` readable bytes for the call.
-            let r = unsafe { libc::setsockopt(fd, libc::SOL_PACKET, opt, val, len as _) };
-            if r < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        };
-        let version = TPACKET_V2;
-        set(
-            libc::PACKET_VERSION,
-            (&version as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>(),
-        )?;
+    ///
+    /// Call it before the socket is bound. While the kernel makes the ring
+    /// (about 10 ms) it takes the socket's protocol away, and an interface
+    /// that comes up in that time does not start a bound socket: the socket
+    /// then receives nothing until the interface goes down and up again.
+    pub fn create(fd: RawFd) -> std::io::Result<()> {
+        set_option(fd, libc::PACKET_VERSION, &TPACKET_V2)?;
         // A block is the unit the kernel allocates: one page, or one slot if
         // a slot is larger, so no allocation needs contiguous pages.
         // SAFETY: sysconf has no memory arguments.
@@ -72,14 +110,15 @@ impl RxRing {
             tp_frame_size: FRAME_SIZE as u32,
             tp_frame_nr: FRAMES as u32,
         };
-        set(
-            libc::PACKET_RX_RING,
-            (&req as *const libc::tpacket_req).cast(),
-            std::mem::size_of::<libc::tpacket_req>(),
-        )?;
+        set_option(fd, libc::PACKET_RX_RING, &req)
+    }
+
+    /// Map the ring that [`RxRing::create`] gave `fd`. Fails if it has none.
+    pub fn map(fd: RawFd) -> std::io::Result<Self> {
         let len = FRAMES * FRAME_SIZE;
-        // SAFETY: maps the ring the kernel has just made for `fd`; the
-        // mapping is unmapped only in `drop`.
+        // SAFETY: a new mapping at an address the kernel picks; the kernel
+        // refuses it unless `fd` has a ring of exactly `len` bytes. It is
+        // unmapped only in `drop`.
         let map = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -167,7 +206,7 @@ impl RxRing {
 
 impl Drop for RxRing {
     fn drop(&mut self) {
-        // SAFETY: unmaps the mapping made in `new`, which nothing else holds.
+        // SAFETY: unmaps the mapping made in `map`, which nothing else holds.
         unsafe { libc::munmap(self.map.cast(), self.len) };
     }
 }
@@ -207,7 +246,8 @@ mod tests {
             assert!(fd >= 0, "AF_PACKET: {}", std::io::Error::last_os_error());
             // SAFETY: the descriptor was just made and nothing else owns it.
             let sock = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-            let mut ring = RxRing::new(sock.as_raw_fd()).expect("ring");
+            RxRing::create(sock.as_raw_fd()).expect("ring");
+            let mut ring = RxRing::map(sock.as_raw_fd()).expect("map");
             // SAFETY: an all-zero sockaddr_ll is valid.
             let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
             addr.sll_family = libc::AF_PACKET as u16;

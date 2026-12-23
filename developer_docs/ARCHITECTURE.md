@@ -22,9 +22,9 @@ The code does not assign rules to cores or trace packets for a rule. It does not
 - **Fail fast.** A worker that finds an error it cannot recover from exits with a non-zero status. The supervisor restarts it.
 - **Slow work in the supervisor.** The supervisor runs its tasks, which are less time-critical, on `tokio`.
 
-### Why PACKET_FANOUT_CPU
+### Why Fanout by CPU
 
-The workers of one interface share a `PACKET_FANOUT_CPU` group. The number of the CPU that received a frame selects the worker that gets it. This choice gives:
+The workers of one interface share a `PACKET_FANOUT` group. The number of the CPU that received a frame selects the worker that gets it. Fragments are the exception: their addresses select the worker. This choice gives:
 
 - **Cache locality:** A worker that runs on the receiving CPU finds the frame in the cache of that CPU.
 - **No locks:** Each worker has its own copy of the rules.
@@ -46,8 +46,8 @@ flowchart LR
     W1 -. "log and stats pipes" .-> SUP
     WN -. "log and stats pipes" .-> SUP
     SUP <-.->|"IGMP, PIM, MSDP"| PEERS(["Network peers"])
-    IN(["Input interface"]) -- "PACKET_FANOUT_CPU" --> W1
-    IN -- "PACKET_FANOUT_CPU" --> WN
+    IN(["Input interface"]) -- "PACKET_FANOUT" --> W1
+    IN -- "PACKET_FANOUT" --> WN
     W1 --> OUT(["Output interfaces"])
     WN --> OUT
 ```
@@ -112,14 +112,14 @@ flowchart LR
 ### Capture
 
 - **Capture socket:** The supervisor opens one `AF_PACKET` socket for each worker and binds it to the interface with `ETH_P_ALL`. It passes the socket to the worker (see section 9).
-- **Receive ring:** The worker gives the capture socket a `TPACKET_V2` receive ring of 1024 slots of 2048 bytes (2 MB), and maps it. The kernel writes each frame into a slot and gives the slot to the worker at once. The worker relays the frame in place and gives the slot back after its copies are sent.
+- **Receive ring:** The supervisor gives the capture socket a `TPACKET_V2` receive ring of 1024 slots of 2048 bytes (2 MB), and the worker maps it. The supervisor makes the ring before it binds the socket: the kernel does not start a bound socket whose interface comes up while it makes the ring, and that socket then receives nothing. The kernel writes each frame into a slot and gives the slot to the worker at once. The worker relays the frame in place and gives the slot back after its copies are sent.
 - **Ring full:** When no slot is free, the kernel drops the frame. The worker reads the drops with `PACKET_STATISTICS` and counts them in `capture_dropped`.
 - **Oversize frames:** A slot holds a frame of up to 1972 bytes. The kernel truncates a longer frame, and the worker drops it and counts it in `oversize_dropped`. The worker never relays a truncated frame. Generic Receive Offload (GRO) and Large Receive Offload (LRO) make such long frames.
 - **Why not TPACKET_V3:** A `TPACKET_V3` ring gives frames to the worker in blocks. It holds a frame until its block is full or a timer of at least 1 ms expires.
-- **Without a ring:** The worker reads with one non-blocking `recvmmsg` of up to 64 packets into fixed 2048-byte buffers. It does this for the decap listener and for a capture socket that cannot have a ring. It also reads the frames that were queued before the ring was set up. For these reads, the supervisor requests a 1 MB receive queue.
+- **Without a ring:** The worker reads with one non-blocking `recvmmsg` of up to 64 packets into fixed 2048-byte buffers. It does this for the decap listener and for a capture socket that cannot have a ring. For these reads, the supervisor requests a 1 MB receive queue.
 - **Kernel filter:** A classic BPF filter selects the frames that the kernel gives to the worker (`src/worker/tap_filter.rs`). It accepts only IPv4. It never accepts a frame that the host sent (`PACKET_OUTGOING`), because such a frame would loop. It accepts every multicast destination, so that the worker counts packets for groups without a rule. It accepts a unicast destination only when a rule with outputs names it. For a rule with input group `0.0.0.0`, it accepts the protocol and UDP port of the rule. The worker builds the filter again each time its rules change.
 - **Group membership:** The supervisor does not join the group of a rule on the input interface. The interface must already receive the frames of the group. When an IGMP querier runs on an interface, the supervisor sets `IFF_ALLMULTI` on that interface.
-- **Unfinished checksums:** A local sender with TX checksum offload leaves the L4 checksum for the interface to finish. A veth or tap interface passes such a frame on unfinished. The worker sets `PACKET_VNET_HDR`, so each frame comes after a `virtio_net_hdr`. When that header says so, the worker finishes the checksum before it relays the frame.
+- **Unfinished checksums:** A local sender with TX checksum offload leaves the L4 checksum for the interface to finish. A veth or tap interface passes such a frame on unfinished. The supervisor sets `PACKET_VNET_HDR` on the capture socket, so each frame comes after a `virtio_net_hdr`. When that header says so, the worker finishes the checksum before it relays the frame.
 - **Layerless interfaces:** An interface of type `ARPHRD_NONE` gives frames without an Ethernet header. The worker reads the interface type from the bound capture socket and parses the IP header at offset 0.
 
 ### Rule Lookup
@@ -164,16 +164,19 @@ The kernel does not fragment a Forward copy. A frame longer than the output MTU 
 - **Send buffer:** Each egress socket requests a 212992-byte send buffer. A 64-bit kernel doubles this to 416 KB, about 185 copies of a 1300-byte packet. This is the burst that a slow output absorbs before the worker drops copies.
 - **Socket lookup:** The worker keeps one egress socket for each output interface, destination, TTL, source and protocol. A packet can select part of this key, so the map uses SipHash with a random key. The worker searches a list of up to 16 entries before the map. This list prevents most SipHash calls.
 - **Flow counters:** The flow counter map also uses SipHash. The worker holds the counts of consecutive packets of one flow aside. It adds them to the map when the flow changes or before a report.
-- **Allocation:** The worker allocates its buffers at start. It allocates nothing to relay a packet, with two exceptions. It reassembles a fragmented ESP datagram into a heap buffer. On an Ethernet interface, it copies a decapsulated packet behind a new Ethernet header. For the table limits of a worker, see the [reference manual](../user_docs/REFERENCE.md).
-- **Interface gone:** A send that finds its output interface deleted makes the worker exit (see section 8).
+- **Allocation:** The worker allocates its buffers at start. It allocates nothing to relay a packet, with two exceptions. It reassembles a fragmented datagram in heap buffers. On an Ethernet interface, it copies a decapsulated packet behind a new Ethernet header. For the table limits of a worker, see the [reference manual](../user_docs/REFERENCE.md).
+- **Interface gone:** A send that finds its output interface deleted makes the worker drop the copies to that output until the interface is back (see section 8). The copies to the other outputs continue.
 
 ### Fragments
 
-The worker reassembles only ESP fragments, and only when an ESP or Encap rule matches their source and destination (`src/worker/esp_reassembly.rs`). It relays the complete datagram. The table holds a maximum of 64 datagrams, each for a maximum of 2 s. A fragment that overlaps or is not consistent discards its datagram.
+The worker reassembles UDP and ESP fragments (`src/worker/reassembly.rs`) and relays the complete datagram. It cannot relay a fragment as a fragment: only the first one has the UDP or ESP header, and Republish writes new headers.
 
-ESP is the exception for two reasons. Republish sends ESP from its ESP header, and the kernel writes a new IP header, so the worker cannot relay a fragment as a fragment. Also, a sender with a small path MTU fragments ESP after encryption (RFC 4303 §3.3.5).
+- **Which fragments:** Only those with a source and destination that a rule with outputs names. The worker drops all others and counts them in `fragments_dropped`. A UDP fragment after the first has no port, so the worker matches the port when the datagram is complete.
+- **Limits:** The table holds a maximum of 64 datagrams, each for a maximum of 2 s and with a maximum of 128 fragments. When the table is full, a new datagram replaces the oldest. The fragments of one datagram arrive together, so the oldest one has most likely lost a fragment.
+- **Checks:** A fragment that overlaps or is not consistent discards its datagram. The worker ignores a second copy of a fragment. It also examines the UDP checksum of the complete datagram, because Republish writes a new one and would hide an error.
+- **Several workers:** All fragments with the same source and destination go to one worker (see [WORKERS_AND_CPUS.md](./WORKERS_AND_CPUS.md#fanout-groups)).
 
-The worker drops all other fragments and counts them in `fragments_dropped`. A UDP fragment after the first has no port for a rule to match.
+The kernel can reassemble for a fanout group (`PACKET_FANOUT_FLAG_DEFRAG`). MCR does not use this. The kernel keeps an incomplete datagram for 30 s in a table of 4 MB that the full network namespace shares, and the result must fit in one slot of the receive ring.
 
 MCR does not fragment packets. In Republish mode, the kernel fragments a datagram that is larger than the MTU of the output interface.
 
@@ -262,11 +265,11 @@ stateDiagram-v2
     Starting --> Running: workers started, SyncRules sent
     state Running {
         [*] --> Monitoring
-        Monitoring --> Exited: worker exit found (250 ms check)
+        Monitoring --> Exited: worker exit found (SIGCHLD)
         Monitoring --> Stopping: stale worker found
         Stopping --> Exited: worker killed
-        Exited --> Backoff: non-zero status
-        Exited --> Respawn: status 0, or stopped
+        Exited --> Backoff: exit within 10 s of the start
+        Exited --> Respawn: later exit, or stopped
         Backoff --> Respawn: delay expires
         Respawn --> Backoff: start fails
         Respawn --> Monitoring: started, SyncRules sent
@@ -275,7 +278,8 @@ stateDiagram-v2
     ShuttingDown --> [*]: workers exited
 ```
 
-- **Backoff:** The backoff starts at 250 ms and doubles to a maximum of 16 s. The supervisor restarts a worker that exited with status 0, or that it stopped, without backoff.
+- **Detection:** `SIGCHLD` wakes the supervisor when a worker exits. The supervisor also checks each 250 ms.
+- **Backoff:** The supervisor restarts a worker without backoff if it ran for 10 s or more, or if the supervisor stopped it. If a worker exits sooner, with any status, the supervisor waits. The backoff starts at 250 ms and doubles for each such exit, to a maximum of 16 s.
 - **First start fails:** The first start of a worker can fail, for example because its interface does not exist yet. This applies to a worker for a static rule and to a worker that the protocol tick starts for a protocol-learned route. The supervisor keeps the start as pending, and the 250 ms check tries it again with the same backoff. When netlink reports that the interface came up, the supervisor tries it again at once.
 - **Rules after a restart:** The supervisor sends `SyncRules` with the rules from `master_rules` to the new worker.
 - **Supervisor loss:** A worker exits with status 0 when its command socket closes or resets. Thus it learns that the supervisor is gone, also after a SIGKILL. Other errors on the command socket make the worker exit with a non-zero status. Each worker runs in its own process group, so a signal to the supervisor does not reach the workers.
@@ -285,15 +289,15 @@ stateDiagram-v2
 
 The sockets of a worker are bound to an interface index (ifindex). The capture socket and Forward sockets are bound directly. Republish and Encap sockets are bound through `SO_BINDTODEVICE`. When an interface is deleted and created again with the same name, it gets a new ifindex, and those sockets are dead. Admin-down keeps the ifindex, and the capture socket receives again when the interface comes up.
 
-A worker with dead sockets is stale. It goes through the usual restart path, and its replacement binds to the new interface. These checks find a stale worker:
+A worker with a dead capture socket is stale. It goes through the usual restart path, and its replacement binds to the new interface. A dead egress socket does not restart the worker, because the worker also serves other outputs. These checks find a dead socket:
 
 - **Capture socket:** When the interface goes down, the kernel reports `ENETDOWN` one time on the capture socket. With a ring, the worker reads it from `SO_ERROR` when a poll finds the ring empty. The worker then checks two things. The interface name must still resolve to the bound ifindex. The `sll_ifindex` that `getsockname` returns must also still be the bound ifindex. If a check fails, the worker exits with a non-zero status. If both pass, the worker does the checks again each second until it receives a frame.
-- **Egress socket:** A send that fails with `ENXIO` (Forward) or `ENODEV` (Republish, Encap) makes the worker exit. An admin-down Forward output returns `ENETDOWN`. On `ENETDOWN`, the worker exits only when the ifindex no longer belongs to the output name.
+- **Egress socket:** A send that fails with `ENXIO` (Forward) or `ENODEV` (Republish, Encap) shows that the output is gone. An admin-down Forward output returns `ENETDOWN`. On `ENETDOWN`, the output is gone only when the ifindex no longer belongs to the output name. The worker then closes the sockets of that output and forgets its address, MAC and MTU. It drops the copies to it and counts them in `send_errors`. When a packet for the output arrives, the worker looks for the interface again, at most every 250 ms. It logs one time when the output is gone and one time when it is back.
 - **Supervisor:** The supervisor records the capture ifindex of each worker. A worker is stale when its interface name no longer resolves to that ifindex. The supervisor checks the workers of an interface when a rule for that interface is added. It checks the workers bound to an ifindex on a netlink `RTM_DELLINK` for that ifindex. When the netlink receive queue overruns, it checks every worker. It marks a stale worker as stopping, sends it no more commands, and kills it.
 
 The checks use the ifindex, not the name, because a rule can name an interface by an altname. For the same reason, the worker does not use `if_indextoname`, which returns only the primary name.
 
-The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. The supervisor keeps a copy of each capture socket until it reaps the worker, so the old group closes when the supervisor has reaped all the old workers of the interface. The first replacement then makes a new group. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns. An egress failure restarts the complete worker, so a re-created output interface also causes a short gap in capture.
+The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. The supervisor keeps a copy of each capture socket until it reaps the worker, so the old group closes when the supervisor has reaped all the old workers of the interface. The first replacement then makes a new group. While the interface is absent, the start of the new worker fails, and the supervisor tries again with the backoff. Thus recovery can come up to one backoff interval after the interface returns.
 
 ## 9. Security and Privilege Model
 
@@ -303,10 +307,10 @@ The supervisor runs with privileges. It needs `CAP_NET_RAW` to open capture sock
 
 A worker starts in this sequence:
 
-1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, binds it, adds it to the fanout group and attaches the first BPF filter.
+1. **The supervisor opens the capture socket.** It creates the `AF_PACKET` socket, attaches the first BPF filter, makes the receive ring, binds the socket and adds it to the fanout group.
 2. **The worker drops privileges.** It changes to `nobody` (uid and gid 65534). It keeps only `CAP_NET_RAW`, to open Forward and ESP egress sockets. It reduces its Effective set before its Permitted set: when the supervisor does not run as root, the UID change does not clear the Effective set. It drops privileges before it makes its logger, because `capset` changes only the calling thread, and the logger starts a thread.
 3. **The worker receives file descriptors.** The worker inherits a Unix socket as file descriptor 3. On it, the supervisor sends the command socket and the capture socket with `SCM_RIGHTS`.
-4. **The worker relays.** It sets up the receive ring on the capture socket and opens egress sockets as rules need them. The supervisor sends the decap listeners on the command socket (see Encapsulation and Decapsulation): a port below 1024 needs `CAP_NET_BIND_SERVICE`, and a receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, which the worker does not keep.
+4. **The worker relays.** It maps the receive ring of the capture socket and opens egress sockets as rules need them. The supervisor sends the decap listeners on the command socket (see Encapsulation and Decapsulation): a port below 1024 needs `CAP_NET_BIND_SERVICE`, and a receive queue larger than `net.core.rmem_max` needs `CAP_NET_ADMIN`, which the worker does not keep.
 
 The worker parses packets from the network, which are not trusted. A fault in that code gives an attacker the rights of `nobody` with `CAP_NET_RAW`, not root.
 

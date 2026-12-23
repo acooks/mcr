@@ -23,6 +23,9 @@ use super::socket_helpers;
 pub(super) const INITIAL_BACKOFF_MS: u64 = 250;
 /// Maximum backoff delay for restarting failed workers (16 seconds)
 pub(super) const MAX_BACKOFF_MS: u64 = 16000;
+/// A worker that ran this long and then failed is restarted at once. One
+/// that fails sooner may fail again at once, so its restarts back off.
+const STABLE_RUN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Type alias for an async command stream to a worker
 pub(super) type CmdStream = Arc<tokio::sync::Mutex<UnixStream>>;
@@ -96,6 +99,8 @@ pub(super) struct Worker {
     /// The capture socket. The supervisor keeps it, and its fanout group,
     /// open until it reaps the worker.
     pub(super) capture: CaptureSocket,
+    /// When the worker was started
+    pub(super) started: std::time::Instant,
     /// Killed for a re-bind and not yet reaped: gets no commands, and the
     /// health tick restarts it without backoff once it has exited.
     pub(super) stopping: bool,
@@ -261,6 +266,9 @@ pub async fn spawn_data_plane_worker(
 
     // Ensure worker_sock becomes FD 3 in the child, and redirect stderr to pipe.
     // The closure captures raw FD values (Copy) so OwnedFds remain in parent for cleanup.
+    // SAFETY: between fork and exec, a child of a process with threads may only
+    // make async-signal-safe calls. The closure makes only such calls (dup2,
+    // close, fcntl) and does not allocate: `last_os_error` only reads errno.
     unsafe {
         command.pre_exec(move || {
             if worker_fd != 3 {
@@ -565,6 +573,7 @@ impl WorkerManager {
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
                 capture: spawned.capture,
+                started: std::time::Instant::now(),
                 stopping: false,
             },
         );
@@ -682,6 +691,7 @@ impl WorkerManager {
                         worker.worker_type.clone(),
                         status,
                         worker.stopping,
+                        worker.started.elapsed() >= STABLE_RUN,
                     ));
                 }
                 Ok(None) => continue,
@@ -697,12 +707,13 @@ impl WorkerManager {
         }
 
         let mut result = Vec::new();
-        for (pid, worker_type, status, stopping) in exited_workers {
+        for (pid, worker_type, status, stopping, stable) in exited_workers {
             self.workers.remove(&pid);
 
             let WorkerType::DataPlane { interface, core_id } = worker_type;
             let backoff_key = (interface.clone(), core_id);
-            let graceful = status.success() || stopping;
+            // Status 0 soon after the start backs off too: it could repeat.
+            let graceful = stopping || (status.success() && stable);
 
             let backoff_ms = if stopping {
                 log_info!(
@@ -729,6 +740,18 @@ impl WorkerManager {
                 self.backoff_counters
                     .insert(backoff_key.clone(), INITIAL_BACKOFF_MS);
                 0 // no sleep needed
+            } else if stable {
+                log_warning!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!(
+                        "Data Plane worker PID {} (interface={}, core={}) failed (status: {}), restarting immediately",
+                        pid, interface, core_id, status
+                    )
+                );
+                self.backoff_counters
+                    .insert(backoff_key.clone(), INITIAL_BACKOFF_MS);
+                0
             } else {
                 let backoff = self
                     .backoff_counters
@@ -827,8 +850,8 @@ impl WorkerManager {
 
     /// Register a newly spawned worker after async restart completes.
     ///
-    /// Inserts the worker, clears the restarting entry, resets backoff,
-    /// and spawns log/stats consumers.
+    /// Inserts the worker, clears the restarting entry, and spawns
+    /// log/stats consumers.
     pub(super) fn register_spawned_worker(
         &mut self,
         spawned: SpawnedWorker,
@@ -855,6 +878,7 @@ impl WorkerManager {
                 log_pipe: spawned.log_pipe,
                 stats_pipe: spawned.stats_pipe,
                 capture: spawned.capture,
+                started: std::time::Instant::now(),
                 stopping: false,
             },
         );
@@ -862,9 +886,8 @@ impl WorkerManager {
         // Clear restarting state
         self.restarting.remove(&(interface.to_string(), core_id));
 
-        // Reset backoff on successful spawn
-        self.backoff_counters
-            .insert((interface.to_string(), core_id), INITIAL_BACKOFF_MS);
+        // The backoff is kept: a worker that starts can still fail at once.
+        // It is reset when a worker that ran for STABLE_RUN exits.
 
         log_debug!(
             self.logger,
@@ -1205,6 +1228,8 @@ impl WorkerManager {
 mod tests {
     use super::*;
     use crate::logging::{MPSCRingBuffer, Severity};
+    use crate::worker::packet_parser::VNET_HDR_LEN;
+    use crate::worker::rx_ring::{RxRing, FRAMES};
     use std::sync::atomic::AtomicU8;
     use std::sync::{Arc, RwLock};
 
@@ -1249,16 +1274,16 @@ mod tests {
     fn decap_listeners_are_one_per_interface_and_port() {
         let mut mgr = create_test_manager();
         let mut rules = vec![
-            decap_rule("a", "lo", 47321),
-            decap_rule("b", "lo", 47321),
-            decap_rule("c", "lo", 47322),
-            decap_rule("other-if", "mcr-no-such0", 47323),
+            decap_rule("a", "lo", 27321),
+            decap_rule("b", "lo", 27321),
+            decap_rule("c", "lo", 27322),
+            decap_rule("other-if", "mcr-no-such0", 27323),
         ];
         rules[1].input_source = Some("10.0.0.1".parse().unwrap());
 
         let first = mgr.decap_listeners_for("lo", &rules);
         let ports: Vec<u16> = first.iter().map(|(p, _)| *p).collect();
-        assert_eq!(ports, vec![47321, 47322]);
+        assert_eq!(ports, vec![27321, 27322]);
         for (port, fd) in &first {
             assert_eq!(local_port(fd), *port, "bound to the rule's port");
         }
@@ -1268,18 +1293,18 @@ mod tests {
                 .fd
                 .as_raw_fd()
         };
-        let before = held(&mgr, 47321);
+        let before = held(&mgr, 27321);
 
         // A second worker of the interface gets copies of the same sockets.
         let second = mgr.decap_listeners_for("lo", &rules);
         assert_eq!(second.len(), 2);
-        assert_eq!(held(&mgr, 47321), before, "not opened again");
+        assert_eq!(held(&mgr, 27321), before, "not opened again");
 
-        rules.retain(|r| r.input_port != 47322);
+        rules.retain(|r| r.input_port != 27322);
         mgr.prune_decap_listeners(&rules);
         assert_eq!(
             mgr.decap_listeners.keys().collect::<Vec<_>>(),
-            vec![&("lo".to_string(), 47321)]
+            vec![&("lo".to_string(), 27321)]
         );
         mgr.prune_decap_listeners(&[]);
         assert!(mgr.decap_listeners.is_empty());
@@ -1290,7 +1315,7 @@ mod tests {
     #[test]
     fn a_decap_listener_that_does_not_bind_is_left_out() {
         let mut mgr = create_test_manager();
-        let rules = [decap_rule("x", "mcr-no-such0", 47324)];
+        let rules = [decap_rule("x", "mcr-no-such0", 27324)];
         assert!(mgr.decap_listeners_for("mcr-no-such0", &rules).is_empty());
         assert!(mgr.decap_listeners.is_empty());
     }
@@ -1476,8 +1501,35 @@ mod tests {
                 ifindex,
                 group: Arc::new(FanoutGroup { id: 1 }),
             },
+            started: std::time::Instant::now(),
             stopping: false,
         }
+    }
+
+    /// A worker that ran for STABLE_RUN and then failed is restarted at once.
+    /// One that fails again and again soon after its start waits longer each
+    /// time, until one has run for STABLE_RUN.
+    #[tokio::test]
+    async fn only_a_worker_that_fails_soon_after_its_start_waits() {
+        let mut mgr = create_test_manager();
+        let mut waits = Vec::new();
+        // The third one exits with status 0, which must not loop either.
+        for (i, stable) in [true, false, false, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            let child = Command::new(if i == 2 { "true" } else { "false" })
+                .spawn()
+                .unwrap();
+            let mut worker = test_worker(child, "eth9", 1);
+            if stable {
+                worker.started -= STABLE_RUN;
+            }
+            worker.child.wait().await.unwrap();
+            mgr.workers.insert(worker.pid, worker);
+            waits.push(mgr.detect_exited_workers()[0].backoff_ms);
+        }
+        assert_eq!(waits, [0, 250, 500, 1000, 0, 250]);
     }
 
     /// A worker bound to an ifindex its interface no longer has is stopped
@@ -1547,26 +1599,48 @@ mod tests {
         f
     }
 
-    /// The numbers of the frames queued on a non-blocking capture socket.
-    fn received(fd: &std::os::fd::OwnedFd) -> Vec<u8> {
+    /// The numbers of the frames waiting in a receive ring.
+    fn received(ring: &mut RxRing) -> Vec<u8> {
         let mut got = Vec::new();
-        let mut buf = [0u8; 2048];
-        loop {
-            // SAFETY: recv writes at most buf.len() bytes into buf.
-            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if n < 0 {
-                return got;
+        ring.take(VNET_HDR_LEN, FRAMES, |frame, _| {
+            if frame.len() == VNET_HDR_LEN + numbered_frame(0).len() {
+                got.push(frame[frame.len() - 1]);
             }
-            if n as usize == numbered_frame(0).len() {
-                got.push(buf[n as usize - 1]);
-            }
-        }
+            true
+        });
+        got
+    }
+
+    fn ring_of(capture: &CaptureSocket) -> RxRing {
+        RxRing::map(capture.fd.as_raw_fd()).unwrap()
+    }
+
+    /// A plain packet socket that sends on `interface` and receives nothing.
+    fn sender_on(interface: &str) -> std::os::fd::OwnedFd {
+        let socket = socket2::Socket::new(socket2::Domain::PACKET, socket2::Type::RAW, None);
+        let socket = socket.unwrap();
+        // SAFETY: an all-zero sockaddr_ll is valid; the fields used are set.
+        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        addr.sll_family = libc::AF_PACKET as u16;
+        addr.sll_ifindex = socket_helpers::get_interface_index(interface).unwrap();
+        // SAFETY: `addr` is a sockaddr_ll of the size passed.
+        let rc = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                (&addr as *const libc::sockaddr_ll).cast(),
+                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
+        socket.into()
     }
 
     /// Pin the calling thread to `cpu`. False if the CPU is not available.
     fn run_on(cpu: usize) -> bool {
         // SAFETY: an all-zero cpu_set_t is an empty set; CPU_SET writes in it.
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is a valid cpu_set_t. CPU_SET checks the index of the word
+        // that it writes, so a `cpu` that is too large panics.
         unsafe { libc::CPU_SET(cpu, &mut set) };
         // SAFETY: `set` is a valid cpu_set_t and its size is passed.
         unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 }
@@ -1612,9 +1686,7 @@ mod tests {
                 "two supervisors, two groups"
             );
 
-            let (sender, _, _) =
-                socket_helpers::create_af_packet_socket("fo1", None, &create_test_logger())
-                    .unwrap();
+            let sender = sender_on("fo1");
             let two_cpus = run_on(1);
             for n in 0..64u8 {
                 if n == 32 {
@@ -1633,7 +1705,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
 
             for (_, a, b) in &groups {
-                let (got_a, got_b) = (received(&a.fd), received(&b.fd));
+                let (got_a, got_b) = (received(&mut ring_of(a)), received(&mut ring_of(b)));
                 let mut all = [got_a.clone(), got_b.clone()].concat();
                 all.sort();
                 assert_eq!(
@@ -1659,6 +1731,62 @@ mod tests {
             assert!(mgr.interfaces["fo0"].fanout_group.upgrade().is_none());
             let next = mgr.open_capture_socket("fo0").unwrap();
             assert_ne!(next.group.id, id, "a closed group is not reused");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A worker can join only the fragments that it receives. Thus all
+    /// fragments from one source to one destination go to one socket of the
+    /// group, also when they arrive on two CPUs. Whole packets go by CPU.
+    #[test]
+    #[ignore]
+    fn fragments_go_to_one_worker_whole_packets_go_by_cpu() {
+        std::thread::spawn(|| {
+            use std::io::Write;
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "ip link add fo0 type veth peer name fo1 && ip link set fo0 up && ip link set fo1 up",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let mut mgr = create_test_manager();
+            mgr.get_or_create_interface("fo0", false);
+            let sockets = [(); 2].map(|()| mgr.open_capture_socket("fo0").unwrap());
+            let mut rings = sockets
+                .each_ref()
+                .map(ring_of);
+            let mut sender = std::fs::File::from(sender_on("fo1"));
+            let mut share = |flags_offset: [[u8; 2]; 2], source: u8| {
+                let mut two_cpus = true;
+                for n in 0..32u8 {
+                    let cpu = n % 2;
+                    two_cpus &= run_on(usize::from(cpu));
+                    let mut f = numbered_frame(n);
+                    f[20..22].copy_from_slice(&flags_offset[usize::from(cpu)]);
+                    f[29] = source;
+                    sender.write_all(&f).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let got = rings.each_mut().map(|r| received(r).len());
+                assert_eq!(got[0] + got[1], 32, "each frame once: {got:?}");
+                (got, two_cpus)
+            };
+
+            const FIRST: [u8; 2] = [0x20, 0];
+            const LAST: [u8; 2] = [0, 1];
+            let (whole, two_cpus) = share([[0, 0], [0x40, 0]], 1); // the second with DF
+            if two_cpus {
+                assert_eq!(whole, [16, 16], "whole packets go by CPU");
+            }
+            let (a, _) = share([FIRST, LAST], 1);
+            let (b, _) = share([FIRST, LAST], 2);
+            assert!(a.contains(&32), "one socket: {a:?}");
+            assert!(b.contains(&32), "one socket: {b:?}");
+            assert_ne!(a, b, "another source goes to the other socket");
         })
         .join()
         .unwrap();

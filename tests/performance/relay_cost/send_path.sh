@@ -19,7 +19,7 @@ B=$(mktemp -d); trap 'rm -rf "$B"' EXIT; chmod 755 "$B"
 ln -s "$(realpath "$1")" "$B/mcrd-old"
 ln -s "$(realpath "$1")" "$B/mcrd-fwd-old"
 for v in new route fwd-new; do ln -s "$(realpath "$2")" "$B/mcrd-$v"; done
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 trial() { # file fan batch rate count relay env...
   local f=$1 fan=$2 b=$3 r=$4 n=$5 v=$6 relay=$6; shift 6
   case $v in old|new|route|fwd-*) relay=$B/mcrd-$v ;; esac
