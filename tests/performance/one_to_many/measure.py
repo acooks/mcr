@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Step 3 of tests/scenarios/one_to_many.md: one of 50 sites fails.
+"""Play tests/scenarios/one_to_many.md: one feed to 50 sites.
 
-usage (root): measure.py <directory of mcrd and mcrctl> [runs for each mode]
+usage (root): measure.py <directory of mcrd and mcrctl> fault [runs] [mode...]
+              measure.py <directory of mcrd and mcrctl> steps [runs] [mode...]
+fault: step 3, one site fails. steps: the other steps, with three kinds of port.
+The modes are republish and forward; the default is both.
 Uses a network namespace of its own. Has no pass mark.
 """
 import gc
@@ -17,13 +20,24 @@ import tempfile
 import time
 
 BIN = os.path.abspath(sys.argv[1])
-RUNS = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+PART = sys.argv[2]
+RUNS = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+MODES = sys.argv[4:] or ['republish', 'forward']
 SITES, FAILS = 50, 10
 VIDEO, VOICE = ('239.20.0.1', 0x88), ('239.20.0.2', 0xB8)
 HEAD = struct.Struct('!II')  # stream, sequence number
 # Time in s, and what happens then to the site that fails.
-EVENTS = [(0, 'nothing'), (3, 'link down'), (5, 'link up'), (8, 'interface deleted'), (10, 'interface made again')]
-END = 14
+EVENTS, END = {
+    'fault': ([(0, 'nothing'), (3, 'link down'), (5, 'link up'), (8, 'interface deleted'), (10, 'interface made again')], 14),
+    'steps': ([(0, 'normal'), (6, 'site added'), (8, 'site removed'), (10, 'worker killed')], 14),
+}[PART]
+# The queue of the port to the sites. The link of a veth has no speed limit.
+SHAPE = ['htb', 'rate', '1gbit', 'overhead', '24', 'burst', '32k', 'cburst', '32k', 'quantum', '1514']
+PORTS = {
+    'no limit': None,
+    '1 Gbit/s, fq_codel': ['fq_codel'],
+    '1 Gbit/s, pfifo 1000': ['pfifo', 'limit', '1000'],
+}
 NS = f'mcrsites{os.getpid()}'
 
 
@@ -77,7 +91,7 @@ def read_pcap(path, tagged):
     return out
 
 
-def play(egress):
+def play(egress, port):
     subprocess.run(['ip', 'netns', 'add', NS], check=True)
     procs = []
 
@@ -102,7 +116,11 @@ def play(egress):
             for dev in 'lo', 'gen', 'in0', 'trunk', 'far':
                 run('ip', 'link', 'set', dev, 'up')
             run('ip', 'addr', 'add', '10.0.0.1/24', 'dev', 'gen')
-            for n in range(1, SITES + 1):
+            if PORTS[port]:
+                run('tc', 'qdisc', 'add', 'dev', 'trunk', 'root', 'handle', '1:', 'htb', 'default', '1')
+                run('tc', 'class', 'add', 'dev', 'trunk', 'parent', '1:', 'classid', '1:1', *SHAPE)
+                run('tc', 'qdisc', 'add', 'dev', 'trunk', 'parent', '1:1', *PORTS[port])
+            for n in range(1, SITES + 2):  # the last one gets the feed in 'site added' only
                 make_site(n)
             log = open(f'{tmp}/log', 'w+')
             spawn(f'{BIN}/mcrd', 'supervisor', '--control-socket-path', f'{tmp}/s', stdout=log, stderr=log)
@@ -112,9 +130,12 @@ def play(egress):
             def ctl(*args):
                 return run(f'{BIN}/mcrctl', '--socket-path', f'{tmp}/s', *args)
 
-            for group, _ in VIDEO, VOICE:
-                ctl('add', '--input-interface', 'in0', '--input-group', group, '--input-port', '5000', '--egress', egress,
-                    '--outputs', ','.join(f'{group}:5000:site{n}' for n in range(1, SITES + 1)))
+            def feed(sites):
+                for group, _ in VIDEO, VOICE:
+                    ctl('add', '--rule-id', group, '--input-interface', 'in0', '--input-group', group, '--input-port', '5000',
+                        '--egress', egress, '--outputs', ','.join(f'{group}:5000:site{n}' for n in range(1, sites + 1)))
+
+            feed(SITES)
 
             def workers():
                 return [w['pid'] for w in json.loads(ctl('list-workers'))['Workers']]
@@ -145,6 +166,13 @@ def play(egress):
                     run('ip', 'link', 'del', dev)
                 elif what == 'interface made again':
                     make_site(FAILS)
+                elif what == 'site added':
+                    feed(SITES + 1)
+                elif what == 'site removed':
+                    feed(SITES)
+                elif what == 'worker killed':
+                    pid1, = workers()
+                    os.kill(pid1, signal.SIGKILL)
             _, status = os.waitpid(pid, 0)
             if status:
                 raise RuntimeError('the generator failed')
@@ -159,7 +187,7 @@ def play(egress):
             log.seek(0)
             if os.environ.get('LOG'):
                 open(os.environ['LOG'], 'w').write(log.read())
-            return report(egress, read_pcap(f'{tmp}/gen', False), read_pcap(f'{tmp}/far', True), did, before != after)
+            return (report if PART == 'fault' else report_steps)(f'{egress} | {port}', read_pcap(f'{tmp}/gen', False), read_pcap(f'{tmp}/far', True), did, before != after)
         finally:
             for p in reversed(procs):
                 p.terminate()
@@ -198,8 +226,70 @@ def report(egress, sent, got, did, restarted):
     print(f'  {egress}: the worker was {"" if restarted else "not "}replaced; {double} double copies', file=sys.stderr, flush=True)
 
 
-print('| Mode | Event at one site | Packets sent | Other sites that lost packets | Most lost at one of them | Longest gap for them | Feed back at the site |')
-print('| --- | --- | --- | --- | --- | --- | --- |')
+def report_steps(name, sent, got, did, _):
+    """What the people at the worst site get, in each step"""
+    at = {(s, q): t for t, _, s, q in sent}
+    arrived = {(site, s, q): t for t, site, s, q in got}
+    frame, starts = {}, {}  # video sequence number -> frame, frame -> time sent
+    seq = 0
+    usual = round((8e6 / 8 * 2 - 150_000) / 59 / 1400)
+    for f in range(END * 30):
+        n = round(150_000 / 1400) if f % 60 == 30 else usual
+        for q in range(seq, seq + n):
+            frame[q] = f
+        starts[f] = at[0, seq]
+        seq += n
+    # A frame belongs to the step in which its last packet was sent.
+    sent_by = {frame[q]: t for (s, q), t in sorted(at.items(), key=lambda p: p[1]) if s == 0}
+    key_times = [t for f, t in starts.items() if f % 60 == 30]
+    for i, (_, what) in enumerate(EVENTS):
+        end = did[i + 1] if i + 1 < len(did) else 2**63
+        parts = [(what, lambda t: True)]
+        if i == 0:
+            near = lambda t: any(0 <= t - k < 70e6 for k in key_times)
+            parts = [('1 normal', lambda t: not near(t)), ('2 key frame', near)]
+        for title, wanted in parts:
+            video = [q for (s, q), t in at.items() if s == 0 and did[i] <= sent_by[frame[q]] < end and wanted(starts[frame[q]])]
+            voice = [q for (s, q), t in at.items() if s == 1 and did[i] <= t < end and wanted(t)]
+            bad = lost = 0
+            whole, wait, gap, slow = [], [], 0, 0
+            for n in range(1, SITES + 1):
+                missing = {frame[q] for q in video if (n, 0, q) not in arrived}
+                bad = max(bad, len(missing))
+                last = {}
+                for q in video:
+                    if frame[q] not in missing:
+                        last[frame[q]] = max(last.get(frame[q], 0), arrived[n, 0, q])
+                whole += [(t - starts[f]) / 1e6 for f, t in last.items()]
+                lost = max(lost, sum((n, 1, q) not in arrived for q in voice))
+                times = sorted((arrived[n, 1, q], at[1, q]) for q in voice if (n, 1, q) in arrived)
+                wait += [(a - b) / 1e6 for a, b in times]
+                slow += any(a - b > 20e6 for a, b in times)
+                if i:  # a gap can start with the event
+                    times.insert(0, (did[i], did[i]))
+                if title != '2 key frame':
+                    gap = max([gap] + [(b[0] - a[0]) / 1e6 for a, b in zip(times, times[1:]) if title != '1 normal' or b[1] - a[1] < 30e6])
+            worst = lambda xs: f'{max(xs):.1f} ms' if xs else '-'
+            print(f'| {name} | {title} | {bad} of {len({frame[q] for q in video})} | {worst(whole)} | {lost} of {len(voice)} | '
+                  f'{worst(wait)} | {slow} | {f"{gap:.0f} ms" if gap else "-"} |', flush=True)
+    new = [t for (n, _, _), t in arrived.items() if n == SITES + 1]
+    last = [t for t in new if t > did[2]]
+    print(f'  the added site got its first packet after {(min(new) - did[1]) / 1e6:.0f} ms, '
+          f'and {len(last)} packets after its removal began', file=sys.stderr, flush=True)
+
+
+if PART == 'steps':
+    print('| Mode | Port | Step | Incomplete frames at the worst site | Frame complete after, worst | Lost speech packets at the worst site | '
+          'Speech delay, worst | Sites with speech over 20 ms late | Longest gap in speech |')
+    print('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    for _ in range(RUNS):
+        for mode in MODES:
+            for kind in PORTS:
+                play(mode, kind)
+    sys.exit()
+
+print('| Mode | Port | Event at one site | Packets sent | Other sites that lost packets | Most lost at one of them | Longest gap for them | Feed back at the site |')
+print('| --- | --- | --- | --- | --- | --- | --- | --- |')
 for _ in range(RUNS):
-    for mode in 'republish', 'forward':
-        play(mode)
+    for mode in MODES:
+        play(mode, 'no limit')

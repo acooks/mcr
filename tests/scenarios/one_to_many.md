@@ -47,28 +47,42 @@ An announcement packet that arrives behind the key frame can wait for about this
 - `tree_fanout` sends to 3 outputs.
 - `supervisor_resilience` takes the only output down, and deletes it and makes it again. No test does this to one of many outputs and examines the others.
 
-## Step 3 measured: one site fails
+## Measured
 
-`tests/performance/one_to_many/measure.py` plays the feed to 50 VLAN interfaces and makes one of them fail. Four runs for each mode on 2026-12-23, with `mcrd` of commit `b1dcd27`. The computer was busy with other work (load 27 to 30 on 20 CPUs), but no run lost a packet before the fault.
+`tests/performance/one_to_many/measure.py` plays the feed to 50 VLAN interfaces, on 2026-12-23, with `mcrd` of #120. All interfaces are virtual. The computer was busy with other work, so losses are reliable and the delays are only a guide.
 
-| Event at one site | The other 49 sites |
+| Step | Result |
 | --- | --- |
-| Its link goes down, and up again | Lost nothing, in 8 of 8 runs |
-| Its interface is deleted, and made again 2 s later | **All 49 lost the feed one time for 0.4 s to 0.9 s, in 8 of 8 runs** |
+| 1 normal, 2 key frame | Each site got each packet, in 20 of 20 runs. This needs a good queue at the port, see below. |
+| 3 site down | The other 49 sites lost nothing, in 10 of 10 runs. The site got the feed again 0.1 s to 0.3 s after its interface was back. |
+| 4 new site | The other sites lost nothing, also with 300 changes at 5 each second. The new site got the feed in less than 0.1 s. |
+| 5 crash | **All sites lost the feed for 0.4 s to 1.1 s.** "Quickly" is not defined yet. |
 
-The site itself got the feed again in 0.1 s or less after its interface was back, or in 0.5 s if the interruption came only then.
+### Before #120, a deleted interface interrupted all sites
 
-In one Republish run, each of the 49 sites also lost 39 packets within 25 ms after the interface was made again. The cause is not known.
+A send to a deleted interface made the worker exit, and one worker serves all 50 sites. All other 49 sites lost the feed for 0.4 s to 0.9 s, in 8 of 8 runs.
 
-**Why:** a send to a deleted interface fails. The worker then exits on purpose, so that its replacement opens new sockets (`count_send` in `src/worker/unified_loop/egress.rs`). One worker serves all 50 sites, so all of them wait for the replacement.
+### The queue of the port decides if the video is complete
 
-**Also seen:** while the interface is missing, a Forward worker logs a warning for each packet, about 750 lines per second here.
+A normal frame is 22 packets, thus 1,100 copies at the same moment. A key frame is 5,350 copies. MCR sends them faster than a gigabit port can, so they wait in the queue that Linux keeps for the port.
 
-The tests `test_forward_output_recreate_recovers` and `test_encap_output_recreate_recovers` have one output, and they expect this restart.
+| Queue of a 1 Gbit/s port | Result, in 10 runs each |
+| --- | --- |
+| `fq_codel`, the default with systemd | Nothing lost. A key frame is complete after about 65 ms to 90 ms. |
+| `pfifo` with 1,000 packets, about the default of Linux without systemd | **Frames were incomplete and speech was lost in 10 of 10 runs**, also without a key frame |
+
+A real port has a queue in its hardware too, and can have several queues. This was not measured.
+
+With `fq_codel`, speech goes in front of the video for most sites. On a quiet computer, 2 to 6 of the 50 sites had speech that was 40 ms late or more after a key frame. A probable cause is that `fq_codel` puts some speech in the same internal queue as video.
+
+In Forward mode, `egress_full` counts the copies that this queue drops. In Republish mode the kernel does not report them to MCR, so MCR counts them as sent. The drops are visible with `tc -s qdisc show`.
+
+### Run it
 
 ```bash
 cargo build --release --bins
-sudo python3 tests/performance/one_to_many/measure.py target/release
+sudo python3 tests/performance/one_to_many/measure.py target/release fault 3
+sudo python3 tests/performance/one_to_many/measure.py target/release steps 1
 ```
 
 ## Not in the scenario
