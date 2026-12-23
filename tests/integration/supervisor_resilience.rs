@@ -982,6 +982,22 @@ async fn test_ingress_recreate_with_readd_recovers() -> Result<()> {
     rig.expect_one_respawn(got, pid0).await
 }
 
+/// (A, interface away for longer) The input returns 5 s after it was deleted.
+/// By then the supervisor has tried several times to start a worker, and its
+/// next try is 2.7 s away. The return of the interface starts the worker, so
+/// packets flow again within 1 s.
+#[tokio::test]
+async fn test_ingress_away_for_5_s_recovers_when_it_returns() -> Result<()> {
+    require_root!();
+    let (rig, pid0) = Rig::start(false).await?;
+    ip(&["link", "del", "src"])?;
+    sleep(Duration::from_secs(5)).await;
+    rb_veth("src", MAC_SRC, "in0", MAC_IN0)?;
+    sleep(Duration::from_secs(1)).await;
+    let got = trial("src", "sink", Flow::Unicast, 2_000)?;
+    rig.expect_one_respawn(got, pid0).await
+}
+
 /// (C, Forward) Delete and re-create a Forward output. The worker's
 /// AF_PACKET send socket is bound to the old ifindex; the worker must open a
 /// new one on the new device, and must not restart for it.

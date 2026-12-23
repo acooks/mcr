@@ -136,8 +136,13 @@ pub(super) struct WorkerManager {
     /// Tracks workers currently being restarted (interface, core_id) -> backoff_ms
     pub(super) restarting: HashMap<(String, u32), u64>,
 
-    /// Tracks failed initial spawns pending retry (interface, core_id) -> backoff_ms
-    pub(super) pending_spawns: HashMap<(String, u32), u64>,
+    /// Failed spawns pending retry: (interface, core_id) -> (backoff_ms,
+    /// whether the interface was absent)
+    pub(super) pending_spawns: HashMap<(String, u32), (u64, bool)>,
+
+    /// Marked at each netlink link event: wakes the restarts that wait for
+    /// an absent interface (see [`wait_before_restart`]).
+    pub(super) link_events: tokio::sync::watch::Sender<()>,
 
     /// The decap listeners, one for each (interface, port) that a Decap
     /// rule names. The supervisor binds each and sends a copy to each
@@ -159,6 +164,42 @@ pub(super) struct ExitedWorkerInfo {
     pub(super) core_id: u32,
     pub(super) graceful: bool,
     pub(super) backoff_ms: u64,
+    /// The interface did not exist when the last spawn failed
+    pub(super) absent: bool,
+}
+
+/// Wait before a restart: for the backoff of `info`, but if its interface is
+/// absent, only until the interface exists. The interface is looked up by the
+/// name in the rule at each link event, not compared with the event's name,
+/// because that name can be an altname. Returns whether the interface came.
+///
+/// A worker that fails on an interface that exists waits for its whole
+/// backoff, whatever happens to other links.
+pub(super) async fn wait_before_restart(
+    info: &ExitedWorkerInfo,
+    mut link_events: tokio::sync::watch::Receiver<()>,
+) -> bool {
+    let present = || socket_helpers::get_interface_index(&info.interface).is_ok();
+    link_events.mark_unchanged(); // before the look: no event is missed
+    if info.graceful {
+        return false;
+    }
+    let backoff = tokio::time::sleep(Duration::from_millis(info.backoff_ms));
+    if present() {
+        if !info.absent {
+            backoff.await;
+        }
+        return info.absent;
+    }
+    tokio::pin!(backoff);
+    loop {
+        tokio::select! {
+            () = &mut backoff => return false,
+            Ok(()) = link_events.changed() => if present() {
+                return true;
+            }
+        }
+    }
 }
 
 /// Spawn a data plane worker process for the given interface and core.
@@ -376,6 +417,7 @@ impl WorkerManager {
             worker_stats: Arc::new(Mutex::new(HashMap::new())),
             restarting: HashMap::new(),
             pending_spawns: HashMap::new(),
+            link_events: tokio::sync::watch::channel(()).0,
             decap_listeners: HashMap::new(),
         }
     }
@@ -778,6 +820,7 @@ impl WorkerManager {
                 core_id,
                 graceful,
                 backoff_ms,
+                absent: false,
             });
         }
 
@@ -798,7 +841,9 @@ impl WorkerManager {
         *backoff = (*backoff * 2).min(MAX_BACKOFF_MS);
 
         // Track as pending spawn and in restarting (for ListWorkers visibility)
-        self.pending_spawns.insert(key.clone(), current_backoff);
+        let absent = socket_helpers::get_interface_index(interface).is_err();
+        self.pending_spawns
+            .insert(key.clone(), (current_backoff, absent));
         self.restarting.insert(key, current_backoff);
 
         current_backoff
@@ -808,12 +853,15 @@ impl WorkerManager {
     pub(super) fn drain_pending_spawns(&mut self) -> Vec<ExitedWorkerInfo> {
         self.pending_spawns
             .drain()
-            .map(|((interface, core_id), backoff_ms)| ExitedWorkerInfo {
-                interface,
-                core_id,
-                graceful: false, // always apply backoff
-                backoff_ms,
-            })
+            .map(
+                |((interface, core_id), (backoff_ms, absent))| ExitedWorkerInfo {
+                    interface,
+                    core_id,
+                    graceful: false, // always apply backoff
+                    backoff_ms,
+                    absent,
+                },
+            )
             .collect()
     }
 
@@ -835,7 +883,7 @@ impl WorkerManager {
         keys_to_remove
             .into_iter()
             .filter_map(|key| {
-                let backoff_ms = self.pending_spawns.remove(&key)?;
+                let (backoff_ms, absent) = self.pending_spawns.remove(&key)?;
                 // Also remove from restarting since we're handling it now
                 self.restarting.remove(&key);
                 Some(ExitedWorkerInfo {
@@ -843,6 +891,7 @@ impl WorkerManager {
                     core_id: key.1,
                     graceful: true, // Skip backoff - interface just came up
                     backoff_ms,
+                    absent,
                 })
             })
             .collect()
@@ -1318,6 +1367,37 @@ mod tests {
         let rules = [decap_rule("x", "mcr-no-such0", 27324)];
         assert!(mgr.decap_listeners_for("mcr-no-such0", &rules).is_empty());
         assert!(mgr.decap_listeners.is_empty());
+    }
+
+    /// How long `wait_before_restart` waits, in ms, and what it returns. The
+    /// backoff is 1 s, and a link event comes after 100 ms.
+    async fn waited(interface: &str, absent: bool) -> (u128, bool) {
+        let info = ExitedWorkerInfo {
+            interface: interface.to_string(),
+            core_id: 0,
+            graceful: false,
+            backoff_ms: 1000,
+            absent,
+        };
+        let events = tokio::sync::watch::channel(()).0;
+        let start = std::time::Instant::now();
+        let (came, ()) = tokio::join!(wait_before_restart(&info, events.subscribe()), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            events.send_replace(());
+        });
+        (start.elapsed().as_millis(), came)
+    }
+
+    /// The backoff is cut short only by the interface of the worker, and
+    /// only if the interface was absent.
+    #[tokio::test]
+    async fn only_the_return_of_its_interface_ends_a_backoff() {
+        let (ms, came) = waited("lo", true).await;
+        assert!(came && ms < 500, "it is back already: {ms} ms");
+        let (ms, came) = waited("lo", false).await;
+        assert!(!came && ms >= 1000, "it was never absent: {ms} ms");
+        let (ms, came) = waited("mcr-nosuch0", true).await;
+        assert!(!came && ms >= 1000, "another link changed: {ms} ms");
     }
 
     #[test]

@@ -2656,8 +2656,13 @@ pub async fn run(
                     let coordinator = Arc::clone(&protocol_coordinator);
                     tokio::spawn(async move {
                         // Slow phase: backoff sleep + subprocess spawn
-                        if !info.graceful {
-                            tokio::time::sleep(Duration::from_millis(info.backoff_ms)).await;
+                        let link_events = wm.lock().unwrap().link_events.subscribe();
+                        if worker_manager::wait_before_restart(&info, link_events).await {
+                            // The failures were those of an absent interface.
+                            wm.lock()
+                                .unwrap()
+                                .backoff_counters
+                                .remove(&(info.interface.clone(), info.core_id));
                         }
 
                         match worker_manager::spawn_worker(
@@ -2711,6 +2716,8 @@ pub async fn run(
             // Interface up/down event from netlink
             // When an interface appears, immediately retry any pending spawns for it
             // instead of waiting for the next health check tick + backoff delay.
+            // Those that the tick already took wait in `wait_before_restart`,
+            // which `link_events` wakes.
             Some(event) = netlink_rx.recv() => {
                 match event {
                 event @ (netlink_monitor::InterfaceEvent::Up(_)
@@ -2722,6 +2729,7 @@ pub async fn run(
                     // are retried.
                     let (interface, pending_for_interface) = {
                         let mut mgr = worker_manager.lock().unwrap();
+                        mgr.link_events.send_replace(());
                         match event {
                             netlink_monitor::InterfaceEvent::Up(interface) => {
                                 let pending = mgr.drain_pending_spawns_for_interface(&interface);
