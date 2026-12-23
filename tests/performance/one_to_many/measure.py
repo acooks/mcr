@@ -3,7 +3,9 @@
 
 usage (root): measure.py <directory of mcrd and mcrctl> fault [runs] [mode...]
               measure.py <directory of mcrd and mcrctl> steps [runs] [mode...]
+              measure.py <directory of mcrd and mcrctl> queues [runs] [mode...]
 fault: step 3, one site fails. steps: the other steps, with three kinds of port.
+queues: normal traffic only, with more kinds of queue at a 1 Gbit/s port.
 The modes are republish and forward; the default is both.
 Uses a network namespace of its own. Has no pass mark.
 """
@@ -30,6 +32,7 @@ HEAD = struct.Struct('!II')  # stream, sequence number
 EVENTS, END = {
     'fault': ([(0, 'nothing'), (3, 'link down'), (5, 'link up'), (8, 'interface deleted'), (10, 'interface made again')], 14),
     'steps': ([(0, 'normal'), (6, 'site added'), (8, 'site removed'), (10, 'worker killed')], 14),
+    'queues': ([(0, 'normal')], 10),
 }[PART]
 # The queue of the port to the sites. The link of a veth has no speed limit.
 SHAPE = ['htb', 'rate', '1gbit', 'overhead', '24', 'burst', '32k', 'cburst', '32k', 'quantum', '1514']
@@ -38,6 +41,19 @@ PORTS = {
     '1 Gbit/s, fq_codel': ['fq_codel'],
     '1 Gbit/s, pfifo 1000': ['pfifo', 'limit', '1000'],
 }
+QUEUES = {
+    'no limit': None,
+    'pfifo, 1000': ['pfifo', 'limit', '1000'],
+    'pfifo, 10000': ['pfifo', 'limit', '10000'],
+    'pfifo_fast, 1000': ['pfifo_fast'],
+    'pfifo_fast, 10000': ['pfifo_fast'],
+    'fq_codel, 1000': ['fq_codel', 'limit', '1000'],
+    'fq_codel, 10240 (default)': ['fq_codel'],
+    'fq (default)': ['fq'],
+    'cake (default)': ['cake'],
+}
+if PART == 'queues':
+    PORTS = QUEUES
 NS = f'mcrsites{os.getpid()}'
 
 
@@ -117,13 +133,16 @@ def play(egress, port):
                 run('ip', 'link', 'set', dev, 'up')
             run('ip', 'addr', 'add', '10.0.0.1/24', 'dev', 'gen')
             if PORTS[port]:
+                # pfifo_fast takes its limit from the device.
+                run('ip', 'link', 'set', 'trunk', 'txqueuelen', '10000' if '10000' in port else '1000')
                 run('tc', 'qdisc', 'add', 'dev', 'trunk', 'root', 'handle', '1:', 'htb', 'default', '1')
                 run('tc', 'class', 'add', 'dev', 'trunk', 'parent', '1:', 'classid', '1:1', *SHAPE)
                 run('tc', 'qdisc', 'add', 'dev', 'trunk', 'parent', '1:1', *PORTS[port])
             for n in range(1, SITES + 2):  # the last one gets the feed in 'site added' only
                 make_site(n)
             log = open(f'{tmp}/log', 'w+')
-            spawn(f'{BIN}/mcrd', 'supervisor', '--control-socket-path', f'{tmp}/s', stdout=log, stderr=log)
+            first = ['chrt', '--fifo', '10'] if PART == 'queues' else []
+            spawn(*first, f'{BIN}/mcrd', 'supervisor', '--control-socket-path', f'{tmp}/s', stdout=log, stderr=log)
             while not os.path.exists(f'{tmp}/s'):
                 time.sleep(0.05)
 
@@ -151,6 +170,9 @@ def play(egress, port):
             wall = time.time_ns() - time.monotonic_ns()
             pid = os.fork()
             if pid == 0:
+                if PART == 'queues':
+                    # Other work on the computer must not delay the traffic.
+                    os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(10))
                 os.setns(os.open(f'/run/netns/{NS}', os.O_RDONLY))
                 generate(start)
                 os._exit(0)
@@ -184,6 +206,9 @@ def play(egress, port):
                 missed = int(re.search(r'(\d+) packets? dropped by kernel', tap.communicate(timeout=20)[1])[1])
                 if missed:
                     raise RuntimeError(f'tcpdump on {dev} missed {missed} packets')
+            if PART == 'queues':
+                return report_queue(egress, port, read_pcap(f'{tmp}/gen', False), read_pcap(f'{tmp}/far', True), start + wall,
+                                    run('tc', '-s', 'qdisc', 'show', 'dev', 'trunk'))
             log.seek(0)
             if os.environ.get('LOG'):
                 open(os.environ['LOG'], 'w').write(log.read())
@@ -277,6 +302,59 @@ def report_steps(name, sent, got, did, _):
     print(f'  the added site got its first packet after {(min(new) - did[1]) / 1e6:.0f} ms, '
           f'and {len(last)} packets after its removal began', file=sys.stderr, flush=True)
 
+
+def report_queue(egress, port, sent, got, start, stats):
+    """Returns whether the generator was on time. If not, the run says nothing."""
+    plan = sorted(t for t, i, _ in schedule() if i == 1)
+    at = {(s, q): t for t, _, s, q in sent}
+    if max(at[1, q] - start - t * 1e9 for q, t in enumerate(plan)) > 5e6:
+        return False
+    arrived = {(site, s, q): t for t, site, s, q in got}
+    frame, starts = {}, {}
+    for t, _, s, q in sorted(sent):
+        if s == 0:
+            f = round((t - start) / 1e9 * 30 - 0.05)
+            frame[q] = f
+            starts.setdefault(f, t)
+    late, lost, whole, bad = [], 0, {True: [], False: []}, {True: 0, False: 0}
+    for n in range(1, SITES + 1):
+        for (s, q), t in at.items():
+            if s == 1:
+                if (n, 1, q) in arrived:
+                    late.append((arrived[n, 1, q] - t) / 1e6)
+                else:
+                    lost += 1
+        end = dict.fromkeys(starts, 0)
+        for q, f in frame.items():
+            end[f] = max(end[f], arrived.get((n, 0, q), 1 << 63))
+        for f, t in end.items():
+            key = f % 60 == 30
+            if t == 1 << 63:
+                bad[key] += 1
+            else:
+                whole[key].append((t - starts[f]) / 1e6)
+    late.sort()
+    share = lambda x, n: f'{100 * x / n:.1f}%' if x else '0'
+    mid = lambda xs: f'{sorted(xs)[len(xs) // 2]:.0f} ms' if xs else '-'
+    drops = [int(x) for x in re.findall(r'dropped (\d+)', stats)]
+    print(f'| {egress} | {port} | {share(bad[False], bad[False] + len(whole[False]))} | {share(bad[True], bad[True] + len(whole[True]))} | '
+          f'{share(lost, lost + len(late))} | {late[len(late) // 2]:.1f} ms | {late[int(len(late) * .99)]:.1f} ms | {late[-1]:.1f} ms | '
+          f'{mid(whole[True])} | {len(at) * SITES - len(got)} | {max(drops, default=0)} |', flush=True)
+    return True
+
+
+if PART == 'queues':
+    print('| Mode | Queue | Normal frames incomplete | Key frames incomplete | Speech lost | Speech delay, median | 99% | Worst | '
+          'Key frame complete after, median | Copies lost | Drops counted by the queue |')
+    print('| --- ' * 11 + '|')
+    for _ in range(RUNS):
+        for mode in MODES:
+            for kind in PORTS:
+                for attempt in range(5):
+                    if play(mode, kind):
+                        break
+                    print(f'  {mode}, {kind}: the generator was late, again', file=sys.stderr, flush=True)
+    sys.exit()
 
 if PART == 'steps':
     print('| Mode | Port | Step | Incomplete frames at the worst site | Frame complete after, worst | Lost speech packets at the worst site | '
