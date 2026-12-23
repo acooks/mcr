@@ -70,7 +70,7 @@ The size of this queue decides if copies are lost. The type of queue decides how
 
 | Queue at 1 Gbit/s | Key frames incomplete at a site | Speech lost | Speech delay, 99% |
 | --- | --- | --- | --- |
-| `pfifo`, 1,000 packets | All | 0.6% to 1.2% | 12 ms to 15 ms |
+| `pfifo`, 1,000 packets | All | 0.6% to 0.9% | 12 ms to 15 ms |
 | `pfifo_fast`, 1,000 packets | All | Republish: none. Forward: 0.9% to 5.8% | Republish: 5 ms to 6 ms. Forward: 12 ms to 13 ms |
 | `fq_codel`, 1,000 packets | All | 0.1% or less | 5 ms to 12 ms |
 | `pfifo`, 10,000 packets | None | None | 42 ms |
