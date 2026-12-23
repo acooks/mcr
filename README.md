@@ -34,7 +34,7 @@ The worker reads the packets there, without a system call or a copy.
 The worker sends each copy with a non-blocking `send` or `sendmsg` call.
 If an egress socket cannot take a copy, the worker drops the copy and counts the drop.
 
-If an interface has more than one worker, the kernel divides its packets between the workers with `PACKET_FANOUT_CPU`.
+If an interface has more than one worker, the kernel divides its packets between the workers with `PACKET_FANOUT`.
 See [Architecture](./developer_docs/ARCHITECTURE.md) for the details. Measured figures and the method are in [Performance](./developer_docs/PERFORMANCE.md).
 
 ## Quick Start

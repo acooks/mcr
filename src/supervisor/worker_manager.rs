@@ -1715,4 +1715,60 @@ mod tests {
         .join()
         .unwrap();
     }
+
+    /// A worker can join only the fragments that it receives. Thus all
+    /// fragments from one source to one destination go to one socket of the
+    /// group, also when they arrive on two CPUs. Whole packets go by CPU.
+    #[test]
+    #[ignore]
+    fn fragments_go_to_one_worker_whole_packets_go_by_cpu() {
+        std::thread::spawn(|| {
+            use std::io::Write;
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "ip link add fo0 type veth peer name fo1 && ip link set fo0 up && ip link set fo1 up",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let mut mgr = create_test_manager();
+            mgr.get_or_create_interface("fo0", false);
+            let sockets = [(); 2].map(|()| mgr.open_capture_socket("fo0").unwrap());
+            let (sender, _, _) =
+                socket_helpers::create_af_packet_socket("fo1", None, &create_test_logger())
+                    .unwrap();
+            let mut sender = std::fs::File::from(sender);
+            let mut share = |flags_offset: [[u8; 2]; 2], source: u8| {
+                let mut two_cpus = true;
+                for n in 0..32u8 {
+                    let cpu = n % 2;
+                    two_cpus &= run_on(usize::from(cpu));
+                    let mut f = numbered_frame(n);
+                    f[20..22].copy_from_slice(&flags_offset[usize::from(cpu)]);
+                    f[29] = source;
+                    sender.write_all(&f).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let got = [&sockets[0], &sockets[1]].map(|s| received(&s.fd).len());
+                assert_eq!(got[0] + got[1], 32, "each frame once: {got:?}");
+                (got, two_cpus)
+            };
+
+            const FIRST: [u8; 2] = [0x20, 0];
+            const LAST: [u8; 2] = [0, 1];
+            let (whole, two_cpus) = share([[0, 0], [0x40, 0]], 1); // the second with DF
+            if two_cpus {
+                assert_eq!(whole, [16, 16], "whole packets go by CPU");
+            }
+            let (a, _) = share([FIRST, LAST], 1);
+            let (b, _) = share([FIRST, LAST], 2);
+            assert!(a.contains(&32), "one socket: {a:?}");
+            assert!(b.contains(&32), "one socket: {b:?}");
+            assert_ne!(a, b, "another source goes to the other socket");
+        })
+        .join()
+        .unwrap();
+    }
 }

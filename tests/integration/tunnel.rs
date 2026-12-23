@@ -92,6 +92,30 @@ fn rule(input: (&str, Ipv4Addr, u16), output: (&str, Ipv4Addr, u16)) -> Forwardi
 #[tokio::test]
 async fn every_packet_of_a_feed_crosses_a_tunnel() -> Result<()> {
     require_root!();
+    feed_crosses_a_tunnel(PAYLOAD, 1).await
+}
+
+/// Packets that are too large for the tunnel arrive whole. The kernel at the
+/// near end splits each one, and the `mcrd` at the far end joins the parts.
+#[tokio::test]
+async fn packets_too_large_for_the_tunnel_arrive_whole() -> Result<()> {
+    require_root!();
+    feed_crosses_a_tunnel(PAYLOAD + 8, 1).await
+}
+
+/// As above, with four workers on the tunnel at the far end, which share the
+/// packets. WireGuard rarely delivers the parts of one packet on two CPUs at
+/// this rate; `fragments_go_to_one_worker_whole_packets_go_by_cpu` in
+/// `worker_manager.rs` makes that occur.
+#[tokio::test]
+async fn split_packets_arrive_whole_with_several_workers() -> Result<()> {
+    require_root!();
+    feed_crosses_a_tunnel(PAYLOAD + 8, 4).await
+}
+
+/// Relay packets with `size` bytes of payload through a tunnel to an `mcrd`
+/// with `workers` workers on it. Fail if one is lost or changed.
+async fn feed_crosses_a_tunnel(size: usize, workers: u32) -> Result<()> {
     const PACKETS: u32 = 1_000;
 
     let keys = [sh("wg genkey", "")?, sh("wg genkey", "")?];
@@ -125,9 +149,16 @@ async fn every_packet_of_a_feed_crosses_a_tunnel() -> Result<()> {
     setns(&far_ns, CloneFlags::CLONE_NEWNET)?;
     sh("ip addr add 192.0.2.2/24 dev wan && ip link set wan up", "")?;
     tunnel(2, &keys[1], &public[0])?;
-    let far_mcr = McrInstance::builder().num_workers(1).start_async().await?;
-    ControlClient::new(far_mcr.control_socket())
-        .add_rule(rule(("wg0", FAR_END, 6000), ("lan", GROUP, 5000)))
+    // In the configuration file: a rule that is added later gets one worker.
+    let _far_mcr = McrInstance::builder()
+        .num_workers(workers)
+        .config_content(&format!(
+            r#"{{ rules: [{{
+                input: {{ interface: "wg0", group: "{FAR_END}", port: 6000 }},
+                outputs: [{{ interface: "lan", group: "{GROUP}", port: 5000 }}],
+            }}] }}"#
+        ))
+        .start_async()
         .await?;
     sh("ping -c 1 -W 5 10.100.0.1", "").context("the tunnel does not work")?;
     let capture = Capture::open("lanrx")?;
@@ -137,7 +168,7 @@ async fn every_packet_of_a_feed_crosses_a_tunnel() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let sender = std::thread::spawn(move || -> Result<()> {
         for seq in 0..PACKETS {
-            let mut payload = [0x5a; PAYLOAD];
+            let mut payload = vec![0x5a; size];
             payload[..4].copy_from_slice(&seq.to_be_bytes());
             socket.send_to(&payload, (GROUP, 5000))?;
             std::thread::sleep(Duration::from_millis(3));
@@ -150,7 +181,7 @@ async fn every_packet_of_a_feed_crosses_a_tunnel() -> Result<()> {
             continue;
         }
         let payload = &ipv4_payload(&dgram)[8..];
-        assert_eq!(payload.len(), PAYLOAD);
+        assert_eq!(payload.len(), size);
         assert!(payload[4..].iter().all(|&b| b == 0x5a), "payload changed");
         arrived.insert(u32::from_be_bytes(payload[..4].try_into()?));
     }

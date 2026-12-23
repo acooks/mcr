@@ -10,7 +10,8 @@
 //! - every multicast destination, so traffic for a group without a rule is
 //!   still counted (`rules_not_matched`, `fragments_dropped`);
 //! - a unicast destination only if a rule with outputs names it, or, for a
-//!   rule with input group 0.0.0.0, its protocol (and UDP port).
+//!   rule with input group 0.0.0.0, its protocol (and UDP port). A fragment
+//!   after the first holds no port, so with such a UDP rule every one passes.
 //!
 //! Offsets are taken from the network header (`SKF_NET_OFF`), so the same
 //! program serves Ethernet and layerless (`ARPHRD_NONE`) interfaces.
@@ -26,26 +27,32 @@ const BPF_LDX: u16 = 0x01;
 const BPF_ALU: u16 = 0x04;
 const BPF_JMP: u16 = 0x05;
 const BPF_RET: u16 = 0x06;
+const BPF_MISC: u16 = 0x07;
 const BPF_W: u16 = 0x00;
 const BPF_H: u16 = 0x08;
 const BPF_B: u16 = 0x10;
 const BPF_ABS: u16 = 0x20;
 const BPF_IND: u16 = 0x40;
 const BPF_MSH: u16 = 0xa0;
+const BPF_ADD: u16 = 0x00;
 const BPF_AND: u16 = 0x50;
 const BPF_JEQ: u16 = 0x10;
 const BPF_K: u16 = 0x00;
+const BPF_X: u16 = 0x08;
+const BPF_A: u16 = 0x10;
+const BPF_TAX: u16 = 0x00;
 
 const SKF_AD_OFF: u32 = 0xFFFF_F000; // -0x1000
 const SKF_AD_PROTOCOL: u32 = 0;
 const SKF_AD_PKTTYPE: u32 = 4;
+const SKF_AD_CPU: u32 = 36;
 const SKF_NET_OFF: u32 = 0xFFF0_0000; // -0x100000
 
 const PACKET_OUTGOING: u32 = 4;
 const ETH_P_IP: u32 = 0x0800;
 const ACCEPT: u32 = 0xFFFF;
 const MAX_INSNS: usize = 4096; // BPF_MAXINSNS
-const MAX_UDP_PORTS: usize = 126; // the skip over the port block is a u8 jump
+const MAX_UDP_PORTS: usize = 124; // the skip over the port block is a u8 jump
 
 fn stmt(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
@@ -134,9 +141,19 @@ pub fn program<'a>(rules: impl Iterator<Item = &'a ForwardingRule>) -> Vec<libc:
         prog.push(libc::sock_filter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
-            jf: (2 + 2 * udp_ports.len()) as u8,
+            jf: (6 + 2 * udp_ports.len()) as u8,
             k: 17,
         });
+        // A fragment offset that is not 0: accept.
+        prog.push(stmt(BPF_LD | BPF_H | BPF_ABS, SKF_NET_OFF + 6));
+        prog.push(stmt(BPF_ALU | BPF_AND | BPF_K, 0x1fff));
+        prog.push(libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: 0,
+        });
+        prog.push(stmt(BPF_RET | BPF_K, ACCEPT));
         prog.push(stmt(BPF_LDX | BPF_B | BPF_MSH, SKF_NET_OFF));
         prog.push(stmt(BPF_LD | BPF_H | BPF_IND, SKF_NET_OFF + 2));
         for port in &udp_ports {
@@ -189,8 +206,47 @@ pub fn igmp_recv_program(source_detection: bool) -> Vec<libc::sock_filter> {
     ]
 }
 
+/// Selects the worker of a frame, for a `PACKET_FANOUT_CBPF` group: the
+/// kernel gives the frame to the socket whose place in the group is the
+/// result modulo the number of sockets. A whole packet goes by CPU, as with
+/// `PACKET_FANOUT_CPU`. The fragments of a datagram can arrive on different
+/// CPUs (WireGuard does this) but only one worker can join them, so they go
+/// by source and destination address.
+pub fn fanout_program() -> Vec<libc::sock_filter> {
+    vec![
+        // MF or a fragment offset. In a frame that is not IPv4, any value:
+        // the tap filter of the worker that gets it drops it.
+        stmt(BPF_LD | BPF_H | BPF_ABS, SKF_NET_OFF + 6),
+        stmt(BPF_ALU | BPF_AND | BPF_K, 0x3fff),
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 2,
+            k: 0,
+        },
+        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_CPU),
+        stmt(BPF_RET | BPF_A, 0),
+        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF + 12),
+        stmt(BPF_MISC | BPF_TAX, 0),
+        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF + 16),
+        stmt(BPF_ALU | BPF_ADD | BPF_X, 0),
+        stmt(BPF_RET | BPF_A, 0),
+    ]
+}
+
 /// Attach (or replace) the filter on an AF_PACKET socket.
 pub fn attach(fd: RawFd, prog: &[libc::sock_filter]) -> Result<()> {
+    set_program(fd, libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, prog)
+        .map_err(|e| anyhow::anyhow!("SO_ATTACH_FILTER failed: {e}"))
+}
+
+/// Pass `prog` to the kernel as the value of a socket option.
+pub(crate) fn set_program(
+    fd: RawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+    prog: &[libc::sock_filter],
+) -> std::io::Result<()> {
     let fprog = libc::sock_fprog {
         len: prog.len() as u16,
         filter: prog.as_ptr() as *mut libc::sock_filter,
@@ -200,17 +256,14 @@ pub fn attach(fd: RawFd, prog: &[libc::sock_filter]) -> Result<()> {
     let r = unsafe {
         libc::setsockopt(
             fd,
-            libc::SOL_SOCKET,
-            libc::SO_ATTACH_FILTER,
+            level,
+            option,
             &fprog as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
         )
     };
     if r < 0 {
-        return Err(anyhow::anyhow!(
-            "SO_ATTACH_FILTER failed: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -261,6 +314,10 @@ mod tests {
                     a = frame.protocol
                 }
                 c if c == BPF_LD | BPF_W | BPF_ABS => match load(i.k, 4) {
+                    Some(v) => a = v,
+                    None => return 0,
+                },
+                c if c == BPF_LD | BPF_H | BPF_ABS => match load(i.k, 2) {
                     Some(v) => a = v,
                     None => return 0,
                 },
@@ -383,6 +440,25 @@ mod tests {
             0,
             "a rule with no outputs"
         );
+    }
+
+    /// A UDP rule for any destination names a port, which only the first
+    /// fragment of a datagram holds. The others pass by their offset, and
+    /// only if they are UDP.
+    #[test]
+    fn test_any_destination_port_passes_later_fragments() {
+        let prog = program([rule([0, 0, 0, 0], 17, 4789)].iter());
+        let fragment = |protocol, flags_offset: u16, port| {
+            let mut frame = ipv4(protocol, [10, 9, 9, 9], port);
+            frame.ip[6..8].copy_from_slice(&flags_offset.to_be_bytes());
+            run(&prog, &frame)
+        };
+        assert_eq!(fragment(17, 0x2000, 4789), ACCEPT, "first");
+        assert_eq!(fragment(17, 0x2000, 1), 0, "first, another port");
+        assert_eq!(fragment(17, 0x2001, 1), ACCEPT, "middle");
+        assert_eq!(fragment(17, 0x0001, 1), ACCEPT, "last");
+        assert_eq!(fragment(17, 0x4000, 1), 0, "whole, with DF");
+        assert_eq!(fragment(6, 0x0001, 1), 0, "TCP");
     }
 
     /// The kernel's verifier accepts each shape of program: no rules, every

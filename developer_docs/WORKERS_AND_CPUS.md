@@ -43,8 +43,9 @@ To keep the number of workers low on a host with many interfaces, give each inte
 - **Each interface has a group:** Every capture socket joins a fanout group, also when the interface has only one worker. The workers of one interface share one group. Different interfaces, and different supervisors, have different groups.
 - **Group ID:** The kernel selects the ID. The first socket of an interface joins with `PACKET_FANOUT_FLAG_UNIQUEID`. The kernel then makes a group with an ID that no other group in the network namespace has. The supervisor reads the ID with `getsockopt(PACKET_FANOUT)`, and the next sockets of the interface join with that ID (`WorkerManager::open_capture_socket` in `src/supervisor/worker_manager.rs`). The ID can be any 16-bit value, 0 included.
 - **Group lifetime:** The kernel keeps a group while one of its sockets is open. The supervisor keeps its copy of each capture socket until it reaps the worker. Thus the group of an interface stays open while the supervisor knows of one of its workers, and a restarted worker joins it. When the supervisor has reaped all the workers of an interface, the group is closed, and the next worker makes a new group with a new ID. The supervisor opens the sockets of an interface one at a time, so two workers that start together cannot make two groups.
-- **Mode:** `PACKET_FANOUT_CPU` with `PACKET_FANOUT_FLAG_IGNORE_OUTGOING`. MCR does not set `PACKET_FANOUT_FLAG_ROLLOVER`. Thus a worker with a full ring drops frames, also when the other workers of the interface are idle. The worker counts these frames in `capture_dropped`.
+- **Mode:** `PACKET_FANOUT_CBPF` with `PACKET_FANOUT_FLAG_IGNORE_OUTGOING`. The program is `fanout_program` in `src/worker/tap_filter.rs`. For a whole packet it returns the CPU, as `PACKET_FANOUT_CPU` does. MCR does not set `PACKET_FANOUT_FLAG_ROLLOVER`. Thus a worker with a full ring drops frames, also when the other workers of the interface are idle. The worker counts these frames in `capture_dropped`.
 - **Selection:** The kernel gives frames from CPU c to member c mod n, for n members numbered in the order that they joined. If the receiving CPUs do not give all values from 0 to n−1, some workers get no frames. For example, with 4 workers and frames on CPUs 0 and 1 only, two workers stay idle.
+- **Fragments:** The sum of the source and destination address selects the member, not the CPU. The fragments of one datagram can arrive on two CPUs (WireGuard does this at times), but one worker must get them all. As a result, the fragmented and the whole packets of one feed can go to different workers and leave in a different order. One worker for the interface prevents this.
 - **Worker exit:** When the supervisor reaps a worker that exited, the kernel removes its socket from the group. The other workers of the interface then receive all frames until the replacement joins. The supervisor reaps a worker when `SIGCHLD` reports its exit. Until then the socket stays in the group, and the frames that the kernel gives it are lost.
 
 ## Path of a Frame
@@ -54,7 +55,7 @@ flowchart TD
     NIC["NIC: RSS hash selects an RX queue"] --> IRQ["Interrupt of the queue on CPU A"]
     IRQ -- "RPS off" --> CPU["Kernel processes the frame on CPU c"]
     IRQ -- "RPS on: RPS hash selects CPU c" --> CPU
-    CPU --> F["Fanout group: member c mod n"]
+    CPU --> F["Fanout group: member c mod n<br/>(a fragment: by its addresses)"]
     F --> W["Receive ring of that worker"]
 ```
 

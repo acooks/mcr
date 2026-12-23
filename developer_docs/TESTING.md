@@ -63,7 +63,7 @@ unshare --map-auto --map-root-user "$TEST_BINARY" --ignored worker_drops_privile
 cargo test --test proptests
 ```
 
-The `proptest` crate makes many random inputs for the packet parser, the MSDP SA parser and ESP reassembly. More property tests, for the IGMP and PIM parsers, are in the unit tests. `PROPTEST_CASES` sets the number of inputs. The nightly job `parser-properties` uses 100000. The CI `test` job runs the tests of this section with 256 inputs. No recipe runs them.
+The `proptest` crate makes many random inputs for the packet parser, the MSDP SA parser and reassembly. More property tests, for the IGMP and PIM parsers, are in the unit tests. `PROPTEST_CASES` sets the number of inputs. The nightly job `parser-properties` uses 100000. The CI `test` job runs the tests of this section with 256 inputs. No recipe runs them.
 
 ## 5. Integration tests
 

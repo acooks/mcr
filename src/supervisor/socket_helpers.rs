@@ -16,8 +16,9 @@ use crate::logging::{Facility, Logger};
 
 // AF_PACKET fanout / auxdata socket constants. bionic's libc omits these, so
 // define them from the stable linux/if_packet.h UAPI values (identical on glibc).
-const PACKET_FANOUT_CPU: u32 = 2;
+const PACKET_FANOUT_CBPF: u32 = 6;
 const PACKET_FANOUT: libc::c_int = 18;
+const PACKET_FANOUT_DATA: libc::c_int = 22;
 const PACKET_FANOUT_FLAG_UNIQUEID: u32 = 0x2000;
 const PACKET_FANOUT_FLAG_IGNORE_OUTGOING: u32 = 0x4000;
 const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
@@ -264,7 +265,7 @@ pub(crate) fn create_af_packet_socket(
     // a group while one of its sockets is open, and matches the ID against
     // every group in the network namespace. Thus the first socket lets the
     // kernel select a free ID, and the others join with that ID.
-    let mode = PACKET_FANOUT_CPU | PACKET_FANOUT_FLAG_IGNORE_OUTGOING;
+    let mode = PACKET_FANOUT_CBPF | PACKET_FANOUT_FLAG_IGNORE_OUTGOING;
     let fanout_arg: u32 = match fanout_group_id {
         None => (mode | PACKET_FANOUT_FLAG_UNIQUEID) << 16,
         Some(id) => (id as u32) | (mode << 16),
@@ -288,11 +289,22 @@ pub(crate) fn create_af_packet_socket(
             ));
         }
     }
+    // The program that selects the socket belongs to the group. Until it is
+    // set, the kernel gives every frame to the first socket.
+    if fanout_group_id.is_none() {
+        crate::worker::tap_filter::set_program(
+            recv_socket.as_raw_fd(),
+            libc::SOL_PACKET,
+            PACKET_FANOUT_DATA,
+            &crate::worker::tap_filter::fanout_program(),
+        )
+        .with_context(|| format!("PACKET_FANOUT_DATA failed for {interface_name}"))?;
+    }
     let group_id = fanout_group_of(recv_socket.as_raw_fd())?;
     logger.debug(
         Facility::Supervisor,
         &format!(
-            "PACKET_FANOUT configured for {} (group_id={}, mode=CPU)",
+            "PACKET_FANOUT configured for {} (group_id={})",
             interface_name, group_id
         ),
     );

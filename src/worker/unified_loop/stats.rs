@@ -240,6 +240,8 @@ impl UnifiedDataPlane {
         }
 
         self.count_capture_drops();
+        self.reassembly.sweep(now);
+        self.count_dropped_fragments();
         let elapsed_ms = now.duration_since(self.start_time).as_millis();
         self.logger.info(
             Facility::DataPlane,

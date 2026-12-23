@@ -42,7 +42,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `decap_paths` | Which wrapped datagrams a decap rule unwraps. |
 | `sync_ack` | The supervisor reads each `SyncRules` reply, so the reply socket of the worker does not fill. |
 | `on_the_wire` | What a neighbour of a running `mcrd` sees: a removed rule stops, a rule for one sender stays so after save and load, the marking and the TTL of a copy, each of 50 outputs gets each packet, MSDP keepalives, the expiry of a PIM neighbour. |
-| `tunnel` | Each packet of a feed crosses a real WireGuard tunnel between two instances. Needs `wg`. |
+| `tunnel` | Each packet of a feed crosses a real WireGuard tunnel between two instances, also when the packets are too large for the tunnel. Needs `wg`. |
 | `rule_management` | Rule add and remove from the control socket to the workers. The removal of one rule does not disturb the traffic of another. |
 | `rule_lookup` | (S,G) and (*,G) rules on one input: one rule applies to each packet. |
 | `test_basic` | Relay on one veth pair: packet counts, drop counters, worker statistics, capture filter. |
