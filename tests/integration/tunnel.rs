@@ -105,8 +105,8 @@ async fn packets_too_large_for_the_tunnel_arrive_whole() -> Result<()> {
 
 /// As above, with four workers on the tunnel at the far end, which share the
 /// packets. WireGuard rarely delivers the parts of one packet on two CPUs at
-/// this rate; `fragments_go_to_one_worker_whole_packets_go_by_cpu` in
-/// `worker_manager.rs` makes that occur.
+/// this rate; `each_feed_goes_to_one_worker` in `worker_manager.rs` makes that
+/// occur.
 #[tokio::test]
 async fn split_packets_arrive_whole_with_several_workers() -> Result<()> {
     require_root!();

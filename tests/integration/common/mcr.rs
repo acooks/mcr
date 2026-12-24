@@ -169,9 +169,10 @@ impl McrInstance {
             cmd.arg("--interface").arg(iface);
         }
 
-        // Add num_workers (default to 1)
-        let num_workers = builder.num_workers.unwrap_or(1);
-        cmd.arg("--num-workers").arg(num_workers.to_string());
+        // Without it, mcrd uses its default
+        if let Some(num_workers) = builder.num_workers {
+            cmd.arg("--num-workers").arg(num_workers.to_string());
+        }
 
         // Set environment variables
         for (key, value) in &builder.envs {
@@ -300,9 +301,10 @@ impl McrInstance {
             cmd.arg("--interface").arg(iface);
         }
 
-        // Add num_workers (default to 1)
-        let num_workers = builder.num_workers.unwrap_or(1);
-        cmd.arg("--num-workers").arg(num_workers.to_string());
+        // Without it, mcrd uses its default
+        if let Some(num_workers) = builder.num_workers {
+            cmd.arg("--num-workers").arg(num_workers.to_string());
+        }
 
         // Set environment variables
         for (key, value) in &builder.envs {

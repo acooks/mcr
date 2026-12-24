@@ -22,15 +22,15 @@ The code does not assign rules to cores or trace packets for a rule. It does not
 - **Fail fast.** A worker that finds an error it cannot recover from exits with a non-zero status. The supervisor restarts it.
 - **Slow work in the supervisor.** The supervisor runs its tasks, which are less time-critical, on `tokio`.
 
-### Why Fanout by CPU
+### Why One Worker for Each Interface
 
-The workers of one interface share a `PACKET_FANOUT` group. The number of the CPU that received a frame selects the worker that gets it. Fragments are the exception: their addresses select the worker. This choice gives:
+An interface has one worker by default. This keeps the order of the packets and uses the least CPU time ([ADR 002](./decisions/002_one_worker_per_interface.md)). An operator can give an interface more workers. They then share a `PACKET_FANOUT` group, and the source and destination address of a packet select its worker. This choice gives:
 
-- **Cache locality:** A worker that runs on the receiving CPU finds the frame in the cache of that CPU.
+- **Order:** One worker relays all packets of a feed, so they leave in the order that they arrived.
 - **No locks:** Each worker has its own copy of the rules.
-- **Fault isolation:** A worker that exits stops no other worker. The other workers of its interface receive its frames until its replacement joins. An interface with one worker relays nothing until the supervisor restarts it.
+- **Fault isolation:** A worker that exits stops no worker of another interface. If its interface has other workers, they receive its frames until its replacement joins. An interface with one worker relays nothing until the supervisor restarts it.
 
-The cost is that each worker holds all the rules of its interface. Also, the kernel must spread received packets across CPUs with RSS or RPS (see [WORKERS_AND_CPUS.md](./WORKERS_AND_CPUS.md)). If not, one worker receives all packets.
+The cost is that one feed cannot use more than one worker, and that each worker holds all the rules of its interface.
 
 The project did not use these alternatives. One worker for all interfaces uses only one core. A thread pool with a shared queue loses cache locality and adds lock contention. XDP or eBPF is less flexible and harder to debug. DPDK needs dedicated CPUs and bypasses the kernel.
 
@@ -67,7 +67,7 @@ A worker captures on one interface. The supervisor starts the workers of an inte
 | Interface | Number of workers | Pinned |
 | --- | --- | --- |
 | Has an entry in the `pinning` section of the configuration file | One for each core in the entry | Yes, to that core |
-| Named in the startup configuration file, without a `pinning` entry | `--num-workers` (default: the number of CPU cores) | No |
+| Named in the startup configuration file, without a `pinning` entry | `--num-workers` (default: 1) | No |
 | First named as input by a rule that is added at runtime | One | No |
 
 A worker that is not pinned uses its core number only as an identity. The scheduler places it. If MCR pinned such workers to cores counted from 0, the first worker of every interface would use the same core.

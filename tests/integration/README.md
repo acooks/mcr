@@ -88,7 +88,7 @@ The builder has these options:
 | ------ | -------- |
 | `interface(name)` | Gives `--interface` to `mcrd`. `add_rule()` uses it as the input interface. |
 | `config_content(text)` | Writes the text to a temporary file and gives it as `--config`. |
-| `num_workers(n)` | Gives `--num-workers`. The default is 1. |
+| `num_workers(n)` | Gives `--num-workers`. Without it, `mcrd` uses its default. |
 | `core(id)` | Starts `mcrd` with `taskset -c id`. |
 | `env(key, value)` | Sets an environment variable for `mcrd`. |
 

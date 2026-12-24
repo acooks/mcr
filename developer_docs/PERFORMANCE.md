@@ -72,7 +72,7 @@ The median does not change with the load. At a high load, some packets wait much
 
 4. **Use Forward if its conditions are acceptable.** Forward keeps the source address, and netfilter, IPsec policies and fragmentation do not apply to it (see the [reference manual](../user_docs/REFERENCE.md)).
 
-5. **Use more workers** if one core is not sufficient.
+5. **Use more workers** if one core is not sufficient and there are several feeds. Set `--num-workers` or `pinning`. All packets of one feed go to one worker.
 
 ## Method and Limits
 

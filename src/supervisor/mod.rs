@@ -2299,14 +2299,14 @@ pub async fn run(
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     // --num-workers sets the number of workers for each interface that the
-    // startup configuration names and does not pin. An interface with a
-    // `pinning` entry gets one worker per listed core. An interface that a
-    // runtime rule names first gets one worker. See
-    // developer_docs/WORKERS_AND_CPUS.md.
+    // startup configuration names and does not pin. The default is one: see
+    // developer_docs/decisions/002_one_worker_per_interface.md. An interface
+    // with a `pinning` entry gets one worker per listed core. An interface
+    // that a runtime rule names first gets one worker.
     let detected_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let num_cores = num_workers.unwrap_or(detected_cores);
+    let num_cores = num_workers.unwrap_or(1);
 
     // Initialize logging early (before spawning workers)
     let supervisor_ringbuffer = Arc::new(MPSCRingBuffer::new(Facility::Supervisor.buffer_size()));

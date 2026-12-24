@@ -113,3 +113,24 @@ async fn a_worker_with_a_pinning_entry_runs_only_on_its_core() -> Result<()> {
     assert_eq!(allowed_cpus(worker)?, vec!["1".to_string()]);
     Ok(())
 }
+
+/// An interface that the configuration file names has one worker, on every
+/// host, and more only if the operator asks for them. More workers cost more
+/// CPU time for each packet, and a process and a receive ring each.
+#[tokio::test]
+async fn an_interface_has_one_worker_unless_more_are_asked_for() -> Result<()> {
+    require_root!();
+    for (asked, want) in [(None, 1), (Some(3), 3)] {
+        let mut builder = McrInstance::builder().config_content(&format!("{{ {LO_RULE} }}"));
+        if let Some(n) = asked {
+            builder = builder.num_workers(n);
+        }
+        let mcr = builder.start_async().await?;
+        sleep(Duration::from_millis(500)).await;
+        let workers = ControlClient::new(mcr.control_socket())
+            .list_workers()
+            .await?;
+        assert_eq!(workers.len(), want, "--num-workers {asked:?}: {workers:?}");
+    }
+    Ok(())
+}

@@ -1730,7 +1730,7 @@ mod tests {
     /// an ID that the kernel selected. Two managers (as two supervisors in
     /// one network namespace) each open two capture sockets on one
     /// interface. The two sockets of a manager share one group, so each
-    /// frame goes to one of them, and frames sent from two CPUs reach both.
+    /// frame goes to one of them, and the frames of two feeds reach both.
     /// The groups of the two managers differ, so each manager receives every
     /// frame once. A worker that is restarted after its sibling joins the
     /// group that the sibling keeps open; when no socket of the group is
@@ -1767,13 +1767,10 @@ mod tests {
             );
 
             let sender = sender_on("fo1");
-            let two_cpus = run_on(1);
             for n in 0..64u8 {
-                if n == 32 {
-                    run_on(0);
-                }
-                let f = numbered_frame(n);
-                // SAFETY: send reads f.len() bytes from f.
+                let mut f = numbered_frame(n);
+                f[29] = 1 + n % 2; // two sources, that two workers get
+                                   // SAFETY: send reads f.len() bytes from f.
                 let sent = unsafe { libc::send(sender.as_raw_fd(), f.as_ptr().cast(), f.len(), 0) };
                 assert_eq!(
                     sent,
@@ -1793,12 +1790,11 @@ mod tests {
                     (0..64).collect::<Vec<u8>>(),
                     "each frame once: {got_a:?} {got_b:?}"
                 );
-                if two_cpus {
-                    assert!(
-                        !got_a.is_empty() && !got_b.is_empty(),
-                        "both share: {got_a:?} {got_b:?}"
-                    );
-                }
+                assert_eq!(
+                    (got_a.len(), got_b.len()),
+                    (32, 32),
+                    "a feed for each: {got_a:?} {got_b:?}"
+                );
             }
 
             // A restart joins the group a sibling keeps open; with the
@@ -1816,12 +1812,13 @@ mod tests {
         .unwrap();
     }
 
-    /// A worker can join only the fragments that it receives. Thus all
-    /// fragments from one source to one destination go to one socket of the
-    /// group, also when they arrive on two CPUs. Whole packets go by CPU.
+    /// One socket of the group gets all packets of a feed (one source to one
+    /// destination), whole or in fragments, also when they arrive on two
+    /// CPUs. So the packets stay in order, and the worker can join the
+    /// fragments. The feeds of several sources reach both sockets.
     #[test]
     #[ignore]
-    fn fragments_go_to_one_worker_whole_packets_go_by_cpu() {
+    fn each_feed_goes_to_one_worker() {
         std::thread::spawn(|| {
             use std::io::Write;
             nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
@@ -1840,33 +1837,28 @@ mod tests {
                 .each_ref()
                 .map(ring_of);
             let mut sender = std::fs::File::from(sender_on("fo1"));
-            let mut share = |flags_offset: [[u8; 2]; 2], source: u8| {
-                let mut two_cpus = true;
+
+            // The flags and offset of a whole packet, the same with DF, and
+            // of the first and last fragment of a datagram
+            const KINDS: [[u8; 2]; 4] = [[0, 0], [0x40, 0], [0x20, 0], [0, 1]];
+            let mut feeds = [0, 0]; // for each socket
+            for source in 1..=8 {
                 for n in 0..32u8 {
-                    let cpu = n % 2;
-                    two_cpus &= run_on(usize::from(cpu));
+                    // Each kind on each CPU
+                    run_on(usize::from(n / 4 % 2));
                     let mut f = numbered_frame(n);
-                    f[20..22].copy_from_slice(&flags_offset[usize::from(cpu)]);
+                    f[20..22].copy_from_slice(&KINDS[usize::from(n % 4)]);
                     f[29] = source;
                     sender.write_all(&f).unwrap();
                 }
-                std::thread::sleep(Duration::from_millis(100));
-                let got = rings.each_mut().map(|r| received(r).len());
-                assert_eq!(got[0] + got[1], 32, "each frame once: {got:?}");
-                (got, two_cpus)
-            };
-
-            const FIRST: [u8; 2] = [0x20, 0];
-            const LAST: [u8; 2] = [0, 1];
-            let (whole, two_cpus) = share([[0, 0], [0x40, 0]], 1); // the second with DF
-            if two_cpus {
-                assert_eq!(whole, [16, 16], "whole packets go by CPU");
+                std::thread::sleep(Duration::from_millis(50));
+                let got = rings.each_mut().map(received);
+                let one = usize::from(got[0].is_empty());
+                assert_eq!(got[one], (0..32).collect::<Vec<u8>>(), "all, in order");
+                assert!(got[1 - one].is_empty(), "source {source}: {got:?}");
+                feeds[one] += 1;
             }
-            let (a, _) = share([FIRST, LAST], 1);
-            let (b, _) = share([FIRST, LAST], 2);
-            assert!(a.contains(&32), "one socket: {a:?}");
-            assert!(b.contains(&32), "one socket: {b:?}");
-            assert_ne!(a, b, "another source goes to the other socket");
+            assert!(feeds.iter().all(|n| *n >= 2), "feeds for each: {feeds:?}");
         })
         .join()
         .unwrap();

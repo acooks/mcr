@@ -96,7 +96,7 @@ mcrd [--log-json] supervisor [OPTIONS]
 | :----- | :------ | :---------- |
 | `--config <PATH>` | None | Load a JSON5 [configuration file](#configuration-file) at startup. The supervisor stops if the file is not valid. |
 | `--control-socket-path <PATH>` | `/tmp/mcrd_control.sock` | The path of the control socket. |
-| `--num-workers <N>` | Number of CPUs | The number of workers for each interface that the configuration file names. |
+| `--num-workers <N>` | 1 | The number of workers for each interface that the configuration file names. |
 | `--interface <NAME>` | `lo` | Accepted, but it has no effect. Workers start for the interfaces that rules name. |
 | `--log-json` | Off | Write log lines to stderr as JSON. |
 
@@ -119,6 +119,8 @@ At startup, the supervisor starts workers for each interface that the configurat
 | Has a `pinning` entry | One for each core in the entry | Each worker is pinned to its core. |
 | Named in the startup configuration file, no `pinning` entry | `--num-workers` | None. The scheduler places the workers. |
 | First named by a rule that is added at runtime, no `pinning` entry | 1 | None. |
+
+One worker is sufficient for most systems (see [Performance](../developer_docs/PERFORMANCE.md)). With several workers, the source and destination address of a packet select its worker. Thus the packets of one feed stay in order, and more workers help only when there are many feeds.
 
 ### Signals and privileges
 

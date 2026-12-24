@@ -35,7 +35,9 @@ const BPF_ABS: u16 = 0x20;
 const BPF_IND: u16 = 0x40;
 const BPF_MSH: u16 = 0xa0;
 const BPF_ADD: u16 = 0x00;
+const BPF_MUL: u16 = 0x20;
 const BPF_AND: u16 = 0x50;
+const BPF_RSH: u16 = 0x70;
 const BPF_JEQ: u16 = 0x10;
 const BPF_K: u16 = 0x00;
 const BPF_X: u16 = 0x08;
@@ -45,7 +47,6 @@ const BPF_TAX: u16 = 0x00;
 const SKF_AD_OFF: u32 = 0xFFFF_F000; // -0x1000
 const SKF_AD_PROTOCOL: u32 = 0;
 const SKF_AD_PKTTYPE: u32 = 4;
-const SKF_AD_CPU: u32 = 36;
 const SKF_NET_OFF: u32 = 0xFFF0_0000; // -0x100000
 
 const PACKET_OUTGOING: u32 = 4;
@@ -208,28 +209,28 @@ pub fn igmp_recv_program(source_detection: bool) -> Vec<libc::sock_filter> {
 
 /// Selects the worker of a frame, for a `PACKET_FANOUT_CBPF` group: the
 /// kernel gives the frame to the socket whose place in the group is the
-/// result modulo the number of sockets. A whole packet goes by CPU, as with
-/// `PACKET_FANOUT_CPU`. The fragments of a datagram can arrive on different
-/// CPUs (WireGuard does this) but only one worker can join them, so they go
-/// by source and destination address.
+/// result modulo the number of sockets.
+///
+/// The source and destination address select the worker. So one worker gets
+/// all packets of a feed, and they leave in the order that they arrived. It
+/// also gets all fragments of a datagram, which it must join. By CPU, as with
+/// `PACKET_FANOUT_CPU`, a feed whose packets arrive on two CPUs goes to two
+/// workers, and a later packet can leave first.
+///
+/// The sum is multiplied to mix its bits. The sum alone leaves workers idle
+/// for common addresses: 10.0.0.1 to 239.0.0.1, 10.0.0.2 to 239.0.0.2 and so
+/// on give only even sums.
 pub fn fanout_program() -> Vec<libc::sock_filter> {
+    const GOLDEN_RATIO: u32 = 0x9E37_79B1; // 2^32 / 1.618, a prime
     vec![
-        // MF or a fragment offset. In a frame that is not IPv4, any value:
-        // the tap filter of the worker that gets it drops it.
-        stmt(BPF_LD | BPF_H | BPF_ABS, SKF_NET_OFF + 6),
-        stmt(BPF_ALU | BPF_AND | BPF_K, 0x3fff),
-        libc::sock_filter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 0,
-            jf: 2,
-            k: 0,
-        },
-        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_CPU),
-        stmt(BPF_RET | BPF_A, 0),
-        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF + 12),
+        // In a frame that is not IPv4, any value: the tap filter of the
+        // worker that gets it drops it.
+        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF + 12), // source
         stmt(BPF_MISC | BPF_TAX, 0),
-        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF + 16),
+        stmt(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF + 16), // destination
         stmt(BPF_ALU | BPF_ADD | BPF_X, 0),
+        stmt(BPF_ALU | BPF_MUL | BPF_K, GOLDEN_RATIO),
+        stmt(BPF_ALU | BPF_RSH | BPF_K, 16),
         stmt(BPF_RET | BPF_A, 0),
     ]
 }

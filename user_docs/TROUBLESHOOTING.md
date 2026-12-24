@@ -247,7 +247,8 @@ the queue of the capture socket is full.
 - Use more workers on the interface. `--num-workers` sets the number for the
   interfaces in the configuration file. A `pinning` entry sets the number for
   one interface. An interface from `mcrctl add` gets one worker. Workers on
-  one interface share the packets by receiving CPU. See
+  one interface share the feeds: all packets from one source to one group go
+  to one worker, so more workers do not help one feed. See
   [WORKERS_AND_CPUS.md](../developer_docs/WORKERS_AND_CPUS.md).
 - Pin the workers to CPU cores with a `pinning` entry in the configuration
   file. Without an entry, the scheduler places the workers. See
