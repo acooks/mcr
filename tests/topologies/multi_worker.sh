@@ -58,7 +58,9 @@ rm -f /tmp/mcr.sock
 # Only an interface that the configuration file names gets --num-workers
 # workers. A rule that is added later gets one.
 cat > /tmp/mcr-multi.json5 <<'EOF'
-{ rules: [ { name: "multi", input: { interface: "veth-mcr", group: "239.1.1.1", port: 5001 },
+{ rules: [ { name: "feed1", input: { interface: "veth-mcr", group: "239.1.1.1", port: 5001 },
+             outputs: [ { interface: "lo", group: "239.2.2.1", port: 5002 } ] },
+           { name: "feed2", input: { interface: "veth-mcr", group: "239.1.1.3", port: 5001 },
              outputs: [ { interface: "lo", group: "239.2.2.2", port: 5002 } ] } ] }
 EOF
 ip netns exec "$NETNS" "$RELAY_BINARY" supervisor \
@@ -75,18 +77,15 @@ sleep 2
 
 # Run traffic generator in the namespace
 log_section "Running Traffic Generator"
-log_info "Target: 239.1.1.1:5001 via 10.0.0.1"
+log_info "Targets: 239.1.1.1:5001 and 239.1.1.3:5001 via 10.0.0.1"
 log_info "Parameters: $PACKET_COUNT packets @ $PACKET_SIZE bytes, rate $SEND_RATE pps"
 
-# The kernel selects the worker by the CPU that receives the frame, and a veth
-# frame is received on the CPU that sent it. Send half from an even CPU and
-# half from the odd CPU next to it, so that each of the 2 workers gets half.
-CPUS=$(nproc --all)
-[ "$CPUS" -ge 2 ] || { log_error "This test needs 2 CPUs"; exit 1; }
-for cpu in 0 1; do
-    ip netns exec "$NETNS" taskset -c "$cpu" "$TRAFFIC_GENERATOR_BINARY" \
+# The addresses of a packet select its worker, so one feed goes to one worker.
+# These two feeds go to different workers of the two.
+for group in 239.1.1.1 239.1.1.3; do
+    ip netns exec "$NETNS" "$TRAFFIC_GENERATOR_BINARY" \
         --interface 10.0.0.1 \
-        --group 239.1.1.1 \
+        --group "$group" \
         --port 5001 \
         --rate "$((SEND_RATE / 2))" \
         --size "$PACKET_SIZE" \
@@ -126,7 +125,7 @@ WORKERS_WITH_TRAFFIC=0
 while IFS= read -r matched; do
     log_info "A worker matched $matched packets"
     TOTAL_MATCHED=$((TOTAL_MATCHED + matched))
-    # A fair share is half. A quarter leaves room for frames that move CPU.
+    # Each feed is half. A quarter leaves room for lost packets.
     if [ "$matched" -ge $((PACKET_COUNT / 4)) ]; then
         WORKERS_WITH_TRAFFIC=$((WORKERS_WITH_TRAFFIC + 1))
     fi

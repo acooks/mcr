@@ -158,7 +158,7 @@ Each percentage is a minimum.
 | `tree_fanout` | Fan-out 1:3 | 500k packets at 300k pps (`CI=true`: 50k at 50k pps) | Relay 1 matches 10% and sends 3 times its matched count, within 10%. Each leaf matches 8%. |
 | `high_fanout_50` | Single relay, 50 outputs on `lo` | 10k packets at 10k pps | Matched is 60% of 10k. Sent is 60% of 500k. No oversize drops. |
 | `tree_converge` | Single relay, 3 generators (10.0.0.11 to .13), 3 rules | 30k packets at 30k pps from each | The total matched is 80% of 90k. The script does not check each rule. |
-| `multi_worker` | Single relay, `--num-workers 2` | 100k packets at 100k pps | The sum of matched over the workers is 90% of 100k. One worker or more ran. The script only logs the `PACKET_FANOUT` state. |
+| `multi_worker` | Single relay, `--num-workers 2` | Two feeds, each 50k packets | The sum of matched over the workers is 90% of 100k. Two workers ran, and each relayed a quarter of the packets or more: the addresses of a feed select its worker, and these two feeds go to different workers. |
 | `edge_cases` | Single relay | Four runs, a new `mcrd` for each | 90% matched for 64-byte and 1472-byte packets (10k at 10k pps) and for 46-byte packets (5k at 5k pps). 80% of 100k 1400-byte packets at 150k pps, with no oversize drops. |
 | `dynamic_rules` | Single relay | 10k-packet phases | Traffic before its rule counts in `no_match` (80%). Rules added during the run match 80% of the later traffic. `mcrctl list` shows the rule for 239.1.1.1. |
 | `fault_tolerance` | Single relay | Traffic during shutdown | `mcrd` exits within 20 s of SIGTERM and logs its stats. A second `mcrd` exits within 20 s of three quick SIGTERMs, with no panic in its log. |
