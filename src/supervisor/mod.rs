@@ -429,8 +429,13 @@ impl ProtocolCoordinator {
 
     /// Process any pending protocol events (non-blocking)
     ///
-    /// Returns true if the MRIB was modified and rules need syncing
-    pub async fn process_pending_events(&mut self) -> bool {
+    /// Returns whether the MRIB was modified and rules need syncing, and the
+    /// timer requests of the events. The caller sends the requests after it
+    /// releases the lock of the coordinator: the send can wait for space in
+    /// the channel, and a task that blocks on the lock meanwhile can stop
+    /// the runtime.
+    pub fn process_pending_events(&mut self) -> (bool, Vec<TimerRequest>) {
+        let mut timers = Vec::new();
         let mut mrib_modified = false;
         let mut event_count = 0;
 
@@ -439,12 +444,7 @@ impl ProtocolCoordinator {
             match self.event_rx.try_recv() {
                 Ok(event) => {
                     event_count += 1;
-                    let timer_requests = self.state.process_event(event);
-
-                    // Schedule any timer requests
-                    for req in timer_requests {
-                        let _ = self.timer_tx.send(req).await;
-                    }
+                    timers.extend(self.state.process_event(event));
 
                     // Check if this event modified the MRIB
                     // IGMP membership changes and PIM route changes affect forwarding
@@ -467,7 +467,7 @@ impl ProtocolCoordinator {
             );
         }
 
-        mrib_modified
+        (mrib_modified, timers)
     }
 
     /// Get compiled forwarding rules from the MRIB
@@ -2288,7 +2288,6 @@ async fn handle_client(
 // --- Supervisor Core Logic ---
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::await_holding_lock)] // Remaining cases: shutdown (runs once) and protocol coordinator (requires lock for correctness)
 pub async fn run(
     _interface: &str, // Unused: workers spawn lazily when rules are added
     control_socket_path: PathBuf,
@@ -2639,9 +2638,13 @@ pub async fn run(
         tokio::select! {
             // Shutdown signal received
             _ = &mut shutdown_rx => {
-                let mut manager = worker_manager.lock().unwrap();
-                manager.shutdown_all(Duration::from_secs(SHUTDOWN_TIMEOUT_SECS)).await;
-                drop(manager);
+                let workers = worker_manager.lock().unwrap().take_workers_for_shutdown();
+                worker_manager::shutdown_workers(
+                    workers,
+                    Duration::from_secs(SHUTDOWN_TIMEOUT_SECS),
+                    &supervisor_logger,
+                )
+                .await;
                 break;
             }
 
@@ -2982,123 +2985,122 @@ pub async fn run(
             // Protocol event processing (every 100ms)
             // Processes IGMP reports, PIM messages, and timer events
             _ = protocol_event_interval.tick() => {
-                let mut coordinator_guard = protocol_coordinator.lock().unwrap();
-                if let Some(ref mut coordinator) = *coordinator_guard {
-                    // Process any pending protocol events
-                    let mrib_modified = coordinator.process_pending_events().await;
+                let processed = protocol_coordinator.lock().unwrap().as_mut().map(|c| {
+                    let (mrib_modified, timers) = c.process_pending_events();
+                    (mrib_modified, timers, c.timer_tx.clone(), c.rules_dirty())
+                });
+                let Some((mrib_modified, timers, timer_tx, rules_dirty)) = processed else {
+                    continue;
+                };
+                for timer in timers {
+                    let _ = timer_tx.send(timer).await;
+                }
 
-                    // Debug: log when MRIB is modified
-                    if mrib_modified {
-                        log_info!(
-                            supervisor_logger,
-                            Facility::Supervisor,
-                            &format!(
-                                "MRIB modified, rules_dirty={}",
-                                coordinator.rules_dirty()
-                            )
-                        );
+                // Debug: log when MRIB is modified
+                if mrib_modified {
+                    log_info!(
+                        supervisor_logger,
+                        Facility::Supervisor,
+                        &format!("MRIB modified, rules_dirty={rules_dirty}")
+                    );
+                }
+
+                // Sync rules whenever the dirty flag is set
+                // Previously required mrib_modified && rules_dirty(), but this caused
+                // issues when workers didn't exist during the tick that modified MRIB.
+                // Now we check only rules_dirty() to ensure rules are synced on the
+                // next tick even if no new events are processed.
+                if rules_dirty {
+                // Static rules with protocol outputs, and protocol-learned rules
+                let all_rules = full_rule_set(&master_rules, &protocol_coordinator);
+
+                // Ensure workers exist for all interfaces with rules
+                let interfaces_needing_workers: Vec<String> =
+                    all_rules.iter().map(|r| r.input_interface.clone()).collect();
+                let interfaces_needing_workers: std::collections::HashSet<String> =
+                    interfaces_needing_workers.into_iter().collect();
+
+                // Check which interfaces need workers (quick check with lock)
+                let interfaces_to_spawn: Vec<String> = {
+                    let manager = worker_manager.lock().unwrap();
+                    interfaces_needing_workers
+                        .into_iter()
+                        .filter(|iface| !manager.has_workers_for_interface(iface))
+                        .collect()
+                };
+
+                // Spawn workers in background tasks to avoid blocking the select loop.
+                // Each task sends the full rule set to its workers once they run:
+                // the sync below reaches only the workers that run now.
+                if !interfaces_to_spawn.is_empty() {
+                    log_info!(
+                        supervisor_logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "Spawning workers for {} interfaces in background: {:?}",
+                            interfaces_to_spawn.len(),
+                            interfaces_to_spawn
+                        )
+                    );
+                    // Plan spawns under lock, then execute async spawn outside lock
+                    let spawn_plans: Vec<(String, Vec<u32>)> = {
+                        let mut mgr = worker_manager.lock().unwrap();
+                        interfaces_to_spawn.into_iter().filter_map(|iface| {
+                            mgr.plan_workers_for_interface(&iface, false)
+                                .map(|cores| (iface, cores))
+                        }).collect()
+                    };
+                    for (iface, core_ids) in spawn_plans {
+                        let wm = Arc::clone(&worker_manager);
+                        let logger_clone = supervisor_logger.clone();
+                        let rules = Arc::clone(&master_rules);
+                        let coordinator = Arc::clone(&protocol_coordinator);
+                        tokio::spawn(async move {
+                            // A failed spawn is tracked for the health tick to retry
+                            spawn_planned_workers(&iface, core_ids, &wm, &logger_clone).await;
+                            sync_interface_workers(
+                                &iface, &rules, &coordinator, &wm, &logger_clone, "spawn",
+                            ).await;
+                        });
+                    }
+                }
+
+                // Sync merged rules to all workers
+                log_debug!(
+                    supervisor_logger,
+                    Facility::Supervisor,
+                    &format!("Syncing {} rules to workers", all_rules.len())
+                );
+                let rules_synced = sync_rules_to_workers(&all_rules, &worker_manager, &supervisor_logger).await;
+
+                // Only clear dirty flag if rules were actually synced to workers
+                // This ensures we retry on the next tick if no workers existed
+                if rules_synced {
+                    unsynced_reported = false;
+                    let mut coordinator_guard = protocol_coordinator.lock().unwrap();
+                    if let Some(ref mut coordinator) = *coordinator_guard {
+                        coordinator.clear_dirty();
                     }
 
-                    // Sync rules whenever the dirty flag is set
-                    // Previously required mrib_modified && rules_dirty(), but this caused
-                    // issues when workers didn't exist during the tick that modified MRIB.
-                    // Now we check only rules_dirty() to ensure rules are synced on the
-                    // next tick even if no new events are processed.
-                    if coordinator.rules_dirty() {
-                        // Drop the lock: full_rule_set takes it again
-                        drop(coordinator_guard);
-
-                        // Static rules with protocol outputs, and protocol-learned rules
-                        let all_rules = full_rule_set(&master_rules, &protocol_coordinator);
-
-                        // Ensure workers exist for all interfaces with rules
-                        let interfaces_needing_workers: Vec<String> =
-                            all_rules.iter().map(|r| r.input_interface.clone()).collect();
-                        let interfaces_needing_workers: std::collections::HashSet<String> =
-                            interfaces_needing_workers.into_iter().collect();
-
-                        // Check which interfaces need workers (quick check with lock)
-                        let interfaces_to_spawn: Vec<String> = {
-                            let manager = worker_manager.lock().unwrap();
-                            interfaces_needing_workers
-                                .into_iter()
-                                .filter(|iface| !manager.has_workers_for_interface(iface))
-                                .collect()
-                        };
-
-                        // Spawn workers in background tasks to avoid blocking the select loop.
-                        // Each task sends the full rule set to its workers once they run:
-                        // the sync below reaches only the workers that run now.
-                        if !interfaces_to_spawn.is_empty() {
-                            log_info!(
-                                supervisor_logger,
-                                Facility::Supervisor,
-                                &format!(
-                                    "Spawning workers for {} interfaces in background: {:?}",
-                                    interfaces_to_spawn.len(),
-                                    interfaces_to_spawn
-                                )
-                            );
-                            // Plan spawns under lock, then execute async spawn outside lock
-                            let spawn_plans: Vec<(String, Vec<u32>)> = {
-                                let mut mgr = worker_manager.lock().unwrap();
-                                interfaces_to_spawn.into_iter().filter_map(|iface| {
-                                    mgr.plan_workers_for_interface(&iface, false)
-                                        .map(|cores| (iface, cores))
-                                }).collect()
-                            };
-                            for (iface, core_ids) in spawn_plans {
-                                let wm = Arc::clone(&worker_manager);
-                                let logger_clone = supervisor_logger.clone();
-                                let rules = Arc::clone(&master_rules);
-                                let coordinator = Arc::clone(&protocol_coordinator);
-                                tokio::spawn(async move {
-                                    // A failed spawn is tracked for the health tick to retry
-                                    spawn_planned_workers(&iface, core_ids, &wm, &logger_clone).await;
-                                    sync_interface_workers(
-                                        &iface, &rules, &coordinator, &wm, &logger_clone, "spawn",
-                                    ).await;
-                                });
-                            }
-                        }
-
-                        // Sync merged rules to all workers
-                        log_debug!(
-                            supervisor_logger,
-                            Facility::Supervisor,
-                            &format!("Syncing {} rules to workers", all_rules.len())
-                        );
-                        let rules_synced = sync_rules_to_workers(&all_rules, &worker_manager, &supervisor_logger).await;
-
-                        // Only clear dirty flag if rules were actually synced to workers
-                        // This ensures we retry on the next tick if no workers existed
-                        if rules_synced {
-                            unsynced_reported = false;
-                            let mut coordinator_guard = protocol_coordinator.lock().unwrap();
-                            if let Some(ref mut coordinator) = *coordinator_guard {
-                                coordinator.clear_dirty();
-                            }
-
-                            log_debug!(
-                                supervisor_logger,
-                                Facility::Supervisor,
-                                &format!(
-                                    "Protocol MRIB changed: synced {} rules to workers",
-                                    all_rules.len()
-                                )
-                            );
-                        } else if !unsynced_reported {
-                            unsynced_reported = true;
-                            log_info!(
-                                supervisor_logger,
-                                Facility::Supervisor,
-                                &format!(
-                                    "No workers available to sync {} rules; retrying every protocol tick",
-                                    all_rules.len()
-                                )
-                            );
-                        }
-                    }
+                    log_debug!(
+                        supervisor_logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "Protocol MRIB changed: synced {} rules to workers",
+                            all_rules.len()
+                        )
+                    );
+                } else if !unsynced_reported {
+                    unsynced_reported = true;
+                    log_info!(
+                        supervisor_logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "No workers available to sync {} rules; retrying every protocol tick",
+                            all_rules.len()
+                        )
+                    );
+                }
                 }
             }
         }

@@ -67,14 +67,25 @@ impl Drop for Subreaper {
 /// both workers' acknowledgements sit unread. Returns the supervisor and
 /// the worker pids.
 async fn start_two_workers(unread_acks: bool) -> Result<(McrInstance, Vec<u32>)> {
+    if !unread_acks {
+        return start_two_workers_with(&[]).await;
+    }
+    let started = start_two_workers_with(&[("MCR_PERIODIC_SYNC_SECS", "1")]).await?;
+    // At least one full sync period with both workers up.
+    sleep(Duration::from_millis(2500)).await;
+    Ok(started)
+}
+
+/// As [`start_two_workers`], with these environment variables.
+async fn start_two_workers_with(env: &[(&str, &str)]) -> Result<(McrInstance, Vec<u32>)> {
     let ns = NetworkNamespace::enter()?;
     ns.enable_loopback().await?;
     VethPair::create("sdeath0a", "sdeath0b").await?.up().await?;
     VethPair::create("sdeath1a", "sdeath1b").await?.up().await?;
 
     let mut builder = McrInstance::builder().num_workers(1);
-    if unread_acks {
-        builder = builder.env("MCR_PERIODIC_SYNC_SECS", "1");
+    for (key, value) in env {
+        builder = builder.env(key, value);
     }
     let mcr = builder
         .start_async()
@@ -97,11 +108,6 @@ async fn start_two_workers(unread_acks: bool) -> Result<(McrInstance, Vec<u32>)>
             .await?;
         sleep(Duration::from_millis(500)).await;
     }
-    if unread_acks {
-        // At least one full sync period with both workers up.
-        sleep(Duration::from_millis(2500)).await;
-    }
-
     let workers = client.list_workers().await?;
     let dp: Vec<_> = workers
         .iter()
@@ -183,6 +189,56 @@ async fn test_workers_exit_when_supervisor_is_killed() -> Result<()> {
 async fn test_workers_exit_on_command_stream_eof() -> Result<()> {
     require_root!();
     kill_supervisor_and_expect_clean_worker_exits(false).await
+}
+
+/// Given a supervisor whose worker died and waits for its restart, SIGTERM
+/// ends the supervisor with status 0 within 5 s, and no worker is left.
+///
+/// The restart comes due 250 ms after the death, while the shutdown waits for
+/// the other worker. The supervisor gets one runtime thread: a task that
+/// blocks this thread then always stops the timers of the shutdown, not only
+/// when the blocked thread is the one that drives them.
+#[tokio::test]
+async fn test_sigterm_ends_a_supervisor_that_restarts_a_worker() -> Result<()> {
+    require_root!();
+
+    let mut reaper = Subreaper::new()?;
+    let (mcr, pids) = start_two_workers_with(&[("TOKIO_WORKER_THREADS", "1")]).await?;
+    reaper.0 = pids.clone();
+
+    kill(Pid::from_raw(pids[0] as i32), Signal::SIGKILL)?;
+    sleep(Duration::from_millis(100)).await;
+    let supervisor = Pid::from_raw(mcr.pid() as i32);
+    kill(supervisor, Signal::SIGTERM)?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status = WaitStatus::StillAlive;
+    while status == WaitStatus::StillAlive && Instant::now() < deadline {
+        sleep(Duration::from_millis(50)).await;
+        status = waitpid(supervisor, Some(WaitPidFlag::WNOHANG))?;
+    }
+    assert_eq!(
+        status,
+        WaitStatus::Exited(supervisor, 0),
+        "the supervisor did not exit after SIGTERM"
+    );
+
+    // A worker that outlives the supervisor becomes a child of this process.
+    // One that started during the shutdown ends when its stream closes.
+    sleep(Duration::from_secs(1)).await;
+    let mut left = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let children = std::fs::read_to_string(task?.path().join("children"))?;
+        left.extend(
+            children
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .filter(|&pid| is_process_running(pid)),
+        );
+    }
+    reaper.0.extend(&left);
+    assert!(left.is_empty(), "workers {left:?} are left");
+    Ok(())
 }
 
 /// Every fd a process holds, as its /proc readlink target ("pipe:[N]" for a

@@ -52,7 +52,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `layerless_capture` | Capture on an interface without a link-layer header (`ARPHRD_NONE`, a TUN interface). |
 | `cli_functional` | `mcrctl` commands with a supervisor that runs. |
 | `supervisor_resilience` | Worker restart after a kill. The supervisor keeps running after SIGHUP. Recovery after an interface is deleted, made again, renamed or set down. An output that is deleted does not disturb the other outputs. |
-| `supervisor_death` | The workers exit when the supervisor dies. |
+| `supervisor_death` | The workers exit when the supervisor dies. SIGTERM ends a supervisor that is about to restart a worker. |
 | `control_socket_responsiveness` | The control socket answers during worker restarts. |
 | `protocol_igmp` | IGMP reports, leaves and the querier. |
 | `protocol_pim` | PIM-SM neighbors, static RP and configuration through the control socket. |
