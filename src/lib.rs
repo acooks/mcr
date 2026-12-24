@@ -227,7 +227,7 @@ pub enum Command {
         interface: String,
 
         /// Workers for each interface that the startup configuration names
-        /// and does not pin. Defaults to the number of CPUs.
+        /// and does not pin. Defaults to one.
         #[arg(long)]
         num_workers: Option<usize>,
     },
