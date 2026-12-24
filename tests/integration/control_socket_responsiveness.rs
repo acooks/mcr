@@ -31,6 +31,8 @@ const MAX_RESPONSE_MS: u64 = 100;
 
 /// Helper to kill a worker process
 async fn kill_worker(pid: u32) -> Result<()> {
+    // kill(2) with PID 0 signals the process group of the caller: this test
+    anyhow::ensure!(pid != 0, "the worker is not running");
     kill(Pid::from_raw(pid as i32), Signal::SIGKILL)
         .context(format!("Failed to kill worker {}", pid))?;
     sleep(Duration::from_millis(50)).await;
@@ -219,7 +221,11 @@ async fn test_control_socket_responsive_during_repeated_failures() -> Result<()>
         for _ in 0..60 {
             sleep(Duration::from_millis(500)).await;
             if let Ok(workers) = client.list_workers().await {
-                if let Some(dp) = workers.iter().find(|w| w.worker_type == "DataPlane") {
+                // A worker that waits for its restart is listed with PID 0
+                if let Some(dp) = workers
+                    .iter()
+                    .find(|w| w.worker_type == "DataPlane" && w.pid != 0)
+                {
                     worker_pid = Some(dp.pid);
                     break;
                 }

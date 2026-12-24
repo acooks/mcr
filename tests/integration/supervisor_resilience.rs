@@ -17,6 +17,8 @@ use crate::common::{is_process_running, ControlClient, McrInstance, NetworkNames
 
 /// Helper to forcibly kill a worker process by PID and wait for it to die
 async fn kill_worker(pid: u32) -> Result<()> {
+    // kill(2) with PID 0 signals the process group of the caller: this test
+    anyhow::ensure!(pid != 0, "the worker is not running");
     kill(Pid::from_raw(pid as i32), Signal::SIGKILL)
         .context(format!("Failed to kill worker {}", pid))?;
 
