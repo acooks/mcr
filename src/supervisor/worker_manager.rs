@@ -148,6 +148,10 @@ pub(super) struct WorkerManager {
     /// rule names. The supervisor binds each and sends a copy to each
     /// worker of the interface with the rules.
     pub(super) decap_listeners: HashMap<(String, u16), DecapListener>,
+
+    /// Set by [`WorkerManager::take_workers_for_shutdown`]: no worker starts
+    /// any more.
+    shutting_down: bool,
 }
 
 /// A decap listener that the supervisor opened, and the ifindex of the
@@ -386,18 +390,164 @@ pub async fn spawn_data_plane_worker(
 }
 
 /// Open the capture socket of a new worker of `interface` with the manager
-/// locked, then spawn the worker without the lock.
+/// locked, then spawn the worker without the lock. During the shutdown this
+/// never returns: the task of the caller ends with the runtime.
 pub(super) async fn spawn_worker(
     manager: &Mutex<WorkerManager>,
     core_id: u32,
     interface: &str,
     logger: &Logger,
 ) -> Result<SpawnedWorker> {
-    let (capture, pin_cpu) = {
+    let opened = {
         let mut mgr = manager.lock().unwrap();
-        (mgr.open_capture_socket(interface)?, mgr.pins_cpu(interface))
+        if mgr.shutting_down {
+            None
+        } else {
+            Some((mgr.open_capture_socket(interface)?, mgr.pins_cpu(interface)))
+        }
+    };
+    let Some((capture, pin_cpu)) = opened else {
+        return std::future::pending().await;
     };
     spawn_data_plane_worker(core_id, interface.to_string(), capture, pin_cpu, logger).await
+}
+
+/// Tell `workers` to stop, wait until they exit, and kill those that still
+/// run after `timeout`.
+///
+/// The caller must not hold the lock of the [`WorkerManager`]. A restart that
+/// comes due meanwhile takes this lock. If it blocks the runtime thread that
+/// drives the timers, the waits in here never end.
+pub(super) async fn shutdown_workers(
+    mut workers: HashMap<u32, Worker>,
+    timeout: Duration,
+    logger: &Logger,
+) {
+    log_info!(
+        logger,
+        Facility::Supervisor,
+        "Graceful shutdown initiated, signaling workers"
+    );
+
+    let mut shutdown_tasks = Vec::new();
+
+    for worker in workers.values() {
+        let cmd_bytes = frame(&serde_json::to_vec(&RelayCommand::Shutdown).unwrap()).unwrap();
+
+        if let Some(ingress_stream) = &worker.ingress_cmd_stream {
+            let stream_mutex = ingress_stream.clone();
+            let worker_type_desc = format!("{:?}", worker.worker_type);
+            let cmd_bytes_clone = cmd_bytes.clone();
+
+            let task = tokio::spawn(async move {
+                let mut stream = stream_mutex.lock().await;
+                if let Err(e) = send_frame(&mut *stream, &cmd_bytes_clone).await {
+                    eprintln!(
+                        "[Supervisor] Failed to send Shutdown to {} ingress: {}",
+                        worker_type_desc, e
+                    );
+                }
+            });
+            shutdown_tasks.push(task);
+        }
+    }
+
+    let send_timeout = Duration::from_secs(1);
+    let await_all = async {
+        for task in shutdown_tasks {
+            let _ = task.await;
+        }
+    };
+    match tokio::time::timeout(send_timeout, await_all).await {
+        Ok(_) => {
+            eprintln!("[Supervisor] All shutdown commands sent successfully");
+        }
+        Err(_) => {
+            eprintln!("[Supervisor] Warning: Timeout sending shutdown commands");
+        }
+    }
+
+    let grace_period = Duration::from_millis(500);
+    eprintln!(
+        "[Supervisor] Waiting {:?} grace period for workers to process shutdown",
+        grace_period
+    );
+    tokio::time::sleep(grace_period).await;
+
+    let num_workers = workers.len();
+    log_info!(
+        logger,
+        Facility::Supervisor,
+        &format!(
+            "Waiting for {} workers to exit (timeout: {:?})",
+            num_workers, timeout
+        )
+    );
+
+    let shutdown_start = tokio::time::Instant::now();
+    let mut exited_count = 0;
+
+    while !workers.is_empty() {
+        if shutdown_start.elapsed() >= timeout {
+            log_warning!(
+                logger,
+                Facility::Supervisor,
+                &format!(
+                    "Shutdown timeout exceeded, {} workers still running, force killing",
+                    workers.len()
+                )
+            );
+
+            for (pid, worker) in workers.iter_mut() {
+                log_warning!(
+                    logger,
+                    Facility::Supervisor,
+                    &format!("Force killing worker {} ({:?})", pid, worker.worker_type)
+                );
+                let _ = worker.child.kill().await;
+            }
+            break;
+        }
+
+        let mut exited_pids = Vec::new();
+        for (pid, worker) in &mut workers {
+            match worker.child.try_wait() {
+                Ok(Some(status)) => {
+                    log_info!(
+                        logger,
+                        Facility::Supervisor,
+                        &format!(
+                            "Worker {} ({:?}) exited with status: {}",
+                            pid, worker.worker_type, status
+                        )
+                    );
+                    exited_pids.push(*pid);
+                    exited_count += 1;
+                }
+                Ok(None) => continue,
+                Err(e) => {
+                    log_warning!(
+                        logger,
+                        Facility::Supervisor,
+                        &format!("Error checking worker {}: {}", pid, e)
+                    );
+                    exited_pids.push(*pid);
+                }
+            }
+        }
+
+        for pid in exited_pids {
+            workers.remove(&pid);
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    log_info!(
+        logger,
+        Facility::Supervisor,
+        &format!("All workers exited ({} total)", exited_count)
+    );
 }
 
 impl WorkerManager {
@@ -419,6 +569,7 @@ impl WorkerManager {
             pending_spawns: HashMap::new(),
             link_events: tokio::sync::watch::channel(()).0,
             decap_listeners: HashMap::new(),
+            shutting_down: false,
         }
     }
 
@@ -903,10 +1054,15 @@ impl WorkerManager {
     /// log/stats consumers.
     pub(super) fn register_spawned_worker(
         &mut self,
-        spawned: SpawnedWorker,
+        mut spawned: SpawnedWorker,
         interface: &str,
         core_id: u32,
     ) -> Result<u32> {
+        if self.shutting_down {
+            // It started while the shutdown took the workers, and has no rules.
+            let _ = spawned.child.start_kill();
+            anyhow::bail!("the supervisor is shutting down");
+        }
         let pid = spawned
             .child
             .id()
@@ -1018,133 +1174,11 @@ impl WorkerManager {
         self.restarting.keys().any(|(iface, _)| iface == interface)
     }
 
-    /// Initiate graceful shutdown of all workers with timeout
-    pub(super) async fn shutdown_all(&mut self, timeout: Duration) {
-        log_info!(
-            self.logger,
-            Facility::Supervisor,
-            "Graceful shutdown initiated, signaling workers"
-        );
-
-        let mut shutdown_tasks = Vec::new();
-
-        for worker in self.workers.values() {
-            let cmd_bytes = frame(&serde_json::to_vec(&RelayCommand::Shutdown).unwrap()).unwrap();
-
-            if let Some(ingress_stream) = &worker.ingress_cmd_stream {
-                let stream_mutex = ingress_stream.clone();
-                let worker_type_desc = format!("{:?}", worker.worker_type);
-                let cmd_bytes_clone = cmd_bytes.clone();
-
-                let task = tokio::spawn(async move {
-                    let mut stream = stream_mutex.lock().await;
-                    if let Err(e) = send_frame(&mut *stream, &cmd_bytes_clone).await {
-                        eprintln!(
-                            "[Supervisor] Failed to send Shutdown to {} ingress: {}",
-                            worker_type_desc, e
-                        );
-                    }
-                });
-                shutdown_tasks.push(task);
-            }
-        }
-
-        let send_timeout = Duration::from_secs(1);
-        let await_all = async {
-            for task in shutdown_tasks {
-                let _ = task.await;
-            }
-        };
-        match tokio::time::timeout(send_timeout, await_all).await {
-            Ok(_) => {
-                eprintln!("[Supervisor] All shutdown commands sent successfully");
-            }
-            Err(_) => {
-                eprintln!("[Supervisor] Warning: Timeout sending shutdown commands");
-            }
-        }
-
-        let grace_period = Duration::from_millis(500);
-        eprintln!(
-            "[Supervisor] Waiting {:?} grace period for workers to process shutdown",
-            grace_period
-        );
-        tokio::time::sleep(grace_period).await;
-
-        let num_workers = self.workers.len();
-        log_info!(
-            self.logger,
-            Facility::Supervisor,
-            &format!(
-                "Waiting for {} workers to exit (timeout: {:?})",
-                num_workers, timeout
-            )
-        );
-
-        let shutdown_start = tokio::time::Instant::now();
-        let mut exited_count = 0;
-
-        while !self.workers.is_empty() {
-            if shutdown_start.elapsed() >= timeout {
-                log_warning!(
-                    self.logger,
-                    Facility::Supervisor,
-                    &format!(
-                        "Shutdown timeout exceeded, {} workers still running, force killing",
-                        self.workers.len()
-                    )
-                );
-
-                for (pid, worker) in self.workers.iter_mut() {
-                    log_warning!(
-                        self.logger,
-                        Facility::Supervisor,
-                        &format!("Force killing worker {} ({:?})", pid, worker.worker_type)
-                    );
-                    let _ = worker.child.kill().await;
-                }
-                break;
-            }
-
-            let mut exited_pids = Vec::new();
-            for (pid, worker) in &mut self.workers {
-                match worker.child.try_wait() {
-                    Ok(Some(status)) => {
-                        log_info!(
-                            self.logger,
-                            Facility::Supervisor,
-                            &format!(
-                                "Worker {} ({:?}) exited with status: {}",
-                                pid, worker.worker_type, status
-                            )
-                        );
-                        exited_pids.push(*pid);
-                        exited_count += 1;
-                    }
-                    Ok(None) => continue,
-                    Err(e) => {
-                        log_warning!(
-                            self.logger,
-                            Facility::Supervisor,
-                            &format!("Error checking worker {}: {}", pid, e)
-                        );
-                        exited_pids.push(*pid);
-                    }
-                }
-            }
-
-            for pid in exited_pids {
-                self.workers.remove(&pid);
-            }
-
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        log_info!(
-            self.logger,
-            Facility::Supervisor,
-            &format!("All workers exited ({} total)", exited_count)
-        );
+    /// Take all workers out for [`shutdown_workers`]. No worker starts or
+    /// registers after this.
+    pub(super) fn take_workers_for_shutdown(&mut self) -> HashMap<u32, Worker> {
+        self.shutting_down = true;
+        std::mem::take(&mut self.workers)
     }
 
     /// Get all data plane command streams for broadcasting
@@ -1367,6 +1401,50 @@ mod tests {
         let rules = [decap_rule("x", "mcr-no-such0", 27324)];
         assert!(mgr.decap_listeners_for("mcr-no-such0", &rules).is_empty());
         assert!(mgr.decap_listeners.is_empty());
+    }
+
+    /// A worker whose start was under way when the shutdown took the workers
+    /// is killed, not registered: the shutdown would not wait for it. No
+    /// later start gets as far as opening a socket: `mcr-nosuch0` would give
+    /// an error there.
+    #[tokio::test]
+    async fn no_worker_starts_during_the_shutdown() {
+        let manager = Mutex::new(create_test_manager());
+        let (ingress_cmd_stream, _worker_end) = UnixStream::pair().unwrap();
+        let mut command = tokio::process::Command::new("sleep");
+        let child = command.arg("30").spawn().unwrap();
+        let pid = child.id().unwrap();
+        let spawned = SpawnedWorker {
+            child,
+            capture: CaptureSocket::for_test(1),
+            ingress_cmd_stream,
+            log_pipe: None,
+            stats_pipe: None,
+        };
+
+        assert!(manager
+            .lock()
+            .unwrap()
+            .take_workers_for_shutdown()
+            .is_empty());
+        assert!(manager
+            .lock()
+            .unwrap()
+            .register_spawned_worker(spawned, "lo", 0)
+            .is_err());
+        assert!(manager.lock().unwrap().workers.is_empty());
+        // Reaped or a zombie: not running
+        let stat = || std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while stat().is_ok_and(|s| !s.contains(") Z")) {
+            assert!(std::time::Instant::now() < deadline, "the worker runs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let logger = create_test_logger();
+        let start = spawn_worker(&manager, 0, "mcr-nosuch0", &logger);
+        let returned = tokio::time::timeout(Duration::from_millis(50), start).await;
+        assert!(returned.is_err(), "the start went on");
     }
 
     /// How long `wait_before_restart` waits, in ms, and what it returns. The
