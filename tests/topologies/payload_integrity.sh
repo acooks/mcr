@@ -11,6 +11,9 @@
 # This tests ~100MB of data to ensure the relay doesn't corrupt
 # any bytes under sustained load.
 #
+# Missing packets and changed bytes both fail the test, with different
+# messages.
+#
 
 set -euo pipefail
 
@@ -65,6 +68,10 @@ EXPECTED_PACKETS = $PACKET_COUNT
 # Create multicast socket
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+# Room for tens of thousands of packets, so that a pause of this program does
+# not lose any. The default holds about 5 ms of them.
+SO_RCVBUFFORCE = 33
+sock.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 64 * 1024 * 1024)
 sock.bind(("", 5002))
 
 # Join multicast group
@@ -220,30 +227,33 @@ expected_sha = expected_hasher.hexdigest()
 with open(RECV_FILE, "rb") as f:
     recv_data = f.read()
 
-recv_hasher = hashlib.sha256()
-recv_hasher.update(recv_data)
-recv_sha = recv_hasher.hexdigest()
+recv_sha = hashlib.sha256(recv_data).hexdigest()
 
 print(f"Expected SHA256: {expected_sha}")
 print(f"Received SHA256: {recv_sha}")
 print(f"Send SHA256:     {SEND_SHA}")
 
-if recv_sha == expected_sha:
+# The receiver writes zeros for a missing packet; no payload is all zeros.
+rng = random.Random(SEED)
+missing = []
+changed = []
+for seq in range(PACKET_COUNT):
+    expected = bytes(rng.getrandbits(8) for _ in range(PAYLOAD_SIZE))
+    got = recv_data[seq * PAYLOAD_SIZE:(seq + 1) * PAYLOAD_SIZE]
+    if got == expected:
+        continue
+    (changed if any(got) else missing).append(seq)
+
+print(f"Missing packets: {len(missing)} {missing[:10]}")
+print(f"Changed packets: {len(changed)} {changed[:10]}")
+if changed:
+    print("RESULT=CHANGED")
+elif missing:
+    print("RESULT=MISSING")
+elif recv_sha == expected_sha == SEND_SHA:
     print("RESULT=PASS")
 else:
-    print("RESULT=FAIL")
-    # Find first difference
-    rng2 = random.Random(SEED)
-    offset = 0
-    recv_offset = 0
-    while offset < TOTAL_BYTES and recv_offset < len(recv_data):
-        expected_byte = rng2.getrandbits(8)
-        recv_byte = recv_data[recv_offset] if recv_offset < len(recv_data) else -1
-        if expected_byte != recv_byte:
-            print(f"First difference at byte {offset}: expected 0x{expected_byte:02x}, got 0x{recv_byte:02x}")
-            break
-        offset += 1
-        recv_offset += 1
+    print("RESULT=CHECKSUM")
 VERIFY_SCRIPT
 )
 
@@ -262,6 +272,18 @@ if [ "$FINAL_RESULT" = "PASS" ]; then
 else
     echo ""
     echo "=== PAYLOAD INTEGRITY TEST FAILED ==="
-    echo "Data corruption detected - checksums do not match"
+    case "$FINAL_RESULT" in
+        CHANGED) echo "Data corruption detected: packets arrived with changed bytes" ;;
+        MISSING) echo "Packets are missing; the packets that arrived are unchanged" ;;
+        *) echo "The checksums do not match" ;;
+    esac
+    # The counters show whether MCR or the receiver lost the packets. MCR
+    # writes its totals when it stops.
+    kill -TERM "$mcr_PID" 2>/dev/null || true
+    for _ in {1..50}; do
+        grep -q 'STATS:Egress FINAL' /tmp/mcr_integrity.log && break
+        sleep 0.2
+    done
+    grep -o '\[STATS[^"]*FINAL[^"]*' /tmp/mcr_integrity.log || echo "No MCR totals in the log"
     exit 1
 fi
