@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Count the packets that leave MCR out of order.
+"""Count the packets that leave MCR out of order, and the cost of each packet
+in the workers (instructions, CPU time, context switches).
 usage: order.py <label> <mcrd dir> <workers> <rounds>     (root)
 4 streams, 40,000 packets at 20,000/s. The sender stays on one CPU, or moves
 to another CPU every 20 packets."""
-import json, os, random, socket, struct, subprocess, sys, tempfile, threading, time
+import json, os, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 label, bindir, workers, rounds = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 COUNT, RATE, STREAMS = 40000, 20000, 4
 pid = os.getpid(); G, R, S = (f'{x}{pid}' for x in 'grs')
@@ -11,7 +12,7 @@ def sh(c): subprocess.run(c, shell=True, check=True)
 def ns(n):
     f = open(f'/run/netns/{n}'); os.setns(f.fileno(), os.CLONE_NEWNET)
 def trial(hop):
-    tmp = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(__file__))); p = None
+    tmp = tempfile.mkdtemp(); p = None
     try:
         for n in (G, R, S): sh(f'ip netns add {n}; ip -n {n} link set lo up')
         sh(f'ip -n {R} link add in0 type veth peer name src netns {G}; ip -n {R} link add out0 type veth peer name sink netns {S}')
@@ -36,6 +37,11 @@ def trial(hop):
             while True: rx.recv(99)
         except BlockingIOError: pass
         cpus = sorted(os.sched_getaffinity(0)); os.sched_setaffinity(0, {random.choice(cpus)})
+        tree = set(); 
+        for l in subprocess.run(['ip','netns','pids',R],capture_output=True,text=True).stdout.split():
+            if 'worker' in open(f'/proc/{l}/cmdline').read(): tree.add(l)
+        perf = subprocess.Popen(['perf','stat','-x,','-e','instructions,task-clock,context-switches','-p',','.join(tree)],stderr=subprocess.PIPE,text=True)
+        time.sleep(0.4)
         t0 = time.perf_counter()
         for k in range(COUNT):
             if hop and k % 20 == 0: os.sched_setaffinity(0, {random.choice(cpus)})
@@ -48,9 +54,19 @@ def trial(hop):
                 s, k = struct.unpack('!II', rx.recv(99)); got += 1
                 late += k < last[s]; last[s] = max(last[s], k)
         except socket.timeout: pass
+        perf.send_signal(2); out = perf.communicate()[1]; tot = {}
+        for l in out.splitlines():
+            f = l.split(',')
+            if len(f) > 2:
+                try: v = float(f[0])
+                except ValueError: continue
+                k = 'ins' if 'instr' in f[2] else 'clk' if 'clock' in f[2] else 'cs'
+                tot[k] = tot.get(k, 0) + v
+        print(f"ins/pkt {tot.get('ins',0)/COUNT:7.0f}  cpu us/pkt {tot.get('clk',0)*1000/COUNT:5.1f}  switches/pkt {tot.get('cs',0)/COUNT:4.2f} ", end='')
         print(f'{label:22} {"moving" if hop else "one CPU":8} lost {COUNT-got:5}  out of order {late:5}', flush=True)
     finally:
         if p: p.terminate(); p.wait()
+        shutil.rmtree(tmp)
         for n in (G, R, S): subprocess.run(f'ip netns del {n}', shell=True)
         ns_host()
 host = open('/proc/self/ns/net')
