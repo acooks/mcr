@@ -1248,6 +1248,107 @@ async fn test_output_admin_down_up_keeps_worker() -> Result<()> {
     admin_down_up("out0", "out0").await
 }
 
+/// (Link failures in the log) Purpose: an operator who finds a gap in the
+/// received packets can see in the log which interface failed, and for how
+/// long. Each way an interface can fail gives one warning when it goes and
+/// one line when it returns, for an input and for an output, and also when
+/// the rule has an altname. An interface that no rule uses gives none.
+#[tokio::test]
+async fn test_link_failures_are_logged() -> Result<()> {
+    require_root!();
+    const AWAY: Duration = Duration::from_millis(1500);
+    // The input is an altname of in0; the output is out0.
+    let (rig, _) = Rig::start_with(false, "lan0", "out0").await?;
+    // The lines about link failures since the last call.
+    let mut read = 0;
+    let mut new_lines = || -> Result<Vec<String>> {
+        let log = std::fs::read_to_string(rig.mcr.log_path())?;
+        let all: Vec<String> = log
+            .lines()
+            .filter(|l| l.contains("is down: no packets") || l.contains("is up again after"))
+            .map(String::from)
+            .collect();
+        let new = all[read..].to_vec();
+        read = all.len();
+        Ok(new)
+    };
+    assert_eq!(new_lines()?, [""; 0], "no link failed yet");
+
+    let check = |what: &str, name: &str, lines: Vec<String>| {
+        println!("[TEST] {what}: {lines:#?}");
+        assert_eq!(lines.len(), 2, "{what}: want one line for each change");
+        let [down, up] = [&lines[0], &lines[1]];
+        assert!(
+            down.contains("[Warning]") && down.contains(&format!("Interface '{name}' is down")),
+            "{what}: {down}"
+        );
+        let seconds: f64 = up
+            .split_once(&format!("Interface '{name}' is up again after "))
+            .and_then(|(_, rest)| rest.split(' ').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("{what}: {up}"));
+        // The kernel can hold back a change of the carrier for a second.
+        assert!((0.4..3.5).contains(&seconds), "{what}: {seconds} s");
+    };
+    // The peer of a veth takes its carrier away, as a pulled cable does.
+    for (what, dev, name) in [
+        ("input set down", "in0", "lan0"),
+        ("input loses its carrier", "src", "lan0"),
+        ("output set down", "out0", "out0"),
+        ("output loses its carrier", "sink", "out0"),
+    ] {
+        ip(&["link", "set", dev, "down"])?;
+        sleep(AWAY).await;
+        ip(&["link", "set", dev, "up"])?;
+        sleep(AWAY).await;
+        check(what, name, new_lines()?);
+    }
+    ip(&["link", "del", "sink"])?;
+    sleep(AWAY).await;
+    rb_veth("out0", MAC_OUT0, "sink", MAC_SINK)?;
+    sleep(AWAY).await;
+    check("output deleted and made again", "out0", new_lines()?);
+
+    rb_encap_leg()?;
+    ip(&["link", "del", "out1"])?;
+    sleep(AWAY).await;
+    assert_eq!(new_lines()?, [""; 0], "no rule uses out1");
+    Ok(())
+}
+
+/// (Link failures in the log, lost events) Purpose: a link failure is in the
+/// log also when the kernel had to drop the event that reported it, as when
+/// many links change at once. The supervisor is stopped while changes of
+/// another link fill its netlink queue; then the output goes down.
+#[tokio::test]
+async fn test_a_link_failure_is_logged_when_its_event_was_lost() -> Result<()> {
+    require_root!();
+    let (rig, _) = Rig::start(false).await?;
+    ip(&["link", "add", "other", "type", "dummy"])?;
+    let supervisor = Pid::from_raw(rig.mcr.pid() as i32);
+    kill(supervisor, Signal::SIGSTOP)?;
+    for _ in 0..300 {
+        ip(&["link", "set", "other", "up"])?;
+        ip(&["link", "set", "other", "down"])?;
+    }
+    ip(&["link", "set", "out0", "down"])?;
+    kill(supervisor, Signal::SIGCONT)?;
+    sleep(Duration::from_secs(1)).await;
+    let log = std::fs::read_to_string(rig.mcr.log_path())?;
+    assert!(log.contains("link events lost"), "no event was lost");
+    assert_eq!(log.matches("Interface 'out0' is down").count(), 1);
+
+    ip(&["link", "set", "out0", "up"])?;
+    sleep(Duration::from_secs(1)).await;
+    let log = std::fs::read_to_string(rig.mcr.log_path())?;
+    assert_eq!(log.matches("Interface 'out0' is up again after").count(), 1);
+    assert_eq!(
+        log.matches("Interface 'in0' is").count(),
+        0,
+        "in0 stayed up"
+    );
+    Ok(())
+}
+
 /// Capture device renamed away while alive and a new device created under
 /// its name, then the rule re-added: no ENETDOWN names the change (the old
 /// device lives on), so only the supervisor's ifindex comparison on the

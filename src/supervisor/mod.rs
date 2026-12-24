@@ -4,6 +4,7 @@
 mod actions;
 mod command_handler;
 mod event_subscription;
+mod link_log;
 mod netlink_monitor;
 mod pim_upstream;
 mod protocol_state;
@@ -23,14 +24,14 @@ use protocol_state::unix_timestamp;
 use worker_manager::WorkerManager;
 
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::time::Duration;
 
 use crate::config::Config;
-use crate::logging::{AsyncConsumer, Facility, Logger, MPSCRingBuffer};
+use crate::logging::{AsyncConsumer, Facility, Logger, MPSCRingBuffer, Severity};
 use crate::protocols::{ProtocolEvent, TimerRequest};
 use crate::{
     log_debug, log_error, log_info, log_warning, ForwardingRule, RelayCommand, WorkerResponse,
@@ -622,6 +623,40 @@ fn full_rule_set(
         Some(coordinator) => coordinator.compile_rules(),
         None => master_rules.lock().unwrap().values().cloned().collect(),
     }
+}
+
+/// The names of the input and output interfaces of all the rules.
+fn rule_interfaces(
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for rule in full_rule_set(master_rules, protocol_coordinator) {
+        names.extend(rule.outputs.iter().map(|o| o.interface.to_string()));
+        names.insert(rule.input_interface);
+    }
+    names
+}
+
+/// The current state of the interfaces with these names (primary or altname).
+fn rule_link_states(names: &HashSet<String>) -> Vec<netlink_monitor::LinkState> {
+    let links = socket_helpers::get_interfaces();
+    names
+        .iter()
+        .filter_map(|name| {
+            let up = match socket_helpers::get_interface_index(name) {
+                Ok(index) => {
+                    let link = links.iter().find(|l| l.index == index as u32)?;
+                    netlink_monitor::link_is_up(link.flags)
+                }
+                Err(_) => false,
+            };
+            Some(netlink_monitor::LinkState {
+                names: vec![name.clone()],
+                up,
+            })
+        })
+        .collect()
 }
 
 /// Send the full rule set to the workers of `interface` after they start.
@@ -2298,6 +2333,7 @@ pub async fn run(
     // retry of pending worker spawns when interfaces come up.
     let (_netlink_monitor_handle, mut netlink_rx) =
         netlink_monitor::spawn_netlink_monitor(supervisor_logger.clone());
+    let mut link_log = link_log::LinkLog::default();
 
     log_debug!(
         supervisor_logger,
@@ -2719,7 +2755,28 @@ pub async fn run(
             // Those that the tick already took wait in `wait_before_restart`,
             // which `link_events` wakes.
             Some(event) = netlink_rx.recv() => {
+                // After lost link events, the log takes the states as they are.
+                let states = match &event {
+                    netlink_monitor::InterfaceEvent::State(state) => vec![state.clone()],
+                    netlink_monitor::InterfaceEvent::Resync => {
+                        rule_link_states(&rule_interfaces(&master_rules, &protocol_coordinator))
+                    }
+                    _ => Vec::new(),
+                };
+                for state in &states {
+                    let changes = link_log.update(state, std::time::Instant::now(), || {
+                        rule_interfaces(&master_rules, &protocol_coordinator)
+                    });
+                    for change in changes {
+                        let severity = match change {
+                            link_log::LinkChange::Down(_) => Severity::Warning,
+                            link_log::LinkChange::Up(..) => Severity::Info,
+                        };
+                        supervisor_logger.log(severity, Facility::Supervisor, &change.to_string());
+                    }
+                }
                 match event {
+                netlink_monitor::InterfaceEvent::State(_) => {}
                 event @ (netlink_monitor::InterfaceEvent::Up(_)
                 | netlink_monitor::InterfaceEvent::Resync) => {
                     // Pending spawns for the interface that came up. After lost

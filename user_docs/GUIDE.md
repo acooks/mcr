@@ -284,6 +284,8 @@ Examples of the second change are a USB modem that you connect again and a WireG
 The recovery applies to input interfaces and to the outputs of Forward, Republish and Encap rules.
 A rule can name an interface by its primary name or by an altname.
 
+The log shows when the interface went down and for how long. See [Link Failures](./OPERATIONAL_GUIDE.md#link-failures).
+
 Some packets are lost during the recovery:
 
 - **Output:** Copies to that output are lost until the interface is back, and for up to about 0.3 s more. The other outputs lose nothing.

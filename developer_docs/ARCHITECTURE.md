@@ -299,6 +299,8 @@ The checks use the ifindex, not the name, because a rule can name an interface b
 
 The supervisor reaps the old worker before it starts the replacement. `PACKET_FANOUT` refuses a socket for a group whose members are bound to a different interface. The supervisor keeps a copy of each capture socket until it reaps the worker, so the old group closes when the supervisor has reaped all the old workers of the interface. The first replacement then makes a new group. While the interface is absent, the start of the new worker fails. The supervisor tries again with the backoff, and at once when netlink reports that the interface is back (`wait_before_restart` in `src/supervisor/worker_manager.rs`).
 
+The supervisor logs each failure of an interface that a rule uses (`src/supervisor/link_log.rs`). It takes the state from the flags in the netlink link messages, so a failure is in the log even if the link is up again when the supervisor reads the message. A link is up when it has `IFF_UP` and `IFF_RUNNING`. When the netlink receive queue overruns, the supervisor reads the current state of each interface instead.
+
 ## 9. Security and Privilege Model
 
 The [security document](../user_docs/SECURITY.md) owns the privilege model. This section describes the mechanism in the code.
