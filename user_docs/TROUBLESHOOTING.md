@@ -45,20 +45,23 @@ Failed to spawn worker for 'eth0' core 0: Failed to create AF_PACKET socket (wil
 
 ### An interface is not found
 
-**Symptom:** The log has `Interface not found: eth0`.
+**Symptom:** The log has `Interface 'eth0' does not exist; its workers start when it appears`, or `Interface not found: eth0`.
 
 **Cause:** A rule or a `pinning` entry names an interface that does not
 exist.
 
 - At start, the supervisor starts a worker for each interface in the
-  configuration file. If an interface does not exist, the supervisor stops.
+  configuration file. If an interface does not exist, the supervisor logs a
+  warning and continues. The rules of the other interfaces work.
 - After start, `mcrctl add` stores the rule, and its reply says that the rule
   is not active. The supervisor logs
-  `Failed to spawn worker for 'eth0' core 0: Interface not found: eth0` and
-  tries again later.
+  `Failed to spawn worker for 'eth0' core 0: Interface not found: eth0`.
 
-**Fix:** List the interfaces with `ip link show`. Use the correct name in the
-rule.
+In both cases, the supervisor tries again, and at once when the interface
+appears.
+
+**Fix:** If the interface comes later, do nothing. If the name is wrong, list
+the interfaces with `ip link show`, and use the correct name in the rule.
 
 ### `mcrctl` cannot connect
 

@@ -1442,6 +1442,83 @@ async fn test_ingress_up_while_its_worker_starts_is_received() -> Result<()> {
     Ok(())
 }
 
+/// Sends 20 packets to `group` on `src` and gives how many arrive at `sink`
+/// for `out_group`.
+fn relayed(src: &str, group: [u8; 4], sink: &str, out_group: [u8; 4]) -> Result<usize> {
+    let capture = Capture::open(sink)?;
+    for _ in 0..20 {
+        let packet = udp_datagram(RB_PEER, group.into(), 5000, b"feed");
+        inject_multicast(src, &packet)?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let got = capture.collect(Duration::from_millis(500));
+    let out_group = Ipv4Addr::from(out_group);
+    Ok(got.iter().filter(|p| ipv4_dst(p) == out_group).count())
+}
+
+/// Given a configuration file that names an absent input, an absent output
+/// and an absent interface in `pinning`, `mcrd` starts and relays the feed
+/// whose interfaces exist. When the absent input and output appear, their
+/// feeds start too, and the input gets the number of workers that
+/// --num-workers gives.
+///
+/// Authority: user decision. One absent interface must not stop the feeds of
+/// the others.
+#[tokio::test]
+async fn test_an_absent_interface_in_the_startup_file_stops_only_its_feeds() -> Result<()> {
+    require_root!();
+    let _ns = NetworkNamespace::enter()?;
+    _ns.enable_loopback().await?;
+    rb_veth("src0", MAC_SRC, "in0", MAC_IN0)?;
+    rb_veth("out0", MAC_OUT0, "sink0", MAC_SINK)?;
+    ip(&["addr", "add", "10.8.0.1/24", "dev", "out0"])?;
+    let mcr = McrInstance::builder()
+        .config_content(
+            r#"{ pinning: { gone0: [0] }, rules: [
+                { input: { interface: "in0", group: "239.1.1.1", port: 5000 },
+                  outputs: [ { interface: "out0", group: "239.2.2.1", port: 5000 } ] },
+                { input: { interface: "late_in", group: "239.1.1.2", port: 5000 },
+                  outputs: [ { interface: "out0", group: "239.2.2.2", port: 5000 } ] },
+                { input: { interface: "in0", group: "239.1.1.3", port: 5000 },
+                  outputs: [ { interface: "late_out", group: "239.2.2.3", port: 5000 } ] },
+            ] }"#,
+        )
+        .num_workers(2)
+        .start_async()
+        .await
+        .context("mcrd did not start")?;
+    sleep(Duration::from_secs(1)).await;
+
+    let first = || relayed("src0", [239, 1, 1, 1], "sink0", [239, 2, 2, 1]);
+    assert_eq!(first()?, 20, "the feed whose interfaces exist");
+    let log = std::fs::read_to_string(mcr.log_path())?;
+    for name in ["late_in", "late_out", "gone0"] {
+        let line = format!("Interface '{name}' does not exist");
+        assert_eq!(log.matches(&line).count(), 1, "{line}\n{log}");
+    }
+
+    rb_veth("late_src", MAC_SRC, "late_in", MAC_IN0)?;
+    rb_veth("late_out", MAC_OUT1, "late_sink", MAC_SINK1)?;
+    ip(&["addr", "add", "10.8.1.1/24", "dev", "late_out"])?;
+    sleep(Duration::from_secs(2)).await;
+
+    let late_in = relayed("late_src", [239, 1, 1, 2], "sink0", [239, 2, 2, 2])?;
+    assert_eq!(late_in, 20, "the feed whose input appeared");
+    let late_out = relayed("src0", [239, 1, 1, 3], "late_sink", [239, 2, 2, 3])?;
+    assert_eq!(late_out, 20, "the feed whose output appeared");
+    assert_eq!(first()?, 20, "the first feed, after the others appeared");
+    let workers = ControlClient::new(mcr.control_socket())
+        .list_workers()
+        .await?;
+    let running = workers
+        .iter()
+        .filter(|w| w.interface.as_deref() == Some("late_in"))
+        .filter(|w| matches!(w.status, WorkerStatus::Running))
+        .count();
+    assert_eq!(running, 2, "workers of the input that appeared");
+    Ok(())
+}
+
 /// (D, output by altname) As the output case, with the rule naming out0 by
 /// an altname. if_indextoname returns the primary name only, so a check that
 /// compares it with the rule's name would call every altname-named output

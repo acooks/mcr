@@ -180,6 +180,7 @@ The service runs this command:
 
 The configuration file must exist, or the supervisor does not start.
 The example file in step 1 contains no active rules.
+An interface that a rule names can be absent at the start. The supervisor logs a warning, and the rule works when the interface appears.
 
 On Fedora, you can build and install a package instead of steps 1 to 3. The build needs `rpm-build`, `cargo` and network access:
 

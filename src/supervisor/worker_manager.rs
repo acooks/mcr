@@ -845,6 +845,9 @@ impl WorkerManager {
 
     /// Spawn workers for an interface (if not already spawned).
     ///
+    /// If the interface does not exist, its workers become pending spawns: the
+    /// health tick starts them when it appears. Any other failure is an error.
+    ///
     /// Note: This method holds &mut self across .await points. It is safe to call
     /// from contexts that don't need to remain responsive (e.g. startup), but
     /// should NOT be called from inside the main select! loop. Use
@@ -860,9 +863,28 @@ impl WorkerManager {
             None => return Ok(false),
         };
 
+        let mut absent = false;
         for core_id in core_ids {
-            self.spawn_data_plane_for_interface(interface, core_id)
-                .await?;
+            let Err(e) = self
+                .spawn_data_plane_for_interface(interface, core_id)
+                .await
+            else {
+                continue;
+            };
+            if socket_helpers::get_interface_index(interface).is_ok() {
+                return Err(e);
+            }
+            self.track_failed_spawn(interface, core_id);
+            absent = true;
+        }
+        if absent {
+            log_warning!(
+                self.logger,
+                Facility::Supervisor,
+                &format!(
+                    "Interface '{interface}' does not exist; its workers start when it appears"
+                )
+            );
         }
 
         Ok(true)
