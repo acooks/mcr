@@ -130,6 +130,11 @@ mcrctl add --input-interface eth0 --input-group 239.1.1.1 --input-port 5000 \
 
 Find the counter that increases, then go to its entry.
 
+### The log says that an interface is down
+
+MCR relays nothing from or to an interface that is down.
+See [Link Failures](./OPERATIONAL_GUIDE.md#link-failures).
+
 ### There are no `[STATS]` lines for the interface
 
 **Cause:** A worker logs only when a counter changes. No frame got to the
