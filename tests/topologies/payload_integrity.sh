@@ -28,7 +28,7 @@ PACKET_SIZE=1400  # Standard MTU-safe size
 PAYLOAD_SIZE=$((PACKET_SIZE - 4))  # 4 bytes for sequence number
 PACKET_COUNT=75000  # Fixed packet count for reproducibility
 TOTAL_BYTES=$((PACKET_COUNT * PAYLOAD_SIZE))  # ~104MB
-SEND_RATE=50000  # 50k pps
+SEND_RATE=50000  # Upper limit; making the payloads in Python is slower than this
 
 RECV_FILE="/tmp/integrity_received.dat"
 
@@ -59,6 +59,7 @@ ip netns exec "$NETNS" python3 << RECV_SCRIPT &
 import socket
 import struct
 import sys
+import time
 
 RECV_FILE = "/tmp/integrity_received.dat"
 PACKET_SIZE = $PACKET_SIZE
@@ -68,10 +69,14 @@ EXPECTED_PACKETS = $PACKET_COUNT
 # Create multicast socket
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-# Room for tens of thousands of packets, so that a pause of this program does
-# not lose any. The default holds about 5 ms of them.
+# Room for tens of thousands of packets. The default holds about 92, and on a
+# busy host two things overflow it: this program waits for a CPU, or MCR waits
+# for one and then sends the packets that queued up in one burst.
 SO_RCVBUFFORCE = 33
 sock.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 64 * 1024 * 1024)
+# The kernel gives each packet the time it reached this socket
+SO_TIMESTAMPNS = 35
+sock.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
 sock.bind(("", 5002))
 
 # Join multicast group
@@ -83,13 +88,25 @@ sock.settimeout(10.0)  # 10 second timeout
 
 received = {}
 packets_received = 0
+last_arrival = None
+max_arrival_gap = 0
+max_read_delay = 0
 
 print(f"Receiver waiting for {EXPECTED_PACKETS} packets...", file=sys.stderr)
 
 try:
     while packets_received < EXPECTED_PACKETS:
         try:
-            data, addr = sock.recvfrom(2048)
+            data, control, _, _ = sock.recvmsg(2048, socket.CMSG_SPACE(16))
+            read_time = time.time_ns()
+            for level, kind, value in control:
+                if level == socket.SOL_SOCKET and kind == SO_TIMESTAMPNS:
+                    sec, nsec = struct.unpack("@qq", value)
+                    arrival = sec * 10**9 + nsec
+                    max_read_delay = max(max_read_delay, read_time - arrival)
+                    if last_arrival is not None:
+                        max_arrival_gap = max(max_arrival_gap, arrival - last_arrival)
+                    last_arrival = arrival
             if len(data) < 4:
                 continue
 
@@ -109,6 +126,15 @@ except KeyboardInterrupt:
     pass
 
 print(f"Total received: {packets_received} packets", file=sys.stderr)
+
+# Which side paused: a long gap between arrivals is a pause of the sender or
+# of MCR, a long wait in the socket buffer is a pause of this program.
+SO_MEMINFO = 55
+SK_MEMINFO_DROPS = 8
+meminfo = struct.unpack("@9I", sock.getsockopt(socket.SOL_SOCKET, SO_MEMINFO, 36))
+print(f"Dropped at the receiver's socket: {meminfo[SK_MEMINFO_DROPS]} packets", file=sys.stderr)
+print(f"Longest gap between arrivals: {max_arrival_gap / 1e6:.1f} ms", file=sys.stderr)
+print(f"Longest wait in the socket buffer: {max_read_delay / 1e6:.1f} ms", file=sys.stderr)
 
 # Reassemble in order
 with open(RECV_FILE, "wb") as f:
@@ -277,8 +303,8 @@ else
         MISSING) echo "Packets are missing; the packets that arrived are unchanged" ;;
         *) echo "The checksums do not match" ;;
     esac
-    # The counters show whether MCR or the receiver lost the packets. MCR
-    # writes its totals when it stops.
+    # The totals of MCR and the socket drops above show where the packets were
+    # lost. MCR writes its totals when it stops.
     kill -TERM "$mcr_PID" 2>/dev/null || true
     for _ in {1..50}; do
         grep -q 'STATS:Egress FINAL' /tmp/mcr_integrity.log && break
