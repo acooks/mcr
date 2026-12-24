@@ -1,0 +1,77 @@
+name: CI Noise Experiment
+permissions:
+  contents: read
+
+# How much does MCR's speed vary on GitHub's machines? This has no pass mark:
+# see tests/performance/ci_noise/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds on each machine (about 20 s each)
+        default: '20'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'tests/performance/ci_noise/**'
+      - '.github/workflows/ci-noise.yml'
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo build --release --locked --bins
+    - uses: actions/upload-artifact@v4
+      with:
+        name: binaries
+        path: |
+          target/release/mcrd
+          target/release/mcrgen
+          target/release/mcrctl
+
+  measure:
+    name: Measure
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: binaries
+        path: A
+    - name: Measure
+      env:
+        ROUNDS: ${{ inputs.rounds || '20' }}
+      run: |
+        sudo apt-get update -q && sudo apt-get install -yq strace
+        lscpu | grep -E 'Model name|Thread|^CPU\(s\)'
+        chmod +x A/*
+        mkdir B && cp A/mcrd B/
+        sudo python3 tests/performance/ci_noise/measure.py A B "$ROUNDS" "machine-${{ matrix.machine }}.csv"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: machine-${{ matrix.machine }}
+        path: machine-*
+
+  report:
+    name: Report
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: machine-*
+        merge-multiple: true
+    - run: python3 tests/performance/ci_noise/report.py machine-*.csv | tee -a "$GITHUB_STEP_SUMMARY"
