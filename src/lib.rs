@@ -162,7 +162,13 @@ impl std::fmt::Display for RuleSource {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum WorkerStatus {
     Running,
-    Restarting { backoff_ms: u64 },
+    Restarting {
+        backoff_ms: u64,
+        /// The interface of the worker, if it does not exist: the worker
+        /// starts when it appears.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting_for_interface: Option<String>,
+    },
 }
 
 /// A data plane worker's packet counters since it started.

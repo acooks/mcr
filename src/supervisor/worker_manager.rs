@@ -1230,6 +1230,12 @@ impl WorkerManager {
     ///
     /// Includes both running workers and workers currently being restarted.
     pub(super) fn get_worker_info(&self) -> Vec<crate::WorkerInfo> {
+        let restarting = |interface: &str, backoff_ms| crate::WorkerStatus::Restarting {
+            backoff_ms,
+            waiting_for_interface: socket_helpers::get_interface_index(interface)
+                .is_err()
+                .then(|| interface.to_string()),
+        };
         let mut info: Vec<crate::WorkerInfo> = self
             .workers
             .values()
@@ -1241,7 +1247,7 @@ impl WorkerManager {
                     core_id: Some(*core_id),
                     interface: Some(interface.clone()),
                     status: if w.stopping {
-                        crate::WorkerStatus::Restarting { backoff_ms: 0 }
+                        restarting(interface, 0)
                     } else {
                         crate::WorkerStatus::Running
                     },
@@ -1256,9 +1262,7 @@ impl WorkerManager {
                 worker_type: "DataPlane".to_string(),
                 core_id: Some(*core_id),
                 interface: Some(interface.clone()),
-                status: crate::WorkerStatus::Restarting {
-                    backoff_ms: *backoff_ms,
-                },
+                status: restarting(interface, *backoff_ms),
             });
         }
 

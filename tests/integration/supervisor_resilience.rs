@@ -1462,8 +1462,10 @@ fn relayed(src: &str, group: [u8; 4], sink: &str, out_group: [u8; 4]) -> Result<
 /// feeds start too, and the input gets the number of workers that
 /// --num-workers gives.
 ///
-/// Authority: user decision. One absent interface must not stop the feeds of
-/// the others.
+/// While an interface is absent, `list-workers` names it for each worker that
+/// waits for it, and for no other worker.
+///
+/// Authority: developer_docs/decisions/003_absent_interfaces.md
 #[tokio::test]
 async fn test_an_absent_interface_in_the_startup_file_stops_only_its_feeds() -> Result<()> {
     require_root!();
@@ -1497,6 +1499,29 @@ async fn test_an_absent_interface_in_the_startup_file_stops_only_its_feeds() -> 
         assert_eq!(log.matches(&line).count(), 1, "{line}\n{log}");
     }
 
+    let client = ControlClient::new(mcr.control_socket());
+    let waiting = |workers: Vec<multicast_relay::WorkerInfo>| {
+        let mut names: Vec<_> = workers
+            .into_iter()
+            .filter_map(|w| match w.status {
+                WorkerStatus::Restarting {
+                    waiting_for_interface: name @ Some(_),
+                    ..
+                } => {
+                    assert_eq!(name, w.interface);
+                    name
+                }
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        waiting(client.list_workers().await?),
+        ["gone0", "late_in", "late_in", "late_out", "late_out"]
+    );
+
     rb_veth("late_src", MAC_SRC, "late_in", MAC_IN0)?;
     rb_veth("late_out", MAC_OUT1, "late_sink", MAC_SINK1)?;
     ip(&["addr", "add", "10.8.1.1/24", "dev", "late_out"])?;
@@ -1507,15 +1532,14 @@ async fn test_an_absent_interface_in_the_startup_file_stops_only_its_feeds() -> 
     let late_out = relayed("src0", [239, 1, 1, 3], "late_sink", [239, 2, 2, 3])?;
     assert_eq!(late_out, 20, "the feed whose output appeared");
     assert_eq!(first()?, 20, "the first feed, after the others appeared");
-    let workers = ControlClient::new(mcr.control_socket())
-        .list_workers()
-        .await?;
+    let workers = client.list_workers().await?;
     let running = workers
         .iter()
         .filter(|w| w.interface.as_deref() == Some("late_in"))
         .filter(|w| matches!(w.status, WorkerStatus::Running))
         .count();
     assert_eq!(running, 2, "workers of the input that appeared");
+    assert_eq!(waiting(workers), ["gone0"]);
     Ok(())
 }
 

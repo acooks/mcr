@@ -58,7 +58,8 @@ exist.
   `Failed to spawn worker for 'eth0' core 0: Interface not found: eth0`.
 
 In both cases, the supervisor tries again, and at once when the interface
-appears.
+appears. Until then, `mcrctl list-workers` shows `waiting_for_interface` for
+the workers of the interface.
 
 **Fix:** If the interface comes later, do nothing. If the name is wrong, list
 the interfaces with `ip link show`, and use the correct name in the rule.
