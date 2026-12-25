@@ -122,7 +122,7 @@ pub enum ConfigAction {
         #[arg(long)]
         replace: bool,
     },
-    /// Save running configuration to a file
+    /// Save the running configuration to a file. The previous file stays as <FILE>.bak
     Save {
         /// Path to save configuration to
         #[arg(long)]

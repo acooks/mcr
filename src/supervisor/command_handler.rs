@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use super::{ForwardingRule, RelayCommand};
+use super::{ForwardingRule, RelayCommand, RunningConfig};
 use crate::validation;
 
 /// Action that may need to be taken after handling a supervisor command
@@ -87,7 +87,7 @@ fn validate_port(port: u16, context: &str) -> Result<(), String> {
 /// * `facility_min_levels` - Per-facility log level overrides
 /// * `worker_stats` - Latest stats from all data plane workers (keyed by PID)
 /// * `startup_config_path` - Path to startup config file (if mcrd started with --config)
-/// * `startup_config` - The startup config (for GetConfig to return protocol configs)
+/// * `running_config` - The running configuration without the rules, for GetConfig and SaveConfig
 ///
 /// # Returns
 /// A tuple of (Response to send to client, Action to take)
@@ -102,7 +102,7 @@ pub fn handle_supervisor_command(
     >,
     worker_stats: &Mutex<HashMap<u32, crate::WorkerReport>>,
     startup_config_path: Option<&PathBuf>,
-    startup_config: Option<&crate::Config>,
+    running_config: Option<&RunningConfig>,
 ) -> (crate::Response, CommandAction) {
     use crate::{Response, SupervisorCommand};
     use std::sync::atomic::Ordering;
@@ -697,22 +697,10 @@ pub fn handle_supervisor_command(
         }
 
         SupervisorCommand::GetConfig => {
-            // Return current running configuration
-            // Merge startup config (for protocol settings) with current forwarding rules
-            let rules = master_rules.lock().unwrap();
-            let rules_vec: Vec<crate::ForwardingRule> = rules.values().cloned().collect();
-
-            let config = if let Some(base_config) = startup_config {
-                // Clone the startup config and update with current rules
-                let mut config = base_config.clone();
-                config.rules = rules_vec
-                    .iter()
-                    .map(crate::ConfigRule::from_forwarding_rule)
-                    .collect();
-                config
-            } else {
-                // No startup config, just return rules-only config
-                crate::Config::from_forwarding_rules(&rules_vec)
+            let rules = master_rules.lock().unwrap().values().cloned().collect();
+            let config = match running_config {
+                Some(running) => running.with_rules(rules),
+                None => RunningConfig::new(None).with_rules(rules),
             };
             (Response::Config(config), CommandAction::None)
         }
@@ -788,33 +776,31 @@ pub fn handle_supervisor_command(
         }
 
         SupervisorCommand::SaveConfig { path } => {
-            // Save running config to a file
-            let rules = master_rules.lock().unwrap();
-            let rules_vec: Vec<crate::ForwardingRule> = rules.values().cloned().collect();
-            let config = crate::Config::from_forwarding_rules(&rules_vec);
-            drop(rules);
-
             // Use explicit path, or fall back to startup config path
-            let save_path = path.as_ref().or(startup_config_path);
-
-            match save_path {
-                Some(p) => match config.save_to_file(p) {
-                    Ok(()) => (
-                        Response::Success(format!("Configuration saved to {}", p.display())),
-                        CommandAction::None,
-                    ),
-                    Err(e) => (
-                        Response::Error(format!("Failed to save configuration: {}", e)),
-                        CommandAction::None,
-                    ),
-                },
-                None => (
+            let (Some(path), Some(running)) =
+                (path.as_ref().or(startup_config_path), running_config)
+            else {
+                return (
                     Response::Error(
                         "No path specified and mcrd was not started with --config".to_string(),
                     ),
                     CommandAction::None,
-                ),
-            }
+                );
+            };
+            let rules = master_rules.lock().unwrap().values().cloned().collect();
+            let response = match running.save(rules, path) {
+                Ok(None) => Response::Success(format!("Configuration saved to {}", path.display())),
+                Ok(Some(backup)) => Response::Success(format!(
+                    "Configuration saved to {}. The previous file is {}",
+                    path.display(),
+                    backup.display()
+                )),
+                Err(e) => Response::Error(format!(
+                    "Configuration not saved, {} is unchanged: {e:#}",
+                    path.display()
+                )),
+            };
+            (response, CommandAction::None)
         }
 
         SupervisorCommand::CheckConfig { config } => {
