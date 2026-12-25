@@ -1465,6 +1465,88 @@ async fn test_cli_config_save_to_startup_path() -> Result<()> {
     Ok(())
 }
 
+/// After changes with `mcrctl` and a save, a restart gives the same
+/// configuration, including an interface that is absent. What a file cannot
+/// hold makes the save fail, and the startup file stays as it was.
+#[tokio::test]
+async fn test_a_restart_from_the_saved_file_keeps_the_running_configuration() -> Result<()> {
+    require_root!();
+    let _ns = NetworkNamespace::enter()?;
+    _ns.enable_loopback().await?;
+    let _veth = VethPair::create("veth0", "veth0p")
+        .await?
+        .set_addr("veth0", "10.0.0.1/24")
+        .await?
+        .up()
+        .await?;
+
+    let mcr = McrInstance::builder()
+        .config_content(
+            r#"{
+            pinning: { veth0: [0] },
+            multicast_ttl: 5,
+            rules: [{ name: "feed", input: { interface: "veth0", group: "239.1.1.1", port: 5000 },
+                      outputs: [{ group: "239.2.2.2", port: 6000, interface: "lo" }] }],
+            pim: { enabled: true, interfaces: [{ name: "veth0", dr_priority: 7 }, { name: "absent0" }] },
+        }"#,
+        )
+        .start_async()
+        .await?;
+    let ctl = |args: &str| {
+        let args: Vec<&str> = args.split_whitespace().collect();
+        run_mcrctl(mcr.control_socket(), &args)
+    };
+    for change in [
+        "pim set-rp --group 239.0.0.0/8 --rp 10.0.0.9",
+        "igmp enable-querier --interface veth0",
+        "msdp add-peer --address 10.0.0.2",
+        "add --name second --input-interface veth0 --input-group 239.1.1.2 --input-port 5000 --outputs 239.2.2.3:6000:lo",
+    ] {
+        let reply = ctl(change)?;
+        assert!(reply.contains("Success"), "{change}: {reply}");
+    }
+    let running = ctl("config show")?;
+    for part in [
+        "absent0",
+        "239.0.0.0/8",
+        "\"veth0\"",
+        "10.0.0.2",
+        "second",
+        "pinning",
+    ] {
+        assert!(running.contains(part), "no {part} in {running}");
+    }
+    let file = mcr.config_path().context("no startup file")?.to_path_buf();
+    let before = std::fs::read_to_string(&file)?;
+
+    // A static RPF route has no place in a file.
+    let reply = ctl("pim add-rpf-route --source 10.9.9.9 --interface veth0")?;
+    assert!(reply.contains("Success"), "{reply}");
+    let reply = ctl("config save")?;
+    assert!(
+        reply.contains("Error") && reply.contains("10.9.9.9"),
+        "{reply}"
+    );
+    assert_eq!(std::fs::read_to_string(&file)?, before);
+
+    ctl("pim clear-rpf-routes")?;
+    let reply = ctl("config save")?;
+    assert!(reply.contains("Success"), "{reply}");
+    let saved = std::fs::read_to_string(&file)?;
+    drop(mcr);
+
+    let again = McrInstance::builder()
+        .config_content(&saved)
+        .start_async()
+        .await
+        .context("mcrd did not start from the saved file")?;
+    assert_eq!(
+        run_mcrctl(again.control_socket(), &["config", "show"])?,
+        running
+    );
+    Ok(())
+}
+
 /// Test: mcrctl config save without startup path returns error
 ///
 /// Start mcrd without --config, then call `config save` without explicit path.

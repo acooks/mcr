@@ -96,7 +96,7 @@ impl Default for PimInterfaceConfig {
 }
 
 /// Clear the bits of `addr` after the first `prefix_len` bits.
-fn mask_prefix(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+pub(crate) fn mask_prefix(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
     let mask = u32::MAX
         .checked_shl(32 - u32::from(prefix_len.min(32)))
         .unwrap_or(0);
