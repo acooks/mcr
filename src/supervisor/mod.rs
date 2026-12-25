@@ -1792,7 +1792,7 @@ async fn handle_client(
     );
 
     // Use the extracted, testable command handler
-    let (response, action) = handle_supervisor_command(
+    let (mut response, action) = handle_supervisor_command(
         command,
         &master_rules,
         &worker_map_temp,
@@ -1802,6 +1802,12 @@ async fn handle_client(
         startup_config_path.as_ref(),
         startup_config.as_ref().as_ref(),
     );
+    if let crate::Response::Workers(workers) = &mut response {
+        // The map above has one entry for each PID, and each worker that waits
+        // for its start has PID 0: show all of them.
+        *workers = worker_info;
+        workers.sort_by(|a, b| (&a.interface, a.core_id).cmp(&(&b.interface, b.core_id)));
+    }
 
     // Log ruleset hash for drift detection if rules changed
     if matches!(

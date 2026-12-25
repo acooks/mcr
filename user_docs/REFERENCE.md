@@ -270,7 +270,18 @@ The workers also write these counters to the log. The [Operational Guide](./OPER
 
 ### Workers and health
 
-`mcrctl list-workers` shows `pid`, `worker_type`, `core_id`, `interface` and `status` for each worker. The status is `Running` or `Restarting`.
+`mcrctl list-workers` shows `pid`, `worker_type`, `core_id`, `interface` and `status` for each worker. The status is `Running` or `Restarting`. If a worker waits for an interface that does not exist, `Restarting` also has `waiting_for_interface` with the name of the interface:
+
+```json
+"status": {
+  "Restarting": {
+    "backoff_ms": 16000,
+    "waiting_for_interface": "eth1"
+  }
+}
+```
+
+The worker starts when the interface appears. If the name is wrong, correct the rule.
 
 `mcrctl ping` gets `pong` from the supervisor. The supervisor also sends a ping to each worker.
 
