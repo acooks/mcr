@@ -95,6 +95,8 @@ The builder has these options:
 `start()` waits a maximum of 5 seconds for the control socket.
 The instance writes the standard output and standard error of `mcrd` to `/tmp/test_mcr_<pid>_<n>.log`.
 `log_path()` returns that path.
+The test process removes its log files when it exits, if all its tests passed.
+If a test failed, it keeps all of them.
 When the instance goes out of scope, it kills `mcrd` and removes the control socket.
 
 `shutdown_and_get_stats()` does these steps:
@@ -172,7 +174,7 @@ async fn test_my_feature() -> Result<()> {
 
 ## Debug a failed test
 
-1. Read the log file `/tmp/test_mcr_<pid>_<n>.log`.
+1. Read the log file `/tmp/test_mcr_<pid>_<n>.log`. Run only the failed test to get only its log files.
 2. Make sure that `target/release/` holds current binaries. Run `just build-release`.
 3. Make sure that the test runs as root with `--test-threads=1`.
 4. Add `--nocapture` to see the output of the test.

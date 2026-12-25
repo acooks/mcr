@@ -38,6 +38,40 @@ use tempfile::NamedTempFile;
 
 static INSTANCE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+fn log_file_path(pid: u32, instance_id: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/test_mcr_{pid}_{instance_id}.log"))
+}
+
+/// Makes this test process remove the logs of its instances when it exits
+/// with status 0. If a test fails, the status is not 0 and all logs of the
+/// run stay.
+///
+/// `McrInstance` cannot do this when it is dropped: a test that fails with
+/// `?` returns an error, which a destructor does not see.
+fn remove_logs_if_the_run_passes() {
+    extern "C" {
+        // glibc: `atexit` with the exit status
+        fn on_exit(
+            function: extern "C" fn(libc::c_int, *mut libc::c_void),
+            arg: *mut libc::c_void,
+        ) -> libc::c_int;
+    }
+    extern "C" fn remove_logs(status: libc::c_int, _: *mut libc::c_void) {
+        if status == 0 {
+            // A process that a test forked has another PID, so it finds none.
+            for id in 0..INSTANCE_COUNTER.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_file(log_file_path(std::process::id(), id));
+            }
+        }
+    }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `remove_logs` has the signature that on_exit(3) needs, lives as
+    // long as the process and does not use its argument.
+    REGISTER.call_once(|| unsafe {
+        on_exit(remove_logs, std::ptr::null_mut());
+    });
+}
+
 /// Builder for configuring an McrInstance
 #[derive(Default)]
 pub struct McrInstanceBuilder {
@@ -127,7 +161,8 @@ impl McrInstance {
         let pid = std::process::id();
 
         let control_socket = PathBuf::from(format!("/tmp/test_mcr_{}_{}.sock", pid, instance_id));
-        let log_file = PathBuf::from(format!("/tmp/test_mcr_{}_{}.log", pid, instance_id));
+        remove_logs_if_the_run_passes();
+        let log_file = log_file_path(pid, instance_id);
 
         // Clean up any existing files
         let _ = std::fs::remove_file(&control_socket);
@@ -259,7 +294,8 @@ impl McrInstance {
         let pid = std::process::id();
 
         let control_socket = PathBuf::from(format!("/tmp/test_mcr_{}_{}.sock", pid, instance_id));
-        let log_file = PathBuf::from(format!("/tmp/test_mcr_{}_{}.log", pid, instance_id));
+        remove_logs_if_the_run_passes();
+        let log_file = log_file_path(pid, instance_id);
 
         // Clean up any existing files
         let _ = std::fs::remove_file(&control_socket);
