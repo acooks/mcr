@@ -666,6 +666,12 @@ async fn main() -> Result<()> {
 
         let response: Response = serde_json::from_slice(&response_bytes)?;
         println!("{}", serde_json::to_string_pretty(&response)?);
+        if matches!(
+            response,
+            Response::Error(_) | Response::ConfigValidation { valid: false, .. }
+        ) {
+            std::process::exit(1);
+        }
     }
 
     Ok(())
