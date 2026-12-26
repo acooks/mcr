@@ -657,6 +657,9 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        // Only the supervisor ends the stream: it refused the subscription or
+        // it is gone. The user stops the command with a signal.
+        anyhow::bail!("the supervisor ended the subscription");
     } else {
         // Normal command - shutdown write side and read single response
         stream.shutdown().await?;
@@ -666,6 +669,7 @@ async fn main() -> Result<()> {
 
         let response: Response = serde_json::from_slice(&response_bytes)?;
         println!("{}", serde_json::to_string_pretty(&response)?);
+        // The reply is on stdout; the exit status tells a script to look at it.
         if matches!(
             response,
             Response::Error(_) | Response::ConfigValidation { valid: false, .. }
