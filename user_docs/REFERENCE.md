@@ -140,6 +140,14 @@ mcrctl [--socket-path <PATH>] <COMMAND>
 
 `mcrctl` prints the response of the supervisor as JSON.
 
+| Exit status | Meaning |
+| :---------- | :------ |
+| 0 | The supervisor accepted the command. |
+| 1 | The command failed. Examples: the response is an `Error`, `config check` found that the file is not valid, or there is no connection to the supervisor. |
+| 2 | An option or an argument of the command is not correct. |
+
+If the supervisor refuses a command, the response with the reason is on standard output. Other errors are on standard error. The removal of a rule that does not exist is not an error.
+
 | Command | Description |
 | :------ | :---------- |
 | `add` | Add a rule. |
@@ -365,6 +373,8 @@ These commands show and change IGMP, PIM-SM and MSDP state. [Protocol Capabiliti
 | `mcrctl msdp remove-peer --address <ADDRESS>` | Remove an MSDP peer. MCR closes the session with the peer and removes the SA cache entries learned from it. |
 | `mcrctl msdp clear-sa-cache` | Remove all entries of the MSDP SA cache. |
 | `mcrctl subscribe [--events <LIST>]` | Print protocol events until you stop the command. |
+
+If the supervisor stops, `subscribe` ends with status 1.
 
 The event types of `subscribe` are `igmp`, `pim-neighbor`, `pim-route` and `msdp`, with commas between them. The default is all four.
 

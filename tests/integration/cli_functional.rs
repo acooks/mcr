@@ -62,6 +62,24 @@ fn run_mcrctl_expect_failure(socket_path: &Path, args: &[&str]) -> Result<String
     Ok(String::from_utf8_lossy(&output.stderr).to_string())
 }
 
+/// Run an mcrctl command that must exit with status 1 because of the reply of
+/// the supervisor. Return the reply, which is on stdout as for any command.
+fn run_mcrctl_refused(socket_path: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new(get_mcrctl_path())
+        .arg("--socket-path")
+        .arg(socket_path)
+        .args(args)
+        .output()
+        .context("Failed to execute mcrctl")?;
+    let reply = String::from_utf8_lossy(&output.stdout).to_string();
+    anyhow::ensure!(
+        output.status.code() == Some(1),
+        "expected exit status 1, got {}: {reply}",
+        output.status
+    );
+    Ok(reply)
+}
+
 /// Get the path to mcrctl binary
 fn get_mcrctl_path() -> std::path::PathBuf {
     let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -772,7 +790,7 @@ async fn test_cli_config_check_duplicate_rules() -> Result<()> {
     )?;
     temp.flush()?;
 
-    let output = run_mcrctl(
+    let output = run_mcrctl_refused(
         mcr.control_socket(),
         &["config", "check", "--file", temp.path().to_str().unwrap()],
     )?;
@@ -818,7 +836,7 @@ async fn test_cli_config_check_invalid_interface() -> Result<()> {
     )?;
     temp.flush()?;
 
-    let output = run_mcrctl(
+    let output = run_mcrctl_refused(
         mcr.control_socket(),
         &["config", "check", "--file", temp.path().to_str().unwrap()],
     )?;
@@ -864,7 +882,7 @@ async fn test_cli_config_check_invalid_port() -> Result<()> {
     )?;
     temp.flush()?;
 
-    let output = run_mcrctl(
+    let output = run_mcrctl_refused(
         mcr.control_socket(),
         &["config", "check", "--file", temp.path().to_str().unwrap()],
     )?;
@@ -950,7 +968,7 @@ async fn test_cli_config_check_empty_pinning() -> Result<()> {
     )?;
     temp.flush()?;
 
-    let output = run_mcrctl(
+    let output = run_mcrctl_refused(
         mcr.control_socket(),
         &["config", "check", "--file", temp.path().to_str().unwrap()],
     )?;
@@ -1301,8 +1319,8 @@ async fn test_cli_config_load_invalid() -> Result<()> {
     )?;
     temp.flush()?;
 
-    // config load returns success with Error response in JSON
-    let output = run_mcrctl(
+    // The reply is an Error in JSON, and the exit status is 1
+    let output = run_mcrctl_refused(
         mcr.control_socket(),
         &["config", "load", "--file", temp.path().to_str().unwrap()],
     )?;
@@ -1522,7 +1540,7 @@ async fn test_a_restart_from_the_saved_file_keeps_the_running_configuration() ->
     // A static RPF route has no place in a file.
     let reply = ctl("pim add-rpf-route --source 10.9.9.9 --interface veth0")?;
     assert!(reply.contains("Success"), "{reply}");
-    let reply = ctl("config save")?;
+    let reply = run_mcrctl_refused(mcr.control_socket(), &["config", "save"])?;
     assert!(
         reply.contains("Error") && reply.contains("10.9.9.9"),
         "{reply}"
@@ -1565,7 +1583,7 @@ async fn test_cli_config_save_no_path_error() -> Result<()> {
     sleep(Duration::from_millis(300)).await;
 
     // Try to save config without specifying --file
-    let save_output = run_mcrctl(mcr.control_socket(), &["config", "save"])?;
+    let save_output = run_mcrctl_refused(mcr.control_socket(), &["config", "save"])?;
 
     // Should return error about no path
     assert!(
@@ -1643,5 +1661,46 @@ async fn test_cli_ping_worker_count_accuracy() -> Result<()> {
     }
 
     println!("[TEST] Ping worker count accuracy PASSED");
+    Ok(())
+}
+
+/// Given a running `mcrctl subscribe`, when the supervisor stops, the command
+/// ends with status 1: a script that watches events must not take the silence
+/// for "no events".
+#[tokio::test]
+async fn test_subscribe_fails_when_the_supervisor_stops() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    require_root!();
+
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    let mut subscriber = Command::new(get_mcrctl_path())
+        .arg("--socket-path")
+        .arg(mcr.control_socket())
+        .arg("subscribe")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = BufReader::new(subscriber.stdout.take().context("no stdout")?);
+    let mut first = String::new();
+    stdout.read_line(&mut first)?;
+    let running = subscriber.try_wait()?.is_none();
+
+    drop(mcr);
+    let mut status = None;
+    for _ in 0..50 {
+        status = subscriber.try_wait()?;
+        if status.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    if status.is_none() {
+        subscriber.kill()?;
+    }
+    let output = subscriber.wait_with_output()?;
+    assert!(running, "the subscription did not start: {first}");
+    assert_eq!(status.and_then(|s| s.code()), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("ended the subscription"), "{error}");
     Ok(())
 }
