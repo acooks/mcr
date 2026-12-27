@@ -8,6 +8,7 @@ mod link_log;
 mod netlink_monitor;
 mod pim_upstream;
 mod protocol_state;
+mod running_config;
 pub mod socket_helpers;
 mod timer_manager;
 mod worker_manager;
@@ -17,6 +18,7 @@ pub use actions::{MribAction, OutgoingPacket, ProtocolHandlerResult, ProtocolTyp
 pub use command_handler::{handle_supervisor_command, CommandAction};
 pub use event_subscription::EventSubscriptionManager;
 pub use protocol_state::{protocol_receiver_loop, ProtocolState};
+pub use running_config::RunningConfig;
 pub use timer_manager::ProtocolTimerManager;
 
 // Internal imports from submodules
@@ -1228,7 +1230,7 @@ async fn handle_client(
         >,
     >,
     startup_config_path: Option<PathBuf>,
-    startup_config: Arc<Option<Config>>,
+    running_config: Arc<Mutex<RunningConfig>>,
     protocol_coordinator: Arc<Mutex<Option<ProtocolCoordinator>>>,
     logger: Logger,
 ) -> Result<()> {
@@ -1772,6 +1774,9 @@ async fn handle_client(
 
     // If we handled a protocol query, return early
     if let Some(resp) = protocol_response {
+        if matches!(resp, Response::Success(_)) {
+            running_config.lock().unwrap().apply(&command);
+        }
         let response_bytes = serde_json::to_vec(&resp)?;
         client_stream.write_all(&response_bytes).await?;
         return Ok(());
@@ -1792,6 +1797,7 @@ async fn handle_client(
     );
 
     // Use the extracted, testable command handler
+    let request = command.clone();
     let (mut response, action) = handle_supervisor_command(
         command,
         &master_rules,
@@ -1800,7 +1806,7 @@ async fn handle_client(
         &facility_min_levels,
         &worker_stats_arc,
         startup_config_path.as_ref(),
-        startup_config.as_ref().as_ref(),
+        Some(&running_config.lock().unwrap()),
     );
     if let crate::Response::Workers(workers) = &mut response {
         // The map above has one entry for each PID, and each worker that waits
@@ -2284,6 +2290,10 @@ async fn handle_client(
         }
     }
 
+    if matches!(final_response, Response::Success(_)) {
+        running_config.lock().unwrap().apply(&request);
+    }
+
     // Send final response to client
     let response_bytes = serde_json::to_vec(&final_response)?;
     client_stream.write_all(&response_bytes).await?;
@@ -2619,8 +2629,7 @@ pub async fn run(
         }
     }
 
-    // Wrap startup_config in Arc for sharing with handle_client
-    let startup_config: Arc<Option<Config>> = Arc::new(startup_config);
+    let running_config = Arc::new(Mutex::new(RunningConfig::new(startup_config)));
 
     // Create interval timers outside the loop so they persist across iterations
     // Using tokio::time::interval instead of sleep ensures the timer isn't reset
@@ -2665,7 +2674,7 @@ pub async fn run(
                     Arc::clone(&global_min_level),
                     Arc::clone(&facility_min_levels),
                     startup_config_path.clone(),
-                    Arc::clone(&startup_config),
+                    Arc::clone(&running_config),
                     Arc::clone(&protocol_coordinator),
                     supervisor_logger.clone(),
                 )

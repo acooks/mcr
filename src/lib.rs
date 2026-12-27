@@ -317,7 +317,7 @@ pub struct EncapOutput {
     pub source_ip: Option<Ipv4Addr>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum SupervisorCommand {
     AddRule {
         #[serde(default = "default_rule_id")]

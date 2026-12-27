@@ -95,11 +95,11 @@ pub struct PimInterfaceConfig {
     pub hello_period: u64,
 }
 
-fn default_dr_priority() -> u32 {
+pub(crate) fn default_dr_priority() -> u32 {
     1
 }
 
-fn default_hello_period() -> u64 {
+pub(crate) fn default_hello_period() -> u64 {
     30
 }
 
@@ -115,7 +115,7 @@ pub struct StaticRpConfig {
 }
 
 /// IGMP configuration
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct IgmpConfig {
     /// Interfaces to act as IGMP querier on
@@ -135,6 +135,18 @@ pub struct IgmpConfig {
     pub query_response_interval: u32,
 }
 
+/// The same values as for an empty section in a file
+impl Default for IgmpConfig {
+    fn default() -> Self {
+        Self {
+            querier_interfaces: Vec::new(),
+            query_interval: default_query_interval(),
+            robustness: default_robustness(),
+            query_response_interval: default_query_response_interval(),
+        }
+    }
+}
+
 fn default_query_interval() -> u32 {
     125
 }
@@ -148,7 +160,7 @@ fn default_query_response_interval() -> u32 {
 }
 
 /// MSDP (Multicast Source Discovery Protocol) configuration
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MsdpConfig {
     /// Enable MSDP
@@ -190,6 +202,19 @@ pub struct MsdpPeerConfig {
     /// Whether this is a default peer (used when no other peer available)
     #[serde(default)]
     pub default_peer: bool,
+}
+
+/// The same values as for an empty section in a file
+impl Default for MsdpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            local_address: None,
+            peers: Vec::new(),
+            keepalive_interval: default_msdp_keepalive_interval(),
+            hold_time: default_msdp_hold_time(),
+        }
+    }
 }
 
 fn default_msdp_keepalive_interval() -> u32 {
@@ -323,13 +348,6 @@ impl Config {
         // json5 crate doesn't have pretty printing, so we use serde_json for output
         // and rely on json5 for input (which handles comments and trailing commas)
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
-    }
-
-    /// Save configuration to a file
-    pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
-        let content = self.to_json5();
-        std::fs::write(path, content)
-            .map_err(|e| ConfigError::IoError(path.to_path_buf(), e.to_string()))
     }
 
     /// Validate the configuration

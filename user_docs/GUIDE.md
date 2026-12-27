@@ -109,10 +109,10 @@ mcrctl log-level get
 mcrctl log-level set --global debug
 ```
 
-### Keep the Rules in a File
+### Keep the Configuration in a File
 
-The supervisor loads rules from a JSON5 file when you start it with `--config`.
-`mcrctl config save --file <path>` writes the running rules to a file.
+The supervisor loads its configuration from a JSON5 file when you start it with `--config`.
+`mcrctl config save --file <path>` writes the running configuration to a file.
 The [Reference Manual](./REFERENCE.md) gives the file format.
 
 ### Send Test Packets

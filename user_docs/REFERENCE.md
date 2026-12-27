@@ -310,19 +310,28 @@ Facility names are case-sensitive.
 
 | Command | Description |
 | :------ | :---------- |
-| `mcrctl config show` | Show the running configuration: the startup configuration with the current rules. |
+| `mcrctl config show` | Show the running configuration: the startup configuration with all changes since the start. |
 | `mcrctl config control-plane` | Show `rpf_provider`, `external_neighbors_enabled` and `event_buffer_size`. |
 | `mcrctl config check --file <FILE>` | Check a file. It is not loaded. |
 | `mcrctl config load --file <FILE> [--replace]` | Load the rules of a file. |
-| `mcrctl config save [--file <FILE>]` | Write the current rules to a file. |
+| `mcrctl config save [--file <FILE>]` | Write the running configuration to a file. |
 
 `config load` adds the rules whose input (interface, group, port, source) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
 
 `config load` returns when each worker has its rules. If the input interface of a rule does not exist, the rule is stored, and the reply names the interface. If a worker does not confirm its rules within 5 seconds, or refuses them, the command returns an error, and the rules stay stored.
 
-`config save` without `--file` writes to the file that `--config` named. It writes only the rules. Thus the `pinning`, `multicast_ttl`, `pim`, `igmp`, `msdp` and `control_plane` sections of that file are lost.
+`config save` without `--file` writes to the file that `--config` named. It writes all sections: the startup configuration with the changes that `mcrctl` or another client made. Thus a temporary change becomes permanent, for example `mcrctl pim disable`. An interface that does not exist at this time stays in the file.
 
-`mcrctl` reads the file for `check` and `load`. The supervisor writes the file for `save`, so its user must be able to write there. Under the systemd unit, `/etc/mcr` is read-only: use `--file /var/lib/mcr/<name>.json5`.
+The previous file stays as `<FILE>.bak`. The new file has no comments, and the next save that changes the file replaces the `.bak` file. Keep your own copy of a file that has comments. If the save fails, the file does not change.
+
+`config save` fails, and names the cause, if the running configuration has something that a file cannot hold:
+
+- a rule with `source_ip`, with `dst_mac` or with output port 0, and an encapsulation or decapsulation rule (see [Rule fields on the control socket](#rule-fields-on-the-control-socket))
+- a static RPF route
+
+It does not save log levels, external PIM neighbors or rule IDs, and does not give an error for them.
+
+`mcrctl` reads the file for `check` and `load`. The supervisor writes the file for `save`, so its user must be able to create files in that directory. Under the systemd unit, `/etc/mcr` is read-only: use `--file /var/lib/mcr/<name>.json5`.
 
 ### Protocol commands
 
@@ -551,7 +560,7 @@ Two commands exist only on the control socket: `AddEncapRule` and `AddDecapRule`
 
 `AddDecapRule` has `input_interface`, `port` and a list of output interfaces. The supervisor opens a UDP listener on the port, bound to the input interface, and sends it to the workers of that interface. A port below 1024 needs `CAP_NET_BIND_SERVICE` in the supervisor. If the port does not bind, the supervisor logs `decap listener bind failed` and tries again at the next rule change. The worker removes the 8-byte header from each datagram on the listener. It then relays the inner packet with its own rules. If no rule matches, it sends the inner packet on the output interfaces of the decapsulation rule, as in Forward mode. `decap_packets` counts the datagrams, and `decap_bad_shim` counts the datagrams with a header that is not valid.
 
-`mcrctl list` shows these rules, and `mcrctl remove` removes them. Do not load a file from `mcrctl config save` that contains them: the file loader does not support them.
+`mcrctl list` shows these rules, and `mcrctl remove` removes them. While one of them exists, `mcrctl config save` fails.
 
 ## `mcrgen`
 

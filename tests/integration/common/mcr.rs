@@ -618,5 +618,10 @@ impl Drop for McrInstance {
 
         // Clean up sockets
         let _ = std::fs::remove_file(&self.control_socket);
+
+        // `config save` keeps the previous file
+        if let Some(config) = &self.config_file {
+            let _ = std::fs::remove_file(config.path().with_added_extension("bak"));
+        }
     }
 }
