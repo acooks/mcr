@@ -2011,7 +2011,7 @@ impl ProtocolState {
                 .pim_state
                 .sg
                 .get(&(route.source, group))
-                .is_some_and(&sg_joined);
+                .is_some_and(sg_joined);
             if route.group == group
                 && route.downstream_interfaces.contains(interface)
                 && !star_g_joined
