@@ -7,6 +7,11 @@
 # This test validates:
 # - High fanout ratio (1 input → 50 outputs)
 # - Sending 50 copies of every packet
+# - One worker sends at least 200,000 copies/s and loses nothing
+#
+# The input rate is low because the cost is in the copies: 4,000 packets/s
+# in is 200,000 packets/s out. The slowest CI machine seen (AMD EPYC 7763)
+# loses packets at 6,000 packets/s in and none at 5,000 (2026-12).
 #
 # Network isolation: Runs in isolated network namespace (unshare --net)
 #
@@ -24,7 +29,7 @@ source "$SCRIPT_DIR/common.sh"
 # Test parameters
 PACKET_SIZE=1400
 PACKET_COUNT=10000
-SEND_RATE=10000      # 10k pps input → 500k pps output
+SEND_RATE=4000       # 4k pps input → 200k pps output
 FANOUT=50
 
 # --- Check for root ---
@@ -120,12 +125,11 @@ log_section 'Validating Results'
 
 VALIDATION_PASSED=0
 
-# Validate matched packets (expect ~60% on CI runners due to resource constraints)
-validate_stat /tmp/mcr_fanout.log 'STATS:Ingress' 'matched' $((PACKET_COUNT * 60 / 100)) 'MCR ingress matched' || VALIDATION_PASSED=1
+# Every packet must be relayed
+validate_stat /tmp/mcr_fanout.log 'STATS:Ingress' 'matched' $PACKET_COUNT 'MCR ingress matched' || VALIDATION_PASSED=1
 
-# Validate TX count (should be FANOUT × matched, proportionally scaled)
-# Using 60% of expected total to match ingress threshold
-validate_stat /tmp/mcr_fanout.log 'STATS:Egress' 'sent' $((PACKET_COUNT * FANOUT * 60 / 100)) 'MCR egress TX (${FANOUT}x amplification)' || VALIDATION_PASSED=1
+# Every copy must be sent
+validate_stat /tmp/mcr_fanout.log 'STATS:Egress' 'sent' $((PACKET_COUNT * FANOUT)) 'MCR egress TX (${FANOUT}x amplification)' || VALIDATION_PASSED=1
 
 # Validate no oversize drops
 validate_stat_max /tmp/mcr_fanout.log 'STATS:Ingress' 'oversize' 0 'Oversize drop count' || VALIDATION_PASSED=1
