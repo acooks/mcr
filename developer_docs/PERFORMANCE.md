@@ -81,6 +81,10 @@ The median does not change with the load. At a high load, some packets wait much
 
    Give each interface a different metric. Other programs on the host can also use these routes for multicast. To limit this, use the prefix of your output groups.
 
+   Do not add a gateway (`via`) to the route. In a test with a gateway that did not answer, all copies on that output were lost.
+
+   `ip route add` does not survive a reboot. To keep the route, put it in the network configuration of the host. MCR relays the same packets without the route, at a higher CPU cost.
+
 2. **Do not join an output group on the output interface of the same host.** Each send then costs about 16% more than without a route.
 
 3. **Give the worker a core of its own.** Pin it with a `pinning` entry (see [WORKERS_AND_CPUS.md](WORKERS_AND_CPUS.md)), and keep other programs off that core.
