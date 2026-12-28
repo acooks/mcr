@@ -33,6 +33,21 @@ One worker uses one CPU core. These are the highest rates that one worker relaye
 - **Above the limit,** the kernel drops packets at the input, and the worker counts them in `capture_dropped`. The worker continues to relay the other packets.
 - **Plan for less on a shared core.** The receive ring holds 1024 packets, about 1 ms of traffic at 1M packets/s. If other programs delay the worker for longer, it loses packets.
 
+## Cloud Machines
+
+The figures above are from a fast desktop CPU. A copy can cost much more on a virtual machine. This table gives the CPU time of the worker for each copy, on the machines that GitHub gives to CI jobs (Republish without a multicast route, UDP packets of 1400 bytes, 50 outputs on a dummy device, 4,000 packets/s):
+
+| CPU | Time for each copy | Copies/s that fill one core |
+| --- | --- | --- |
+| AMD EPYC 7763 | 3.0 µs | 330k |
+| AMD EPYC 9V74 | 2.4 µs | 410k |
+| AMD EPYC 9V45 | 2.2 to 3.2 µs | 310k to 460k |
+| Intel Xeon 6975P-C | 0.8 µs | 1,190k |
+
+- **The time is in the kernel.** The kernel needs about two to four times as long for each send on these AMD machines as on the Intel ones. The packet size makes almost no difference.
+- **A multicast route or Forward helps here too.** In a test of the send call alone on the AMD machines, a route made each send 14% to 17% cheaper. A send as Forward does it cost less than half.
+- **CI costs more than a server of your own.** A monitoring program on the CI machines takes 7% to 13% of the time of the worker.
+
 ## Delay
 
 Time from the input of a packet to its last copy, for ESP packets of 1400 bytes in groups of 4. Republish without a multicast route, at 10% to 90% of the highest rate:
@@ -78,6 +93,7 @@ The median does not change with the load. At a high load, some packets wait much
 
 - **Setup:** Linux 7.3.5, 2026-12-22. The generator sends bursts of 64 packets into a veth. The relay sends to a dummy device, where the copies are counted. Both run on reserved CPUs.
 - **Rate:** the highest rate, in steps of 5%, with no loss in three runs of 2 seconds. The figures are the median of three rounds.
+- **Cloud machines:** 2026-12-27 and 2026-12-28, on 22 CI machines. The range is the difference between machines with the same CPU. The third column is calculated from the second, not measured.
 - **Not measured:** physical NICs, more than one worker, and Encap at high rates. A physical NIC adds the cost of its driver, so expect lower rates.
 - **Largest frame:** 1972 bytes. The worker drops a longer frame and counts it in `oversize_dropped`.
 - **Data and scripts:** [`tests/performance/relay_cost/`](../tests/performance/relay_cost/README.md).
