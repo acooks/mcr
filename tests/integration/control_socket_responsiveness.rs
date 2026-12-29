@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! **Integration Tests: Control Socket Responsiveness**
 //!
-//! These tests verify that the supervisor control socket remains responsive
-//! during worker lifecycle events (restarts, spawning) that block the
-//! main select! loop.
-//!
-//! Bug context: The supervisor's select! loop handles client connections
-//! inline (not spawned as separate tasks). Long-running operations in
-//! other select branches (e.g. health check backoff sleep, worker spawning)
-//! block the loop and prevent new client connections from being accepted.
+//! The main loop of the supervisor carries out the commands of the clients
+//! and restarts the workers. These tests verify that it does not wait: not
+//! for a worker that restarts, and not for a client that does nothing.
 
 use anyhow::{Context, Result};
-use multicast_relay::{ForwardingRule, RuleSource, WorkerStatus};
+use multicast_relay::{ForwardingRule, Response, RuleSource, SupervisorCommand, WorkerStatus};
 use nix::sys::signal::{kill, Signal};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use std::time::{Duration, Instant};
-use tokio::time::sleep;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::time::{sleep, timeout};
 
 use crate::common::{ControlClient, McrInstance};
 
@@ -340,5 +338,196 @@ async fn test_control_socket_responsive_during_periodic_sync() -> Result<()> {
     );
 
     println!("[TEST] Control socket responsiveness during periodic sync PASSED");
+    Ok(())
+}
+
+/// How soon a command must get its reply while another client or a worker
+/// does nothing. It shows a main loop that waits, not a slow machine.
+const NOT_BLOCKED: Duration = Duration::from_secs(1);
+
+/// `ListWorkers` gets a reply within `NOT_BLOCKED`. Returns the workers.
+async fn workers_while(mcr: &McrInstance, what: &str) -> Result<Vec<multicast_relay::WorkerInfo>> {
+    let client = ControlClient::new(mcr.control_socket());
+    timeout(NOT_BLOCKED, client.list_workers())
+        .await
+        .with_context(|| format!("no reply within {NOT_BLOCKED:?} while {what}"))?
+}
+
+/// Start a supervisor with one worker on `lo`, and return the worker's PID.
+async fn start_with_a_worker() -> Result<(McrInstance, u32)> {
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    ControlClient::new(mcr.control_socket())
+        .add_rule_with_name(
+            "first".to_string(),
+            None,
+            "lo".to_string(),
+            "239.0.0.1".parse()?,
+            5000,
+            vec![],
+        )
+        .await?;
+    let workers = workers_while(&mcr, "nothing else happens").await?;
+    let pid = workers
+        .iter()
+        .find(|w| w.pid != 0)
+        .context("no worker runs")?
+        .pid;
+    Ok((mcr, pid))
+}
+
+/// Given a client that connects and sends nothing, and one that sends half a
+/// command, other clients get their replies.
+#[tokio::test]
+async fn a_client_that_does_not_finish_its_command_does_not_block_others() -> Result<()> {
+    require_root!();
+    let mcr = McrInstance::builder().start_async().await?;
+
+    let _silent = UnixStream::connect(mcr.control_socket()).await?;
+    let mut half = UnixStream::connect(mcr.control_socket()).await?;
+    half.write_all(br#"{"RemoveRule":"#).await?;
+    sleep(Duration::from_millis(200)).await;
+
+    workers_while(&mcr, "two clients have not sent their command").await?;
+    Ok(())
+}
+
+/// Given a client that sends nothing, a worker that dies is started again:
+/// the main loop that serves the clients also restarts the workers.
+#[tokio::test]
+async fn a_silent_client_does_not_hold_off_a_worker_restart() -> Result<()> {
+    require_root!();
+    let (mcr, pid) = start_with_a_worker().await?;
+
+    let _silent = UnixStream::connect(mcr.control_socket()).await?;
+    sleep(Duration::from_millis(200)).await;
+    kill_worker(pid).await?;
+
+    // The restart is due after 250 ms
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let workers = workers_while(&mcr, "a client is silent").await?;
+        if workers.iter().any(|w| w.pid != 0 && w.pid != pid) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "no new worker after 5 s: {workers:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Given a client that sends nothing, SIGTERM ends the supervisor.
+#[tokio::test]
+async fn a_silent_client_does_not_hold_off_the_shutdown() -> Result<()> {
+    require_root!();
+    let mcr = McrInstance::builder().start_async().await?;
+    let _silent = UnixStream::connect(mcr.control_socket()).await?;
+    sleep(Duration::from_millis(200)).await;
+
+    let supervisor = Pid::from_raw(mcr.pid() as i32);
+    kill(supervisor, Signal::SIGTERM)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status = WaitStatus::StillAlive;
+    while status == WaitStatus::StillAlive && Instant::now() < deadline {
+        sleep(Duration::from_millis(50)).await;
+        status = waitpid(supervisor, Some(WaitPidFlag::WNOHANG))?;
+    }
+    assert_eq!(
+        status,
+        WaitStatus::Exited(supervisor, 0),
+        "the supervisor did not exit after SIGTERM"
+    );
+    Ok(())
+}
+
+/// Given a client that asks for a reply that is larger than the socket
+/// buffer and does not read it, other clients get their replies. The client
+/// gets the full reply when it reads.
+#[tokio::test]
+async fn a_client_that_does_not_read_its_reply_does_not_block_others() -> Result<()> {
+    require_root!();
+    const RULES: usize = 3000; // A reply of about 650 kB; the buffer has 208 kB
+
+    let rules: Vec<_> = (0..RULES)
+        .map(|i| {
+            serde_json::json!({
+                "input": {"interface": "lo", "group": format!("239.1.{}.{}", i / 256, i % 256), "port": 5000},
+                "outputs": [{"interface": "lo", "group": "239.2.0.1", "port": 5001}],
+            })
+        })
+        .collect();
+    let mcr = McrInstance::builder()
+        .config_content(&serde_json::json!({ "rules": rules }).to_string())
+        .start_async()
+        .await?;
+
+    let mut slow = UnixStream::connect(mcr.control_socket()).await?;
+    slow.write_all(&serde_json::to_vec(&SupervisorCommand::ListRules)?)
+        .await?;
+    sleep(Duration::from_millis(200)).await;
+
+    workers_while(&mcr, "a client does not read its reply").await?;
+
+    let mut reply = Vec::new();
+    timeout(Duration::from_secs(5), slow.read_to_end(&mut reply))
+        .await
+        .context("the late reader got no end of its reply")??;
+    match serde_json::from_slice(&reply)? {
+        Response::Rules(rules) => assert_eq!(rules.len(), RULES),
+        other => anyhow::bail!("unexpected response: {other:?}"),
+    }
+    Ok(())
+}
+
+/// Given a worker that is stopped and does not answer a new rule, `Ping`
+/// waits for this worker, and other clients get their replies meanwhile.
+#[tokio::test]
+async fn a_ping_that_waits_for_a_worker_does_not_block_others() -> Result<()> {
+    require_root!();
+    let (mcr, pid) = start_with_a_worker().await?;
+    kill(Pid::from_raw(pid as i32), Signal::SIGSTOP)?;
+
+    // The rule holds the command stream of the worker until the reply is
+    // overdue; the ping then waits for the stream.
+    let mut add = UnixStream::connect(mcr.control_socket()).await?;
+    let command = serde_json::json!({"AddRule": {
+        "input_interface": "lo", "input_group": "239.0.0.2", "input_port": 5000, "outputs": [],
+    }});
+    add.write_all(command.to_string().as_bytes()).await?;
+    sleep(Duration::from_millis(200)).await;
+    let mut ping = UnixStream::connect(mcr.control_socket()).await?;
+    ping.write_all(&serde_json::to_vec(&SupervisorCommand::Ping)?)
+        .await?;
+    sleep(Duration::from_millis(200)).await;
+
+    let answered = workers_while(&mcr, "a ping waits for a worker").await;
+    kill(Pid::from_raw(pid as i32), Signal::SIGCONT)?;
+    answered?;
+    Ok(())
+}
+
+/// Given more silent clients than the supervisor reads from at one time (64),
+/// a further client gets its reply once the supervisor closes the silent
+/// connections, which it does after 10 s.
+#[tokio::test]
+async fn silent_clients_are_disconnected() -> Result<()> {
+    require_root!();
+    let mcr = McrInstance::builder().start_async().await?;
+    let mut silent = Vec::new();
+    for _ in 0..70 {
+        silent.push(UnixStream::connect(mcr.control_socket()).await?);
+    }
+
+    let client = ControlClient::new(mcr.control_socket());
+    timeout(Duration::from_secs(15), client.list_workers())
+        .await
+        .context("no reply within 15 s")??;
+
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(1), silent[0].read_to_end(&mut rest))
+        .await
+        .context("the first silent client is still connected")??;
+    assert!(rest.is_empty(), "unexpected reply: {rest:?}");
     Ok(())
 }

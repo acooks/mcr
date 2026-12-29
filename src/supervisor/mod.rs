@@ -1217,10 +1217,93 @@ pub(super) fn parse_pim_join_prune(payload: &[u8]) -> Option<PimJoinPrune> {
 
 // --- Client Handling ---
 
-/// Handle a single client connection on the control socket
+/// How long a client may take to send its command, and to read its reply.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many clients may be sending their command at one time. More clients
+/// wait in the queue of the listener.
+const MAX_CLIENTS_READING: usize = 64;
+
+/// Read the command of a client.
+///
+/// This waits for the client, so it must not run in the supervisor's main
+/// loop, which also restarts the workers.
+async fn read_command(
+    mut client_stream: tokio::net::UnixStream,
+) -> Result<(tokio::net::UnixStream, crate::SupervisorCommand)> {
+    use tokio::io::AsyncReadExt;
+
+    // A request ends with its JSON value: a client may half-close after it,
+    // or keep its write side open (a subscriber).
+    let read = async {
+        let mut buffer = Vec::new();
+        loop {
+            buffer.reserve(64 * 1024);
+            let n = client_stream.read_buf(&mut buffer).await?;
+            match serde_json::from_slice(&buffer) {
+                Ok(command) => return anyhow::Ok(command),
+                Err(e) if e.is_eof() && n > 0 => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    let command = tokio::time::timeout(CLIENT_TIMEOUT, read)
+        .await
+        .map_err(|_| anyhow::anyhow!("no complete command within {CLIENT_TIMEOUT:?}"))??;
+    Ok((client_stream, command))
+}
+
+/// Send the reply to a client and close the connection.
+///
+/// A reply can be larger than the socket buffer, so the wait for the client
+/// to read it is in a task.
+fn send_reply(mut client_stream: tokio::net::UnixStream, reply: &crate::Response) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let bytes = serde_json::to_vec(reply)?;
+    tokio::spawn(async move {
+        // An error means that the client did not wait.
+        let _ = tokio::time::timeout(CLIENT_TIMEOUT, client_stream.write_all(&bytes)).await;
+    });
+    Ok(())
+}
+
+/// Send `ping` to each worker. Returns the reply for the client.
+async fn ping_workers(streams: Vec<worker_manager::CmdStream>, ping: Arc<[u8]>) -> crate::Response {
+    use crate::Response;
+
+    let total = streams.len();
+    let mut sends = tokio::task::JoinSet::new();
+    for stream in streams {
+        let ping = ping.clone();
+        sends.spawn(async move {
+            let mut stream = stream.lock().await;
+            send_frame(&mut *stream, &ping).await
+        });
+    }
+    let mut ready = 0;
+    while let Some(sent) = sends.join_next().await {
+        match sent {
+            Ok(Ok(())) => ready += 1,
+            Ok(Err(e)) => eprintln!("[PING] Failed to send ping to worker: {}", e),
+            Err(e) => eprintln!("[PING] Task join error: {}", e),
+        }
+    }
+    if ready == total {
+        Response::Success(format!("pong: {ready}/{total} worker streams ready"))
+    } else {
+        Response::Error(format!("Only {ready}/{total} worker streams ready"))
+    }
+}
+
+/// Carry out the command of a client on the control socket and reply.
+///
+/// This runs in the supervisor's main loop, one command at a time: it must
+/// not wait for a client or for the reply of a worker.
 #[allow(clippy::too_many_arguments)]
 async fn handle_client(
     mut client_stream: tokio::net::UnixStream,
+    command: crate::SupervisorCommand,
     worker_manager: Arc<Mutex<WorkerManager>>,
     master_rules: Arc<Mutex<HashMap<String, ForwardingRule>>>,
     global_min_level: Arc<std::sync::atomic::AtomicU8>,
@@ -1235,22 +1318,7 @@ async fn handle_client(
     logger: Logger,
 ) -> Result<()> {
     use crate::{Response, SupervisorCommand};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // A request ends with its JSON value: a client may half-close after it,
-    // or keep its write side open (a subscriber). Clients are handled inline,
-    // so waiting for EOF from the latter would stop the supervisor.
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let command: SupervisorCommand = loop {
-        let n = client_stream.read(&mut chunk).await?;
-        buffer.extend_from_slice(&chunk[..n]);
-        match serde_json::from_slice(&buffer) {
-            Ok(command) => break command,
-            Err(e) if e.is_eof() && n > 0 => continue,
-            Err(e) => return Err(e.into()),
-        }
-    };
+    use tokio::io::AsyncWriteExt;
 
     // Handle subscription requests specially (they need persistent connections)
     if let SupervisorCommand::Subscribe { events } = &command {
@@ -1320,9 +1388,7 @@ async fn handle_client(
         } else {
             // Event subscriptions not available
             let response = Response::Error("Event subscriptions not available".to_string());
-            let response_bytes = serde_json::to_vec(&response)?;
-            client_stream.write_all(&response_bytes).await?;
-            return Ok(());
+            return send_reply(client_stream, &response);
         }
     }
 
@@ -1777,9 +1843,7 @@ async fn handle_client(
         if matches!(resp, Response::Success(_)) {
             running_config.lock().unwrap().apply(&command);
         }
-        let response_bytes = serde_json::to_vec(&resp)?;
-        client_stream.write_all(&response_bytes).await?;
-        return Ok(());
+        return send_reply(client_stream, &resp);
     }
 
     // Get worker info and stats from WorkerManager (locked access)
@@ -1877,47 +1941,12 @@ async fn handle_client(
                 };
 
                 if is_ping {
-                    // For ping, wait for all sends to complete and verify success
-                    let mut send_tasks = Vec::new();
-
-                    for ingress_stream in stream_pairs {
-                        let cmd_bytes_clone = cmd_bytes.clone();
-                        let task = tokio::spawn(async move {
-                            let mut stream = ingress_stream.lock().await;
-                            send_frame(&mut *stream, &cmd_bytes_clone).await
-                        });
-                        send_tasks.push(task);
-                    }
-
-                    // Wait for all sends and check for errors
-                    let total_streams = send_tasks.len();
-                    let mut ready_count = 0;
-                    for task in send_tasks {
-                        match task.await {
-                            Ok(Ok(_)) => {
-                                // Send succeeded - worker stream is ready
-                                ready_count += 1;
-                            }
-                            Ok(Err(e)) => {
-                                eprintln!("[PING] Failed to send ping to worker: {}", e);
-                            }
-                            Err(e) => {
-                                eprintln!("[PING] Task join error: {}", e);
-                            }
-                        }
-                    }
-
-                    if ready_count == total_streams {
-                        final_response = Response::Success(format!(
-                            "pong: {}/{} worker streams ready",
-                            ready_count, total_streams
-                        ));
-                    } else {
-                        final_response = Response::Error(format!(
-                            "Only {}/{} worker streams ready",
-                            ready_count, total_streams
-                        ));
-                    }
+                    // In a task, as for a new rule: a worker can be slow.
+                    tokio::spawn(async move {
+                        let reply = ping_workers(stream_pairs, cmd_bytes).await;
+                        let _ = send_reply(client_stream, &reply);
+                    });
+                    return Ok(());
                 } else {
                     if matches!(relay_cmd, RelayCommand::RemoveRule { .. }) {
                         let rules = full_rule_set(&master_rules, &protocol_coordinator);
@@ -1951,10 +1980,7 @@ async fn handle_client(
                     &worker_manager,
                 )
                 .await;
-                if let Ok(bytes) = serde_json::to_vec(&reply) {
-                    // An error means that the client did not wait.
-                    let _ = client_stream.write_all(&bytes).await;
-                }
+                let _ = send_reply(client_stream, &reply);
             });
             return Ok(());
         }
@@ -1974,10 +2000,7 @@ async fn handle_client(
                     &worker_manager,
                 )
                 .await;
-                if let Ok(bytes) = serde_json::to_vec(&reply) {
-                    // An error means that the client did not wait.
-                    let _ = client_stream.write_all(&bytes).await;
-                }
+                let _ = send_reply(client_stream, &reply);
             });
             return Ok(());
         }
@@ -2294,11 +2317,7 @@ async fn handle_client(
         running_config.lock().unwrap().apply(&request);
     }
 
-    // Send final response to client
-    let response_bytes = serde_json::to_vec(&final_response)?;
-    client_stream.write_all(&response_bytes).await?;
-
-    Ok(())
+    send_reply(client_stream, &final_response)
 }
 
 // --- Supervisor Core Logic ---
@@ -2648,6 +2667,9 @@ pub async fn run(
     // reported once, not per tick, until a sync succeeds.
     let mut unsynced_reported = false;
 
+    // The clients that have not sent their whole command yet
+    let mut clients_reading = tokio::task::JoinSet::new();
+
     // Main supervisor loop
     loop {
         tokio::select! {
@@ -2663,23 +2685,34 @@ pub async fn run(
                 break;
             }
 
-            // New client connection
-            Ok((client_stream, _)) = listener.accept() => {
-                // Handle client inline to avoid unbounded task spawning
-                // Client operations are fast (read, execute, write) and don't block data plane
-                if let Err(e) = handle_client(
-                    client_stream,
-                    Arc::clone(&worker_manager),
-                    Arc::clone(&master_rules),
-                    Arc::clone(&global_min_level),
-                    Arc::clone(&facility_min_levels),
-                    startup_config_path.clone(),
-                    Arc::clone(&running_config),
-                    Arc::clone(&protocol_coordinator),
-                    supervisor_logger.clone(),
-                )
-                .await
-                {
+            // New client connection: a task reads its command
+            Ok((client_stream, _)) = listener.accept(), if clients_reading.len() < MAX_CLIENTS_READING => {
+                clients_reading.spawn(read_command(client_stream));
+            }
+
+            // A client sent its command. Commands are carried out here, one by
+            // one, so that they do not change the rules at the same time.
+            Some(read) = clients_reading.join_next() => {
+                let handled = match read {
+                    Ok(Ok((client_stream, command))) => {
+                        handle_client(
+                            client_stream,
+                            command,
+                            Arc::clone(&worker_manager),
+                            Arc::clone(&master_rules),
+                            Arc::clone(&global_min_level),
+                            Arc::clone(&facility_min_levels),
+                            startup_config_path.clone(),
+                            Arc::clone(&running_config),
+                            Arc::clone(&protocol_coordinator),
+                            supervisor_logger.clone(),
+                        )
+                        .await
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = handled {
                     log_error!(
                         supervisor_logger,
                         Facility::Supervisor,
