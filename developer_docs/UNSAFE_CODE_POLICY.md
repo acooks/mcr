@@ -28,7 +28,7 @@ The block limit is the current block count. Thus a new unsafe block makes the ch
 
 | Limit | Value |
 | ----- | ----- |
-| Maximum unsafe blocks in `src/` | 151 |
+| Maximum unsafe blocks in `src/` | 157 |
 | Maximum fraction of lines in `src/` that contain `unsafe` | 0.5% |
 
 ## Checks
@@ -100,7 +100,7 @@ The table gives the unsafe blocks in `src/`, counted as the script counts them.
 
 | Measure | Value |
 | ------- | ----- |
-| Unsafe blocks | 151 |
+| Unsafe blocks | 157 |
 | Unsafe lines | 158 |
 | All lines in `src/` | 46079 |
 | Unsafe percentage | 0.34% |

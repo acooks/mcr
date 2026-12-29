@@ -2966,7 +2966,12 @@ impl ProtocolState {
 ///
 /// The Router Alert option (RFC 2113) is required for IGMP packets.
 /// The kernel will fill in some fields (like checksum) when IP_HDRINCL is set.
-fn build_ip_packet(source: Ipv4Addr, dest: Ipv4Addr, protocol: u8, payload: &[u8]) -> Vec<u8> {
+pub(super) fn build_ip_packet(
+    source: Ipv4Addr,
+    dest: Ipv4Addr,
+    protocol: u8,
+    payload: &[u8],
+) -> Vec<u8> {
     // Use 24-byte IP header with Router Alert option
     let header_len = 24;
     let total_len = header_len + payload.len();
@@ -3014,7 +3019,7 @@ struct RecvResult {
 }
 
 /// Convert interface index to interface name
-fn interface_name_from_index(index: i32) -> Option<String> {
+pub(super) fn interface_name_from_index(index: i32) -> Option<String> {
     if index <= 0 {
         return None;
     }

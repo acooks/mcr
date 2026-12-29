@@ -4,6 +4,7 @@
 mod actions;
 mod command_handler;
 mod event_subscription;
+mod group_join;
 mod link_log;
 mod netlink_monitor;
 mod pim_upstream;
@@ -2649,6 +2650,9 @@ pub async fn run(
     }
 
     let running_config = Arc::new(Mutex::new(RunningConfig::new(startup_config)));
+
+    // EXPERIMENT, see group_join.rs
+    tokio::spawn(group_join::run(master_rules.clone()));
 
     // Create interval timers outside the loop so they persist across iterations
     // Using tokio::time::interval instead of sleep ensures the timer isn't reset
