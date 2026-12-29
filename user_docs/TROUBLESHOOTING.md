@@ -245,9 +245,11 @@ the queue of the capture socket is full.
 
 - Use fewer outputs for each packet.
 - For Republish outputs, add a multicast route on each output interface, for
-  example `ip route add 239.0.0.0/8 dev eth1`. Each copy then costs less CPU
-  time. See
-  [Get the Best Rate](../developer_docs/PERFORMANCE.md#get-the-best-rate).
+  example `ip route add 239.0.0.0/8 dev eth1 metric 10`. Give each interface
+  a different metric. Each copy then costs less CPU time. Other programs on
+  the host can also use these routes. Read
+  [Get the Best Rate](../developer_docs/PERFORMANCE.md#get-the-best-rate)
+  before you add one.
 - Use more workers on the interface. `--num-workers` sets the number for the
   interfaces in the configuration file. A `pinning` entry sets the number for
   one interface. An interface from `mcrctl add` gets one worker. Workers on

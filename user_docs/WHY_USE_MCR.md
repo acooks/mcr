@@ -5,9 +5,18 @@
 A multicast source is often in an isolated network segment, and the receivers are in a different segment.
 For security, the other segments have no route to the address of the source.
 
-Linux applies a Reverse Path Forwarding (RPF) check to a multicast packet before it forwards the packet.
+Linux can apply a Reverse Path Forwarding (RPF) check to a multicast packet before it forwards the packet or gives it to a program.
 The kernel looks for a route back to the source address of the packet.
-If there is no route through the interface where the packet arrived, the kernel drops the packet and reports no error.
+The `rp_filter` setting of the input interface selects the check. The kernel uses the higher value of `net.ipv4.conf.all.rp_filter` and `net.ipv4.conf.<interface>.rp_filter`:
+
+| `rp_filter` | The kernel drops the packet when |
+| --- | --- |
+| 0 | Never: there is no check |
+| 1 (strict) | The route to the source does not go through the input interface |
+| 2 (loose) | There is no route to the source through any interface. A default route is sufficient to pass. |
+
+The default settings of systemd set 2.
+The kernel writes no log message for a dropped packet by default. It counts the packet in `TcpExtIPReversePathFilter` (`nstat -az TcpExtIPReversePathFilter`).
 
 Typical cases are:
 
@@ -23,8 +32,9 @@ The camera sends a video stream to the group `239.0.0.1`.
 A server has two interfaces: `eth0` is on the media network, and `eth1` is on a corporate network, `10.90.1.0/24`.
 Receivers on the corporate network want the video stream.
 
-The corporate network has no route to `10.10.1.100`.
-The RPF check fails there for the camera's packets, and the stream does not arrive at the receivers.
+The corporate network has no route to `10.10.1.100`, and its hosts have no default route.
+If the server forwards the camera's packets with their original source address, the RPF check on each receiver drops them.
+With strict checks, a default route on the receivers does not help if it goes through a different interface.
 
 ## The Answer: Capture and Republish
 
@@ -49,13 +59,33 @@ See the [Reference Manual](./REFERENCE.md).
 
 ## Why a Userspace Relay
 
-The kernel has no standard tool for this problem:
+The kernel has parts of an answer, but not all of it:
 
+- The kernel can forward multicast itself (`ip mroute`), with a program such as `smcroute` or `pimd` to control it. See below.
 - A custom kernel module needs kernel development skill. You must maintain it for each kernel version, and a fault in it can stop the host.
 - Netfilter does not do network address translation (NAT) on incoming multicast streams. Its `conntrack` subsystem does not track multicast traffic, which has no connection.
 
 MCR is one application.
 It needs no kernel module and no change to the kernel.
+
+## MCR and Kernel Multicast Forwarding
+
+The kernel can forward a group from one interface to others without a userspace relay.
+Use it when all of these are true:
+
+- The receivers can accept the original source address.
+- The packets pass the RPF check, or you can set `rp_filter` to 0 for both `all` and the input interface. This removes a protection against false source addresses.
+- You want to forward all ports of the group. The kernel's table has no ports.
+
+Use MCR when you need one or more of these:
+
+- A new source address, group or port.
+- A rule for one port of a group.
+- An RPF check that stays on, for a source that has no return route.
+- Unicast outputs.
+
+Only one program can control the kernel's multicast forwarding table at a time.
+MCR does not use this table.
 
 ## MCR and `socat`
 
