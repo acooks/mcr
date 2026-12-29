@@ -46,7 +46,7 @@ const PERIODIC_SYNC_INTERVAL_SECS: u64 = 300; // 5 minutes - periodic full rules
 
 /// Largest command frame, in bytes. It is the default of tokio-util's
 /// `LengthDelimitedCodec`, which the supervisor used before.
-const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
+const MAX_FRAME_LEN: usize = crate::validation::MAX_COMMAND_LEN;
 
 /// Make one frame: `payload` after its length as a 4-byte big-endian number.
 /// The worker's command reader parses this format. The frame is shared, so a

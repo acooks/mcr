@@ -9,8 +9,48 @@ use std::net::Ipv4Addr;
 /// Maximum interface name length (Linux IFNAMSIZ - 1)
 pub const MAX_INTERFACE_NAME_LEN: usize = 15;
 
+/// The largest command that the supervisor sends to a worker, in bytes. The
+/// supervisor does not send a larger one, and a worker that gets one exits.
+pub const MAX_COMMAND_LEN: usize = 8 * 1024 * 1024;
+
+/// The largest number of rules that a worker holds.
+pub const MAX_RULES: usize = 10_000;
+
 /// Result type for validation functions
 pub type ValidationResult = Result<(), String>;
+
+/// Check that the workers can take `rules`.
+///
+/// A worker holds all rules of its input interface and gets them in one
+/// `SyncRules` command, so both limits apply to each input interface.
+pub fn check_rule_set<'a>(
+    rules: impl IntoIterator<Item = &'a crate::ForwardingRule>,
+) -> ValidationResult {
+    // More than the length of `{"SyncRules":[]}`
+    const ENVELOPE: usize = 64;
+
+    let mut interfaces: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+    for rule in rules {
+        let json = serde_json::to_vec(rule).map_err(|e| e.to_string())?;
+        let (count, bytes) = interfaces.entry(&rule.input_interface).or_default();
+        *count += 1;
+        *bytes += json.len() + 1; // and a comma
+    }
+    for (interface, (count, bytes)) in interfaces {
+        if count > MAX_RULES {
+            return Err(format!(
+                "{count} rules for input interface {interface}: the maximum is {MAX_RULES} rules"
+            ));
+        }
+        if bytes + ENVELOPE > MAX_COMMAND_LEN {
+            return Err(format!(
+                "the {count} rules for input interface {interface} are too large: \
+                 {bytes} bytes, the maximum is {MAX_COMMAND_LEN}. Use fewer rules or outputs"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Check if an IPv4 address is a valid unicast address.
 ///
@@ -153,6 +193,49 @@ pub fn validate_port(port: u16, context: &str) -> ValidationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `count` rules for `interface`, each with `outputs` outputs.
+    fn rules(interface: &str, count: usize, outputs: usize) -> Vec<crate::ForwardingRule> {
+        let rule: crate::ForwardingRule = serde_json::from_value(serde_json::json!({
+            "rule_id": "0123456789abcdef",
+            "input_interface": interface, "input_group": "239.1.1.1", "input_port": 5000,
+            "outputs": vec![serde_json::json!({
+                "interface": "eth1", "group": "239.2.2.2", "port": 5001
+            }); outputs],
+        }))
+        .unwrap();
+        vec![rule; count]
+    }
+
+    /// The limits apply to each input interface, because a worker gets the
+    /// rules of one interface.
+    #[test]
+    fn the_number_of_rules_is_limited_for_each_interface() {
+        let mut set = rules("eth0", MAX_RULES, 1);
+        set.extend(rules("eth2", MAX_RULES, 1));
+        assert_eq!(check_rule_set(&set), Ok(()));
+
+        set.extend(rules("eth2", 1, 1));
+        let refused = check_rule_set(&set).unwrap_err();
+        assert!(
+            refused.contains("10001 rules for input interface eth2"),
+            "{refused}"
+        );
+    }
+
+    /// The largest rule set that passes the check fits in one command, and
+    /// the check does not refuse sets that are much smaller.
+    #[test]
+    fn a_rule_set_that_passes_fits_in_one_command() {
+        let largest = (1..)
+            .take_while(|n| check_rule_set(&rules("eth0", 50 * n, 100)).is_ok())
+            .last()
+            .unwrap();
+        let set = rules("eth0", 50 * largest, 100);
+        let command = serde_json::to_vec(&crate::RelayCommand::SyncRules(set)).unwrap();
+        assert!(command.len() <= MAX_COMMAND_LEN);
+        assert!(command.len() > MAX_COMMAND_LEN * 9 / 10);
+    }
 
     // --- is_valid_unicast tests ---
 

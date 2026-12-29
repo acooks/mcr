@@ -5,7 +5,7 @@
 //! from the control client to the data plane workers.
 
 use anyhow::{Context, Result};
-use multicast_relay::{ForwardingRule, OutputDestination, RuleSource};
+use multicast_relay::{ForwardingRule, OutputDestination, Response, RuleSource, SupervisorCommand};
 use socket2::{Domain, Socket, Type};
 use std::env;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -529,5 +529,84 @@ async fn test_concurrent_rule_modifications() -> Result<()> {
 
     println!("[TEST] Concurrent rule modifications PASSED");
 
+    Ok(())
+}
+
+/// `rules` rules on `lo`, each with `outputs` outputs, as a `LoadConfig`
+/// command that replaces the running rules.
+fn load_command(rules: usize, outputs: usize) -> Result<SupervisorCommand> {
+    let outputs: Vec<_> = (0..outputs)
+        .map(|i| serde_json::json!({"interface": "lo", "group": format!("239.200.0.{i}"), "port": 5001}))
+        .collect();
+    let rules: Vec<_> = (0..rules)
+        .map(|i| {
+            serde_json::json!({
+                "input": {"interface": "lo", "group": format!("239.1.{}.{}", i / 256, i % 256), "port": 5000},
+                "outputs": outputs,
+            })
+        })
+        .collect();
+    Ok(SupervisorCommand::LoadConfig {
+        config: serde_json::from_value(serde_json::json!({ "rules": rules }))?,
+        replace: true,
+    })
+}
+
+/// The PIDs of the workers on `lo`.
+async fn worker_pids(client: &ControlClient<'_>) -> Result<Vec<u32>> {
+    Ok(client.list_workers().await?.iter().map(|w| w.pid).collect())
+}
+
+/// Given the largest number of rules that a worker holds (10,000), the worker
+/// takes them all. One more rule is refused, on each way that a rule can
+/// arrive, and the running rules and the worker stay.
+#[tokio::test]
+async fn a_worker_takes_the_documented_number_of_rules() -> Result<()> {
+    require_root!();
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    let client = ControlClient::new(mcr.control_socket());
+
+    // The reply is a success only once the worker has the rules.
+    let reply = client.send_command(load_command(10_000, 1)?).await?;
+    assert!(matches!(reply, Response::Success(_)), "{reply:?}");
+    let pids = worker_pids(&client).await?;
+
+    let add = client
+        .send_command(serde_json::from_value(serde_json::json!({"AddRule": {
+            "input_interface": "lo", "input_group": "239.9.9.9", "input_port": 5000, "outputs": [],
+        }}))?)
+        .await?;
+    let load = client.send_command(load_command(10_001, 1)?).await?;
+    for reply in [add, load] {
+        assert!(
+            matches!(&reply, Response::Error(e) if e.contains("10000 rules")),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(client.list_rules().await?.len(), 10_000);
+    assert_eq!(worker_pids(&client).await?, pids, "the worker restarted");
+    Ok(())
+}
+
+/// Given a rule set that is too large to send to a worker (4000 rules with
+/// 50 outputs each), the load is refused, and the running rule and the worker
+/// stay. A set of 1000 such rules is taken.
+#[tokio::test]
+async fn a_rule_set_that_is_too_large_is_refused() -> Result<()> {
+    require_root!();
+    let mcr = McrInstance::builder().num_workers(1).start_async().await?;
+    let client = ControlClient::new(mcr.control_socket());
+
+    let reply = client.send_command(load_command(1000, 50)?).await?;
+    assert!(matches!(reply, Response::Success(_)), "{reply:?}");
+    let pids = worker_pids(&client).await?;
+
+    let reply = client.send_command(load_command(4000, 50)?).await?;
+    assert!(
+        matches!(&reply, Response::Error(e) if e.contains("too large")),
+        "{reply:?}"
+    );
+    assert_eq!(client.list_rules().await?.len(), 1000);
+    assert_eq!(worker_pids(&client).await?, pids, "the worker restarted");
     Ok(())
 }

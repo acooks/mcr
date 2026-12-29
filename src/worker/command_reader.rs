@@ -61,8 +61,8 @@ impl CommandReader {
                     .context("Failed to read frame length")?;
                 let frame_len = u32::from_be_bytes(len_bytes) as usize;
 
-                // Sanity check: reject unreasonably large frames (1MB limit)
-                if frame_len > 1_048_576 {
+                // The supervisor sends no larger frame, so this is not a frame
+                if frame_len > crate::validation::MAX_COMMAND_LEN {
                     anyhow::bail!("Frame length too large: {} bytes", frame_len);
                 }
 
@@ -198,6 +198,22 @@ mod tests {
         let frame = &frame[0..9]; // length header + 5 bytes
         let result = reader.process_bytes(frame);
         assert!(result.is_err());
+    }
+
+    /// The worker accepts the largest command that the supervisor sends. If
+    /// its limit were lower, it would exit on a rule set that the supervisor
+    /// accepted, and exit again after each restart.
+    #[test]
+    fn the_largest_command_is_accepted() {
+        let max = crate::validation::MAX_COMMAND_LEN;
+        let mut frame = (max as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(br#""Ping""#);
+        frame.resize(4 + max, b' ');
+        let commands = CommandReader::new().process_bytes(&frame).unwrap();
+        assert!(matches!(commands[..], [RelayCommand::Ping]));
+
+        let over = (max as u32 + 1).to_be_bytes();
+        assert!(CommandReader::new().process_bytes(&over).is_err());
     }
 
     #[test]
