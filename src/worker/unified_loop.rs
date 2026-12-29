@@ -163,7 +163,7 @@ impl Default for UnifiedConfig {
             queue_depth: 1024, // Increased from 128 for high throughput (300k+ pps)
             track_stats: true,
             stats_interval_ms, // Configurable via MCR_STATS_INTERVAL_MS (default: 10000ms)
-            max_rules: 10_000, // Reasonable limit for forwarding rules
+            max_rules: crate::validation::MAX_RULES,
             max_flow_counters: 100_000, // Track up to 100k unique flows
             max_egress_sockets: 10_000, // Cache up to 10k egress sockets
             multicast_ttl: std::env::var("MCR_MULTICAST_TTL")

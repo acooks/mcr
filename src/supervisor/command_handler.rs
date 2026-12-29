@@ -74,6 +74,22 @@ fn validate_port(port: u16, context: &str) -> Result<(), String> {
     validation::validate_port(port, context)
 }
 
+/// Add `rule` to the rules, or replace the rule with its ID. Changes nothing
+/// and returns the reason if the workers cannot take the result.
+fn store_rule(
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    rule: &ForwardingRule,
+) -> Result<(), String> {
+    let mut rules = master_rules.lock().unwrap();
+    let others = rules
+        .values()
+        .filter(|r| r.rule_id != rule.rule_id && r.input_interface == rule.input_interface);
+    crate::validation::check_rule_set(others.chain([rule]))
+        .map_err(|e| format!("Rule {} not added: {e}", rule.rule_id))?;
+    rules.insert(rule.rule_id.clone(), rule.clone());
+    Ok(())
+}
+
 /// Handle a supervisor command by updating state and returning a response + action.
 ///
 /// This function is pure (no I/O) and unit-testable. It handles state updates
@@ -275,10 +291,9 @@ pub fn handle_supervisor_command(
                 );
             }
 
-            master_rules
-                .lock()
-                .unwrap()
-                .insert(rule.rule_id.clone(), rule.clone());
+            if let Err(e) = store_rule(master_rules, &rule) {
+                return (Response::Error(e), CommandAction::None);
+            }
 
             let response = Response::Success(format!("Rule {} added", rule.rule_id));
             // Use EnsureWorkersAndAddRule to dynamically spawn workers for new interfaces
@@ -418,10 +433,9 @@ pub fn handle_supervisor_command(
                 source: crate::RuleSource::Dynamic,
             };
 
-            master_rules
-                .lock()
-                .unwrap()
-                .insert(rule.rule_id.clone(), rule.clone());
+            if let Err(e) = store_rule(master_rules, &rule) {
+                return (Response::Error(e), CommandAction::None);
+            }
             let response = Response::Success(format!("Encap rule {} added", rule.rule_id));
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
@@ -524,10 +538,9 @@ pub fn handle_supervisor_command(
                 source: crate::RuleSource::Dynamic,
             };
 
-            master_rules
-                .lock()
-                .unwrap()
-                .insert(rule.rule_id.clone(), rule.clone());
+            if let Err(e) = store_rule(master_rules, &rule) {
+                return (Response::Error(e), CommandAction::None);
+            }
             let response = Response::Success(format!("Decap rule {} added", rule.rule_id));
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
@@ -747,11 +760,12 @@ pub fn handle_supervisor_command(
             } else {
                 // Merge: add new rules that don't conflict
                 let mut rules = master_rules.lock().unwrap();
+                let mut merged = rules.clone();
                 let mut added = 0;
                 let mut skipped = 0;
                 for new_rule in new_rules {
                     // Check for duplicate input tuple
-                    let exists = rules.values().any(|r| {
+                    let exists = merged.values().any(|r| {
                         r.input_interface == new_rule.input_interface
                             && r.input_group == new_rule.input_group
                             && r.input_port == new_rule.input_port
@@ -760,10 +774,17 @@ pub fn handle_supervisor_command(
                     if exists {
                         skipped += 1;
                     } else {
-                        rules.insert(new_rule.rule_id.clone(), new_rule);
+                        merged.insert(new_rule.rule_id.clone(), new_rule);
                         added += 1;
                     }
                 }
+                if let Err(e) = crate::validation::check_rule_set(merged.values()) {
+                    return (
+                        Response::Error(format!("Configuration not merged: {e}")),
+                        CommandAction::None,
+                    );
+                }
+                *rules = merged;
                 drop(rules);
                 (
                     Response::Success(format!(

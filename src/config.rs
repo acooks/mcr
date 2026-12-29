@@ -430,6 +430,9 @@ impl Config {
             }
         }
 
+        crate::validation::check_rule_set(&self.to_forwarding_rules())
+            .map_err(|reason| ConfigError::RuleSetTooLarge { reason })?;
+
         // Validate pinning configuration
         for (interface, cores) in &self.pinning {
             validate_interface_name(interface)?;
@@ -862,6 +865,10 @@ pub enum ConfigError {
     InvalidControlPlane {
         reason: String,
     },
+    /// The workers cannot take the rules: too many, or too large.
+    RuleSetTooLarge {
+        reason: String,
+    },
     /// A rule names a group in the 224.0.0.0/24 Local Network Control Block,
     /// which is never forwardable (RFC 5771 §4).
     NonForwardableGroup {
@@ -901,6 +908,7 @@ impl std::fmt::Display for ConfigError {
             ConfigError::EmptyPinning { interface } => {
                 write!(f, "empty core list for pinned interface '{}'", interface)
             }
+            ConfigError::RuleSetTooLarge { reason } => write!(f, "{}", reason),
             ConfigError::InvalidPimConfig { reason } => {
                 write!(f, "invalid PIM configuration: {}", reason)
             }
