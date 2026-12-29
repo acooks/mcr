@@ -541,7 +541,7 @@ The TTL policy applies only to Forward mode.
 
 ## Control socket
 
-The control socket is a Unix stream socket. A client connects, sends one JSON command and reads one JSON response. `mcrctl` is such a client. The `SupervisorCommand` and `Response` types in `src/lib.rs` define the commands and the responses.
+The control socket is a Unix stream socket. A client connects, sends one JSON command and reads one JSON response. `mcrctl` is such a client. The supervisor closes the connection if the client does not send its complete command within 10 seconds, or does not read the response within 10 seconds. The `SupervisorCommand` and `Response` types in `src/lib.rs` define the commands and the responses.
 
 ### Rule fields on the control socket
 

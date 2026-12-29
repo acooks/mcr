@@ -53,7 +53,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `cli_functional` | `mcrctl` commands with a supervisor that runs. |
 | `supervisor_resilience` | Worker restart after a kill. The supervisor keeps running after SIGHUP. Recovery after an interface is deleted, made again, renamed or set down. An output that is deleted does not disturb the other outputs. |
 | `supervisor_death` | The workers exit when the supervisor dies. SIGTERM ends a supervisor that is about to restart a worker. |
-| `control_socket_responsiveness` | The control socket answers during worker restarts. |
+| `control_socket_responsiveness` | The control socket answers during worker restarts, and while a client or a worker does not. A silent client does not hold off a worker restart or the shutdown. |
 | `protocol_igmp` | IGMP reports, leaves and the querier. |
 | `protocol_pim` | PIM-SM neighbors, static RP and configuration through the control socket. |
 | `protocol_msdp` | MSDP peers, SA cache and configuration through the control socket. |
