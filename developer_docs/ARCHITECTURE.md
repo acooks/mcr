@@ -193,7 +193,7 @@ A client adds Encap and Decap rules with the `AddEncapRule` and `AddDecapRule` c
 The supervisor listens on the control socket, a Unix socket (default `/tmp/mcrd_control.sock`). A task for each connection reads the command. The main loop of the supervisor carries out the commands one by one, so two commands never change the rules at the same time. The main loop also restarts the workers, so it does not wait for a client or for the reply of a worker.
 
 - **Protocol:** A client sends one JSON command and receives one JSON response. The `Subscribe` command keeps the connection open and streams protocol events.
-- **Versioning:** `PROTOCOL_VERSION` is a constant in `src/lib.rs`. The `GetVersion` command returns it.
+- **Versioning:** `PROTOCOL_VERSION` is a constant in `src/lib.rs`. The `GetVersion` command returns it, with the release version of `mcrd`. `mcrctl` sends `GetVersion` before each command and warns if the release versions are different. It does not refuse, so an operator can still examine an `mcrd` of another version.
 - **Rule IDs:** When a client gives no rule ID, the supervisor computes one. The ID is a hash of interface, group, port, protocol and, if the rule has one, source. Thus the ID does not change when the configuration loads again or MCR restarts.
 
 For the commands and their options, see the [reference manual](../user_docs/REFERENCE.md).

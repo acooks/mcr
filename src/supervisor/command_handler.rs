@@ -659,6 +659,7 @@ pub fn handle_supervisor_command(
         SupervisorCommand::GetVersion => (
             Response::Version {
                 protocol_version: crate::PROTOCOL_VERSION,
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
             },
             CommandAction::None,
         ),
@@ -1559,8 +1560,13 @@ mod tests {
             None,
         );
 
-        if let crate::Response::Version { protocol_version } = response {
+        if let crate::Response::Version {
+            protocol_version,
+            version,
+        } = response
+        {
             assert_eq!(protocol_version, crate::PROTOCOL_VERSION);
+            assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         } else {
             panic!("Expected Version response");
         }
