@@ -23,6 +23,7 @@ use crate::protocols::{ProtocolEvent, TimerRequest, TimerType};
 use crate::{log_debug, log_info, log_warning, ForwardingRule};
 
 use super::actions::{MribAction, OutgoingPacket, ProtocolHandlerResult, ProtocolType};
+use super::protocol_interfaces::{label, ProtocolInterfaces};
 use super::socket_helpers;
 use super::{
     get_interface_ipv4, lookup_rpf_route, parse_group_prefix, parse_pim_join_prune,
@@ -97,8 +98,8 @@ pub struct ProtocolState {
     /// Event buffer size for subscription manager
     event_buffer_size: usize,
 
-    /// Pending timers from protocol init (processed after timer_tx is available)
-    pub(super) pending_igmp_timers: Vec<TimerRequest>,
+    /// The interfaces that must run PIM or an IGMP querier
+    pub(super) protocol_interfaces: ProtocolInterfaces,
 }
 
 impl ProtocolState {
@@ -124,7 +125,7 @@ impl ProtocolState {
             logger,
             event_manager: None,
             event_buffer_size: 256, // Default
-            pending_igmp_timers: Vec::new(),
+            protocol_interfaces: ProtocolInterfaces::default(),
         }
     }
 
@@ -183,7 +184,8 @@ impl ProtocolState {
         }
     }
 
-    /// Initialize IGMP on specified interfaces
+    /// Initialize IGMP on specified interfaces. `update_protocol_interfaces`
+    /// starts it.
     pub fn enable_igmp(&mut self, interfaces: &[String], config: &crate::config::IgmpConfig) {
         use crate::protocols::igmp::IgmpConfig as ProtocolIgmpConfig;
 
@@ -195,49 +197,13 @@ impl ProtocolState {
             robustness_variable: config.robustness,
             ..ProtocolIgmpConfig::default()
         };
-
         for iface in interfaces {
-            // Check multicast capability
-            if let Err(e) = socket_helpers::check_multicast_capability(iface) {
-                log_warning!(
-                    self.logger,
-                    Facility::Supervisor,
-                    &format!("IGMP on {}: {}", iface, e)
-                );
-            }
-
-            // Get interface IP address
-            if let Some(ip) = get_interface_ipv4(iface) {
-                let state = InterfaceIgmpState::new(iface.clone(), ip, igmp_config.clone());
-                self.igmp_state.insert(iface.clone(), state);
-
-                // Schedule initial General Query for this interface
-                // The query will trigger hosts to send Membership Reports
-                self.pending_igmp_timers.push(TimerRequest {
-                    timer_type: TimerType::IgmpGeneralQuery {
-                        interface: iface.clone(),
-                    },
-                    fire_at: Instant::now(), // Send immediately
-                    replace_existing: true,
-                });
-
-                log_info!(
-                    self.logger,
-                    Facility::Supervisor,
-                    &format!("IGMP enabled on interface {} (IP: {})", iface, ip)
-                );
-            } else {
-                log_warning!(
-                    self.logger,
-                    Facility::Supervisor,
-                    &format!("Cannot enable IGMP on {}: no IPv4 address found", iface)
-                );
-            }
+            self.want_igmp_querier(iface, igmp_config.clone());
         }
-        self.igmp_enabled = !self.igmp_state.is_empty();
     }
 
-    /// Initialize PIM-SM with the given configuration
+    /// Initialize PIM-SM with the given configuration.
+    /// `update_protocol_interfaces` starts it on the interfaces.
     pub fn enable_pim(&mut self, config: &crate::config::PimConfig) {
         use crate::protocols::pim::PimInterfaceConfig;
 
@@ -270,52 +236,15 @@ impl ProtocolState {
             }
         }
 
-        // Initialize per-interface PIM state
         for iface_config in &config.interfaces {
-            // Check multicast capability
-            if let Err(e) = socket_helpers::check_multicast_capability(&iface_config.name) {
-                log_warning!(
-                    self.logger,
-                    Facility::Supervisor,
-                    &format!("PIM on {}: {}", iface_config.name, e)
-                );
-            }
-
-            if let Some(ip) = get_interface_ipv4(&iface_config.name) {
-                let pim_iface_config = PimInterfaceConfig {
-                    dr_priority: iface_config.dr_priority,
-                    hello_period: std::time::Duration::from_secs(iface_config.hello_period),
-                    ..PimInterfaceConfig::default()
-                };
-                let timers =
-                    self.pim_state
-                        .enable_interface(&iface_config.name, ip, pim_iface_config);
-
-                // Schedule PIM Hello timer (if timer channel is available)
-                if let Some(ref timer_tx) = self.timer_tx {
-                    for timer in timers {
-                        if let Err(e) = timer_tx.try_send(timer) {
-                            log_warning!(
-                                self.logger,
-                                Facility::Supervisor,
-                                &format!("Failed to schedule PIM Hello timer: {}", e)
-                            );
-                        }
-                    }
-                }
-
-                log_info!(
-                    self.logger,
-                    Facility::Supervisor,
-                    &format!(
-                        "PIM enabled on interface {} (IP: {}, DR priority: {})",
-                        iface_config.name, ip, iface_config.dr_priority
-                    )
-                );
-            }
+            let pim_iface_config = PimInterfaceConfig {
+                dr_priority: iface_config.dr_priority,
+                hello_period: std::time::Duration::from_secs(iface_config.hello_period),
+                ..PimInterfaceConfig::default()
+            };
+            self.want_pim(&iface_config.name, pim_iface_config);
         }
 
-        self.pim_enabled = !config.interfaces.is_empty();
         if self.pim_enabled {
             log_info!(
                 self.logger,
@@ -2486,7 +2415,7 @@ impl ProtocolState {
     /// - Receive PIM Register messages (when we're the RP)
     ///
     /// Note: This creates the socket but does NOT join multicast groups.
-    /// Call `join_pim_multicast_on_interface()` for each PIM-enabled interface.
+    /// `update_protocol_interfaces()` does this for each PIM-enabled interface.
     pub fn create_pim_socket(&mut self) -> Result<()> {
         // PIM is IP protocol 103
         const IPPROTO_PIM: i32 = 103;
@@ -2660,48 +2589,62 @@ impl ProtocolState {
         // which is needed for MSDP SA origination even in PIM-only deployments
         if (self.igmp_enabled || self.pim_enabled) && self.igmp_recv_socket.is_none() {
             self.create_igmp_socket()?;
-
-            // IGMP-specific interface setup: only when IGMP is enabled
-            if self.igmp_enabled {
-                // Enable ALLMULTI and join IGMPv3 all-routers on each IGMP-enabled interface
-                let interfaces: Vec<String> = self.igmp_state.keys().cloned().collect();
-                for interface in &interfaces {
-                    // Enable ALLMULTI to receive all multicast at L2
-                    if let Err(e) = self.enable_allmulti_on_interface(interface) {
-                        log_warning!(
-                            self.logger,
-                            Facility::Supervisor,
-                            &format!("Failed to enable ALLMULTI on {}: {}", interface, e)
-                        );
-                    }
-
-                    // Join 224.0.0.22 to receive IGMPv3 Membership Reports
-                    if let Err(e) = self.join_igmp_v3_all_routers(interface) {
-                        log_warning!(
-                            self.logger,
-                            Facility::Supervisor,
-                            &format!("Failed to join IGMPv3 all-routers on {}: {}", interface, e)
-                        );
-                    }
-                }
-            }
         }
         if self.pim_enabled && self.pim_socket.is_none() {
             self.create_pim_socket()?;
+        }
+        Ok(())
+    }
 
-            // Join ALL-PIM-ROUTERS multicast group on each PIM-enabled interface
-            let interfaces: Vec<String> = self.pim_state.interfaces.keys().cloned().collect();
-            for interface in interfaces {
-                if let Err(e) = self.join_pim_multicast_on_interface(&interface) {
-                    log_warning!(
-                        self.logger,
-                        Facility::Supervisor,
-                        &format!("Failed to join PIM multicast on {}: {}", interface, e)
-                    );
+    /// Join the groups that a protocol needs on an interface, so that the
+    /// messages of other routers and hosts arrive.
+    pub(super) fn join_protocol_groups(&self, protocol: ProtocolType, interface: &str) {
+        let warn = |what: &str, e: anyhow::Error| {
+            log_warning!(
+                self.logger,
+                Facility::Supervisor,
+                &format!("Failed to {} on {}: {}", what, interface, e)
+            );
+        };
+        match protocol {
+            ProtocolType::Pim => {
+                if let Err(e) = self.join_pim_multicast_on_interface(interface) {
+                    warn("join PIM multicast", e);
+                }
+            }
+            ProtocolType::Igmp => {
+                // Enable ALLMULTI to receive all multicast at L2
+                if let Err(e) = self.enable_allmulti_on_interface(interface) {
+                    warn("enable ALLMULTI", e);
+                }
+                // Join 224.0.0.22 to receive IGMPv3 Membership Reports
+                if let Err(e) = self.join_igmp_v3_all_routers(interface) {
+                    warn("join IGMPv3 all-routers", e);
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Leave the group that `join_protocol_groups` joined.
+    pub(super) fn leave_protocol_group(
+        &self,
+        protocol: ProtocolType,
+        interface: &str,
+        ifindex: u32,
+    ) {
+        let (socket, group) = match protocol {
+            ProtocolType::Pim => (&self.pim_socket, Ipv4Addr::new(224, 0, 0, 13)),
+            ProtocolType::Igmp => (&self.igmp_send_socket, Ipv4Addr::new(224, 0, 0, 22)),
+        };
+        let Some(socket) = socket else { return };
+        let left = socket_helpers::leave_multicast_group(socket.as_raw_fd(), group, ifindex as i32);
+        if let Err(e) = left {
+            log_debug!(
+                self.logger,
+                Facility::Supervisor,
+                &format!("{} on {}: {}", label(protocol), interface, e)
+            );
+        }
     }
 
     /// A duplicate of the IGMP receive socket (AF_PACKET) for the receiver
@@ -2850,6 +2793,12 @@ impl ProtocolState {
         let mut sent = 0;
 
         for packet in packets {
+            if self
+                .protocol_interfaces
+                .is_waiting(packet.protocol, &packet.interface)
+            {
+                continue;
+            }
             match self.send_packet(&packet) {
                 Ok(()) => {
                     sent += 1;

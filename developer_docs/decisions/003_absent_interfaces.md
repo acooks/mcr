@@ -45,4 +45,27 @@ A failed `mcrd` was started again after 5 s, as `packaging/systemd/mcrd.service`
 - A wrong interface name does not stop `mcrd`. An operator must look at the log or at `mcrctl list-workers` to find it. A monitor that looks only at the service does not see it.
 - While an interface is absent, the log also has a warning for each try to start a worker, at most 16 s apart.
 
-**Not covered:** PIM and IGMP. If one of their interfaces is absent at the start, `mcrd` logs a warning, but does not enable the protocol when the interface appears.
+## PIM and IGMP
+
+Added 2026-12-30. This applies to the interfaces in the `pim` and `igmp` sections of the configuration file, and to those from `mcrctl pim enable` and `mcrctl igmp enable-querier`.
+
+Before this, `mcrd` looked at such an interface one time only.
+A measurement with a second PIM router and a host on the link showed these faults (one run of each case, 12 s after the change):
+
+| Case | Result before |
+| --- | --- |
+| The interface is absent at the start and appears later | PIM and IGMP do not start |
+| The interface has no IPv4 address at the start and gets one later | PIM and IGMP do not start |
+| The interface is deleted and created again | `mcrd` sends Hellos, but receives none, because the new interface does not have the group memberships. The neighbor still lists `mcrd`. |
+| The interface gets another address | `mcrd` sends from the old address, which the host does not have |
+
+`mcrd` now keeps a list of the interfaces that must run each protocol, and compares it with the interfaces after each link or IPv4 address change (`src/supervisor/protocol_interfaces.rs`).
+
+1. A protocol waits while its interface is absent or has no IPv4 address. It sends nothing. The log has one warning for each wait.
+2. It starts, or starts again, when the interface has an address. It joins its groups if the ifindex is new, and sends a Hello or a General Query at once.
+3. The learned neighbors and groups stay during the wait, and their own timers remove them. If `mcrd` removed them at once, a short failure would stop the feeds until each neighbor sends its Join again, which can take 60 s.
+4. PIM uses a new generation ID at each start, so that the neighbors know that Joins can be lost (RFC 7761 §4.3.1).
+5. The address in use stays while the interface has it. A second address does not disturb the protocols.
+6. `mcrctl pim enable` and `mcrctl igmp enable-querier` refuse an interface that is absent or has no address. A person who types a wrong name gets the error at once.
+
+**Trade-off:** While the interface is absent, the relay can still use a neighbor or a group that is gone. This ends when their timers expire: with the default times after 105 s for a neighbor, 210 s for a PIM Join and 260 s for a group.

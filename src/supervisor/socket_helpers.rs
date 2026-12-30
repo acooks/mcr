@@ -32,8 +32,8 @@ const PACKET_AUXDATA: libc::c_int = 8;
 /// An IP network (address + prefix length), similar to ipnetwork::IpNetwork
 #[derive(Debug, Clone)]
 pub struct IpNetwork {
-    addr: std::net::IpAddr,
-    prefix: u8,
+    pub(super) addr: std::net::IpAddr,
+    pub(super) prefix: u8,
 }
 
 impl IpNetwork {

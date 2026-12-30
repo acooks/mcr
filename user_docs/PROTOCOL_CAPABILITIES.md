@@ -105,7 +105,7 @@ MCR is an IGMP querier on the interfaces in `querier_interfaces`. It tracks grou
 }
 ```
 
-IGMP starts when `querier_interfaces` is not empty. There is no `enabled` field. Each interface must have an IPv4 address.
+IGMP starts when `querier_interfaces` is not empty. There is no `enabled` field. Each interface must have an IPv4 address. See [Interfaces That Change](#interfaces-that-change).
 
 MCR sets `IFF_ALLMULTI` on each querier interface and joins 224.0.0.22 there.
 
@@ -233,7 +233,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 }
 ```
 
-PIM starts when `enabled` is `true` and `interfaces` is not empty. Each interface must have an IPv4 address. `router_id` is optional and has no effect on protocol messages.
+PIM starts when `enabled` is `true` and `interfaces` is not empty. Each interface must have an IPv4 address. See [Interfaces That Change](#interfaces-that-change). `router_id` is optional and has no effect on protocol messages.
 
 To change PIM while `mcrd` runs:
 
@@ -402,7 +402,7 @@ When IGMP or PIM starts on an interface, MCR examines the interface flags. It wr
 - The interface is down.
 - The interface does not have the `IFF_MULTICAST` flag.
 
-MCR does not start a protocol on an interface that has no IPv4 address.
+MCR does not start a protocol on an interface that has no IPv4 address. See [Interfaces That Change](#interfaces-that-change).
 
 Example of the warning text:
 
@@ -415,6 +415,22 @@ To see the flag:
 ```bash
 ip link show eth0 | grep -o MULTICAST
 ```
+
+## Interfaces That Change
+
+PIM and the IGMP querier follow a change of their interface. No restart is necessary.
+
+- **The interface is absent, or has no IPv4 address:** The protocol waits. The log has one warning. The protocol starts when the interface has an IPv4 address.
+- **The interface is deleted and created again:** The protocol starts again on the new interface. The neighbors and groups that MCR learned before stay until they expire.
+- **The address changes:** The protocol uses the new address. PIM neighbors see a new neighbor, and the old one expires.
+- **The interface has more than one address:** The protocol uses the first one for as long as the interface has it.
+
+```text
+PIM does not run on eth1: the interface has no IPv4 address. It starts when the interface has an IPv4 address
+PIM enabled on interface eth1 (IP: 10.1.0.1, DR priority: 1)
+```
+
+`mcrctl pim enable` and `mcrctl igmp enable-querier` give an error if the interface is absent or has no IPv4 address.
 
 ## Example: Last-Hop Router and RP
 

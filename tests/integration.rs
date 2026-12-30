@@ -85,6 +85,9 @@ mod control_socket_responsiveness; // 2 tests: Control socket latency during wor
 #[path = "integration/protocol_igmp.rs"]
 mod protocol_igmp; // IGMP querier control and configuration tests (requires root)
 
+#[path = "integration/protocol_interfaces.rs"]
+mod protocol_interfaces; // PIM and IGMP on interfaces that appear late or change (requires root)
+
 #[path = "integration/protocol_pim.rs"]
 mod protocol_pim; // PIM neighbor management and configuration tests (requires root)
 

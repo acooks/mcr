@@ -38,6 +38,8 @@ use super::socket_helpers::{global_interface_cache, interface_flags};
 // Netlink constants not exposed by libc
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
+const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_PROP_LIST: u16 = 52;
 const IFLA_ALT_IFNAME: u16 = 53;
@@ -89,6 +91,8 @@ pub enum InterfaceEvent {
     /// addition to the events above: `Up` also reports a link that was set
     /// down or lost its carrier.
     State(LinkState),
+    /// An IPv4 address was added to an interface, or removed.
+    Address,
     /// The monitor's receive queue overran and link events were lost: the
     /// supervisor re-checks every worker and pending spawn against the
     /// interfaces as they are now.
@@ -135,7 +139,8 @@ pub fn spawn_netlink_monitor(
     (handle, rx)
 }
 
-/// Create a non-blocking netlink socket bound to RTMGRP_LINK.
+/// Create a non-blocking netlink socket that receives the changes of the links
+/// and of the IPv4 addresses.
 fn create_netlink_socket() -> std::io::Result<NetlinkSocket> {
     // SAFETY: `socket` takes no pointers.
     let fd = unsafe {
@@ -152,9 +157,10 @@ fn create_netlink_socket() -> std::io::Result<NetlinkSocket> {
     // SAFETY: all-zero bytes are a valid `sockaddr_nl`.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
-    // RTMGRP_LINK is absent from bionic's libc; the rtnetlink UAPI value is stable.
+    // Absent from bionic's libc; the rtnetlink UAPI values are stable.
     const RTMGRP_LINK: u32 = 1;
-    addr.nl_groups = RTMGRP_LINK;
+    const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+    addr.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR;
 
     // SAFETY: `addr` is a valid `sockaddr_nl` that outlives the call, and its size is passed.
     let ret = unsafe {
@@ -351,6 +357,22 @@ fn parse_link_states(data: &[u8]) -> Vec<LinkState> {
     states
 }
 
+/// Whether a message in `data` reports an address that was added or removed.
+fn has_address_change(data: &[u8]) -> bool {
+    let mut offset = 0;
+    while offset + NLMSGHDR_SIZE <= data.len() {
+        let (msg_len, msg_type) = read_nlmsghdr(data, offset);
+        if msg_len < NLMSGHDR_SIZE || msg_len > data.len() - offset {
+            break;
+        }
+        if matches!(msg_type, RTM_NEWADDR | RTM_DELADDR) {
+            return true;
+        }
+        offset += align4(msg_len);
+    }
+    false
+}
+
 /// Internal function that runs the netlink monitoring loop.
 async fn run_netlink_monitor(
     logger: &Logger,
@@ -434,9 +456,14 @@ async fn run_netlink_monitor(
                                 ),
                             );
                         }
-                        InterfaceEvent::State(_) | InterfaceEvent::Resync => {}
+                        InterfaceEvent::State(_)
+                        | InterfaceEvent::Address
+                        | InterfaceEvent::Resync => {}
                     }
                     let _ = tx.send(event).await;
+                }
+                if has_address_change(&buf[..n]) {
+                    let _ = tx.send(InterfaceEvent::Address).await;
                 }
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -698,6 +725,17 @@ mod tests {
         match &events[0] {
             InterfaceEvent::Up(name) => assert_eq!(name, "br0"),
             other => panic!("Expected Up(br0), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn an_address_change_is_seen_after_a_link_message() {
+        let link = build_nlmsg(RTM_NEWLINK, 4, Some("br0"));
+        assert!(!has_address_change(&link));
+        for kind in [RTM_NEWADDR, RTM_DELADDR] {
+            let mut both = link.clone();
+            both.extend_from_slice(&build_nlmsg(kind, 4, None));
+            assert!(has_address_change(&both));
         }
     }
 

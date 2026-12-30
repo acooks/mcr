@@ -313,6 +313,16 @@ impl PimInterfaceState {
         }
     }
 
+    /// Start again after the interface or its address changed. The neighbors
+    /// stay until they expire. The new generation ID makes them send their
+    /// Joins again, because some may be lost (RFC 7761 §4.3.1).
+    pub fn restart(&mut self, address: Ipv4Addr, config: PimInterfaceConfig) {
+        self.address = address;
+        self.config = config;
+        self.generation_id = rand::random();
+        self.elect_dr();
+    }
+
     /// Check if we are the DR on this interface
     pub fn is_dr(&self) -> bool {
         self.designated_router == Some(self.address)
