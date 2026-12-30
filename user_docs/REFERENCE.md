@@ -149,6 +149,8 @@ mcrctl [--socket-path <PATH>] <COMMAND>
 
 If the supervisor refuses a command, the response with the reason is on standard output. Other errors are on standard error. The removal of a rule that does not exist is not an error.
 
+Before each command, `mcrctl` asks the supervisor for its version. If it is not the version of `mcrctl`, there is a warning on standard error, and `mcrctl` still sends the command. The warning does not change the exit status. An `mcrd` of another version can ignore an option that it does not know. The usual cause is an `mcrd` that did not restart after an upgrade. The RPM package restarts only `mcrd.service`, not other instances. The check compares release versions, so it does not find two different builds of the same release.
+
 | Command | Description |
 | :------ | :---------- |
 | `add` | Add a rule. |
@@ -158,7 +160,7 @@ If the supervisor refuses a command, the response with the reason is on standard
 | `worker-stats` | Show the packet counters of each worker. |
 | `list-workers` | Show the workers. |
 | `ping` | Do a health check. The response is `pong`. |
-| `version` | Show the version of the control protocol (`protocol_version`). |
+| `version` | Show the version of the running `mcrd` (`version`) and of the control protocol (`protocol_version`). |
 | `log-level` | Show or set log levels. |
 | `config` | Show, load, save or check a configuration. |
 | `pim`, `igmp`, `msdp`, `mroute`, `subscribe` | Protocol commands. |

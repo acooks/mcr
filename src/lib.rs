@@ -550,6 +550,9 @@ pub enum Response {
     },
     Version {
         protocol_version: u32,
+        /// Release version of `mcrd`. Absent in replies from before 0.2.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
     },
     /// Running configuration response (for `mcrctl show`)
     Config(Config),

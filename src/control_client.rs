@@ -71,7 +71,7 @@ pub enum CliCommand {
         #[clap(subcommand)]
         action: LogLevelAction,
     },
-    /// Get supervisor protocol version
+    /// Get the version of the supervisor and of the control protocol
     Version,
     /// Configuration management
     Config {
@@ -621,7 +621,50 @@ pub fn build_command(cli_command: CliCommand) -> Result<multicast_relay::Supervi
     })
 }
 
-#[cfg(not(test))]
+/// The longest time that the version check can delay a command.
+const VERSION_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The warning for an `mcrd` that is not the same version as this `mcrctl`.
+/// `mcrd` is `None` for a supervisor that does not report its version.
+fn version_warning(mcrd: Option<&str>) -> Option<String> {
+    let own = env!("CARGO_PKG_VERSION");
+    let mcrd = match mcrd {
+        Some(version) if version == own => return None,
+        Some(version) => version,
+        None => "an older version that does not report its number",
+    };
+    Some(format!(
+        "warning: mcrctl is {own} but the running mcrd is {mcrd}; \
+         mcrd can ignore options that it does not know. \
+         After an upgrade, restart mcrd."
+    ))
+}
+
+/// Ask the supervisor for its version and warn on stderr if it is different.
+/// A failure here is not reported: the command itself follows and reports it.
+async fn warn_if_versions_differ(socket_path: &std::path::Path) {
+    use multicast_relay::{Response, SupervisorCommand};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let query = async {
+        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+        stream
+            .write_all(&serde_json::to_vec(&SupervisorCommand::GetVersion)?)
+            .await?;
+        stream.shutdown().await?;
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await?;
+        anyhow::Ok(serde_json::from_slice::<Response>(&reply)?)
+    };
+    if let Ok(Ok(Response::Version { version, .. })) =
+        tokio::time::timeout(VERSION_CHECK_TIMEOUT, query).await
+    {
+        if let Some(warning) = version_warning(version.as_deref()) {
+            eprintln!("{warning}");
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     use multicast_relay::Response;
@@ -634,6 +677,8 @@ async fn main() -> Result<()> {
     let is_subscribe = matches!(args.command, CliCommand::Subscribe { .. });
 
     let command = build_command(args.command)?;
+
+    warn_if_versions_differ(&args.socket_path).await;
 
     let mut stream = UnixStream::connect(args.socket_path).await?;
     let command_bytes = serde_json::to_vec(&command)?;

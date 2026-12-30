@@ -21,6 +21,9 @@ mod log_level_control; // 2 tests: IPC communication for log level control (comm
 #[path = "integration/worker_cpu.rs"]
 mod worker_cpu; // Only a pinning entry pins a worker to a core (requires root)
 
+#[path = "integration/version_warning.rs"]
+mod version_warning; // mcrctl warns about an mcrd of another version (one test requires root)
+
 #[path = "integration/subscribe.rs"]
 mod subscribe; // A subscription never blocks the control socket (requires root)
 

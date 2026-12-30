@@ -36,6 +36,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `cli` | `mcrd supervisor` and `mcrd worker` start. |
 | `log_level_control` | Log level commands through the control socket. |
 | `worker_cpu` | Only a `pinning` entry in the configuration file pins a worker to a core. |
+| `version_warning` | `mcrctl` warns about an `mcrd` of another version, and the command, its output and its exit status stay the same. |
 | `subscribe` | An open event subscription does not block the control socket. |
 | `partial_checksum` | A copy has a complete checksum when the sender uses checksum offload. |
 | `malformed_ipv4` | A wrong IPv4 total length does not stop the worker. |
