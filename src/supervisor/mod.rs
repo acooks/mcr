@@ -4,6 +4,7 @@
 mod actions;
 mod command_handler;
 mod event_subscription;
+mod group_join;
 mod link_log;
 mod netlink_monitor;
 mod pim_upstream;
@@ -624,6 +625,38 @@ fn full_rule_set(
     match protocol_coordinator.lock().unwrap().as_ref() {
         Some(coordinator) => coordinator.compile_rules(),
         None => master_rules.lock().unwrap().values().cloned().collect(),
+    }
+}
+
+/// Log what a membership update did. A failure that is the same as the last
+/// one is not logged again.
+fn log_join_changes(
+    logger: &Logger,
+    changes: &group_join::JoinChanges,
+    last_failure: &mut Option<(usize, String)>,
+) {
+    if changes.joined + changes.left > 0 {
+        log_info!(
+            logger,
+            Facility::Supervisor,
+            &format!(
+                "Input groups of the rules: joined {}, left {}",
+                changes.joined, changes.left
+            )
+        );
+    }
+    if changes.failed != *last_failure {
+        if let Some((count, error)) = &changes.failed {
+            log_warning!(
+                logger,
+                Facility::Supervisor,
+                &format!(
+                    "Could not join {} input group(s), so their packets may not arrive: {}",
+                    count, error
+                )
+            );
+        }
+        last_failure.clone_from(&changes.failed);
     }
 }
 
@@ -2615,6 +2648,7 @@ pub async fn run(
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         match initialize_protocol_subsystem(&empty_config, supervisor_logger.clone()) {
@@ -2647,6 +2681,17 @@ pub async fn run(
             }
         }
     }
+
+    // The memberships for the input groups of the rules, unless the startup
+    // file says no. `joins_due`: a command or a link event may have changed
+    // what the rules need. The protocol tick then updates the memberships, so
+    // that many commands in a row cause one update.
+    let join_groups = startup_config.as_ref().and_then(|c| c.join_groups);
+    let mut group_joins = join_groups
+        .unwrap_or(true)
+        .then(group_join::GroupJoins::default);
+    let mut joins_due = true;
+    let mut join_failure = None;
 
     let running_config = Arc::new(Mutex::new(RunningConfig::new(startup_config)));
 
@@ -2693,6 +2738,7 @@ pub async fn run(
             // A client sent its command. Commands are carried out here, one by
             // one, so that they do not change the rules at the same time.
             Some(read) = clients_reading.join_next() => {
+                joins_due = true;
                 let handled = match read {
                     Ok(Ok((client_stream, command))) => {
                         handle_client(
@@ -2806,6 +2852,7 @@ pub async fn run(
             // Those that the tick already took wait in `wait_before_restart`,
             // which `link_events` wakes.
             Some(event) = netlink_rx.recv() => {
+                joins_due = true;
                 // After lost link events, the log takes the states as they are.
                 let states = match &event {
                     netlink_monitor::InterfaceEvent::State(state) => vec![state.clone()],
@@ -2948,6 +2995,9 @@ pub async fn run(
                         .lock()
                         .unwrap()
                         .stop_stale_workers(None, Some(ifindex));
+                    if let Some(joins) = &mut group_joins {
+                        joins.interface_removed(ifindex);
+                    }
                 }
                 }
             }
@@ -3033,6 +3083,11 @@ pub async fn run(
             // Protocol event processing (every 100ms)
             // Processes IGMP reports, PIM messages, and timer events
             _ = protocol_event_interval.tick() => {
+                if let Some(joins) = group_joins.as_mut().filter(|_| joins_due) {
+                    joins_due = false;
+                    let changes = joins.update(master_rules.lock().unwrap().values());
+                    log_join_changes(&supervisor_logger, &changes, &mut join_failure);
+                }
                 let processed = protocol_coordinator.lock().unwrap().as_mut().map(|c| {
                     let (mrib_modified, timers) = c.process_pending_events();
                     (mrib_modified, timers, c.timer_tx.clone(), c.rules_dirty())

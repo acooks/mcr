@@ -433,9 +433,20 @@ All top-level fields are optional. If the file has a field name that MCR does no
 | `rules[].ttl_policy` | `"decrement"` | The TTL policy of Forward mode: `"decrement"`, `"preserve"` or `{ reset: N }`. |
 | `pinning` | Empty | A map from an interface name to a list of CPU cores. The list cannot be empty. See [Workers](#workers). |
 | `multicast_ttl` | `1` | The TTL of Republish copies to a group. The supervisor reads it only at startup. |
+| `join_groups` | `true` | Join the input group of each rule on its input interface. See [Input groups](#input-groups). The supervisor reads it only at startup. |
 | `pim`, `igmp`, `msdp`, `control_plane` | None | See [Protocol configuration](#protocol-configuration). |
 
 Two rules in one file cannot have the same input interface, group, port, protocol and source. The conditions of [Add a rule](#add-a-rule) for group addresses and interface names apply.
+
+### Input groups
+
+The supervisor joins the input group of each rule from the configuration file or from `mcrctl`, and leaves it when no rule needs it. The kernel sends the IGMP reports. Switches with IGMP snooping and multicast routers then send the group to this host.
+
+- If all rules for a group have a `source`, MCR joins for those sources only. For more than 10 sources, it joins for all sources.
+- MCR does not join for a rule with input group `0.0.0.0`, for a rule on a loopback interface, or for a rule that PIM made.
+- `ip maddr show dev eth0` shows the joined groups.
+
+With a join, the kernel also processes each packet of the group itself, which uses more CPU time. It can also give the packets to a different program: see [TROUBLESHOOTING.md](./TROUBLESHOOTING.md#a-different-program-receives-the-packets-of-a-rule). If the network sends the groups without a request, set `join_groups: false` to prevent both.
 
 ### Protocol configuration
 

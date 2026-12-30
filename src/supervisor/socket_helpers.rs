@@ -960,10 +960,8 @@ pub fn create_packet_socket(
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
-/// Create a temporary DGRAM socket for ioctl operations
-///
-/// This socket is typically used for interface configuration (SIOCGIFFLAGS, etc.)
-/// and should be closed after the ioctl completes.
+/// Create an unbound UDP socket, for ioctl operations (SIOCGIFFLAGS, etc.) or
+/// to hold group memberships.
 pub fn create_ioctl_socket() -> Result<std::os::fd::OwnedFd> {
     // SAFETY: libc::socket is safe to call with valid domain/type/protocol values.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
@@ -1042,26 +1040,89 @@ pub fn join_multicast_group(
     group: std::net::Ipv4Addr,
     interface_index: i32,
 ) -> Result<()> {
-    let mreqn = libc::ip_mreqn {
+    let request = mreqn(group, interface_index);
+    set_ip_option(fd, libc::IP_ADD_MEMBERSHIP, &request)
+        .with_context(|| format!("Failed to join multicast group {}", group))
+}
+
+/// Leave a group on an interface: the membership for all sources, or the
+/// memberships for each source, that this socket holds.
+pub(super) fn leave_multicast_group(
+    fd: RawFd,
+    group: std::net::Ipv4Addr,
+    interface_index: i32,
+) -> Result<()> {
+    let request = mreqn(group, interface_index);
+    set_ip_option(fd, libc::IP_DROP_MEMBERSHIP, &request)
+        .with_context(|| format!("Failed to leave multicast group {}", group))
+}
+
+/// Join a group on an interface, for one source or for all.
+pub(super) fn join_group(
+    fd: RawFd,
+    group: std::net::Ipv4Addr,
+    source: Option<std::net::Ipv4Addr>,
+    interface_index: i32,
+) -> Result<()> {
+    let Some(source) = source else {
+        return join_multicast_group(fd, group, interface_index);
+    };
+    /// `sockaddr_storage` with an IPv4 address
+    #[repr(C, align(8))]
+    struct Address([u8; 128]);
+    /// `group_source_req` in linux/in.h, which the libc crate does not have.
+    /// `ip_mreq_source` cannot name an interface that has no address.
+    #[repr(C)]
+    struct GroupSourceReq {
+        interface: u32,
+        group: Address,
+        source: Address,
+    }
+    const _: () = assert!(std::mem::size_of::<GroupSourceReq>() == 264);
+    const MCAST_JOIN_SOURCE_GROUP: i32 = 46;
+
+    let address = |a: std::net::Ipv4Addr| {
+        let mut bytes = [0; 128];
+        bytes[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+        bytes[4..8].copy_from_slice(&a.octets());
+        Address(bytes)
+    };
+    let request = GroupSourceReq {
+        interface: interface_index as u32,
+        group: address(group),
+        source: address(source),
+    };
+    set_ip_option(fd, MCAST_JOIN_SOURCE_GROUP, &request)
+        .with_context(|| format!("Failed to join multicast group {} from {}", group, source))
+}
+
+fn mreqn(group: std::net::Ipv4Addr, interface_index: i32) -> libc::ip_mreqn {
+    libc::ip_mreqn {
         imr_multiaddr: libc::in_addr {
             s_addr: u32::from(group).to_be(),
         },
         imr_address: libc::in_addr { s_addr: 0 },
         imr_ifindex: interface_index,
-    };
+    }
+}
 
-    // SAFETY: the kernel only reads `mreqn`, which outlives the call, and its
+/// Set an `IPPROTO_IP` option whose value is a plain C struct.
+fn set_ip_option<T>(fd: RawFd, name: i32, value: &T) -> std::io::Result<()> {
+    // SAFETY: the kernel only reads `value`, which outlives the call, and its
     // size is passed.
     let result = unsafe {
         libc::setsockopt(
             fd,
             libc::IPPROTO_IP,
-            libc::IP_ADD_MEMBERSHIP,
-            &mreqn as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::ip_mreqn>() as libc::socklen_t,
+            name,
+            value as *const T as *const libc::c_void,
+            std::mem::size_of::<T>() as libc::socklen_t,
         )
     };
-    check_libc_result(result, &format!("join multicast group {}", group))
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Receive queue for each socket a worker reads: the capture socket and
