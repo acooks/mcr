@@ -219,6 +219,7 @@ async fn sync_worker(
 async fn activate_rule(
     rule: ForwardingRule,
     added: crate::Response,
+    replaced: &str,
     master_rules: &Mutex<HashMap<String, ForwardingRule>>,
     protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
     worker_manager: &Mutex<WorkerManager>,
@@ -230,14 +231,14 @@ async fn activate_rule(
     loop {
         if socket_helpers::get_interface_index(interface).is_err() {
             return Response::Success(format!(
-                "Rule {} stored, but not active: interface {} does not exist. MCR relays when it exists",
+                "Rule {} stored, but not active: interface {} does not exist. MCR relays when it exists{replaced}",
                 rule.rule_id, interface
             ));
         }
         // Read again on each try: another client can remove or replace the rule.
         if !master_rules.lock().unwrap().contains_key(&rule.rule_id) {
             return Response::Error(format!(
-                "Rule {} was removed before it was active",
+                "Rule {} was removed or replaced before it was active",
                 rule.rule_id
             ));
         }
@@ -297,7 +298,7 @@ async fn activate_rule(
         let retry_at = tokio::time::Instant::now() + Duration::from_millis(50);
         if problem.is::<WorkerRefused>() || retry_at >= deadline {
             return Response::Error(format!(
-                "Rule {} is stored, but not active: {}",
+                "Rule {} is stored, but not active: {}{replaced}",
                 rule.rule_id, problem
             ));
         }
@@ -1836,7 +1837,11 @@ async fn handle_client(
                 }
             }
         }
-        CommandAction::EnsureWorkersAndAddRule { rule, is_pinned } => {
+        CommandAction::EnsureWorkersAndAddRule {
+            rule,
+            is_pinned,
+            replaced,
+        } => {
             // Spawn workers synchronously — this is a one-time operation per interface
             // (no backoff sleep) so brief blocking is acceptable for correctness.
             ensure_interface_workers(&rule.input_interface, is_pinned, &worker_manager, &logger)
@@ -1848,6 +1853,7 @@ async fn handle_client(
                 let reply = activate_rule(
                     rule,
                     final_response,
+                    &replaced,
                     &master_rules,
                     &protocol_coordinator,
                     &worker_manager,

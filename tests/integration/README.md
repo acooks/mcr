@@ -46,6 +46,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `tunnel` | Each packet of a feed crosses a real WireGuard tunnel between two instances, also when the packets are too large for the tunnel. Needs `wg`. |
 | `group_join` | The input group of a rule is joined while a rule needs it, so that a switch with IGMP snooping sends its packets. `join_groups: false` stops this. A source filter, an interface that is made again, and a relay in two directions. |
 | `rule_management` | Rule add and remove from the control socket to the workers. The removal of one rule does not disturb the traffic of another. The largest rule set works, and a larger one is refused. |
+| `rule_replacement` | A rule replaces the rule with the same input, also with a different ID. The old ID is gone, and the new rule stays in use after worker restarts. |
 | `rule_lookup` | (S,G) and (*,G) rules on one input: one rule applies to each packet. |
 | `test_basic` | Relay on one veth pair: packet counts, drop counters, worker statistics, capture filter. |
 | `test_scaling` | Relay of 1000, 10000 and 1000000 packets. |

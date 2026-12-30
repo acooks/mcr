@@ -119,9 +119,9 @@ not want. Give each supervisor its own `--control-socket-path`.
 **Symptom:** After a second `mcrctl add`, the outputs of the first rule are
 gone.
 
-**Cause:** Without `--rule-id`, MCR makes the rule ID from the input
-interface, group, port, protocol and source. A rule with the same input gets
-the same ID and replaces the old rule.
+**Cause:** An input (interface, group, port, protocol and source) has one
+rule. A new rule replaces the rule with the same input, also when
+`--rule-id` gives it a different ID.
 
 **Fix:** Put all outputs in one rule. Separate them with commas:
 

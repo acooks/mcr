@@ -195,6 +195,7 @@ The supervisor listens on the control socket, a Unix socket (default `/tmp/mcrd_
 - **Protocol:** A client sends one JSON command and receives one JSON response. The `Subscribe` command keeps the connection open and streams protocol events.
 - **Versioning:** `PROTOCOL_VERSION` is a constant in `src/lib.rs`. The `GetVersion` command returns it, with the release version of `mcrd`. `mcrctl` sends `GetVersion` before each command and warns if the release versions are different. It does not refuse, so an operator can still examine an `mcrd` of another version.
 - **Rule IDs:** When a client gives no rule ID, the supervisor computes one. The ID is a hash of interface, group, port, protocol and, if the rule has one, source. Thus the ID does not change when the configuration loads again or MCR restarts.
+- **One rule for each input:** A worker finds the relay rule or decapsulation rule of a packet by its input, thus it can hold one such rule for each input. The supervisor does the same: a new rule replaces the rule with the same input, whatever the IDs (`store_rule`), and `config load` without `--replace` skips it. Encapsulation rules are in a different table of the worker, which can hold more than one for each input.
 
 For the commands and their options, see the [reference manual](../user_docs/REFERENCE.md).
 

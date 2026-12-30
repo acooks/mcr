@@ -1053,6 +1053,21 @@ pub struct ForwardingRule {
     pub source: RuleSource,
 }
 
+impl ForwardingRule {
+    /// Whether a worker can hold only one of the two rules, because they have
+    /// the same input. An encap rule shares its input with other rules.
+    pub fn has_input_of(&self, other: &ForwardingRule) -> bool {
+        let is_encap = |rule: &ForwardingRule| matches!(rule.egress, EgressMode::Encap { .. });
+        !is_encap(self)
+            && !is_encap(other)
+            && self.input_interface == other.input_interface
+            && self.input_group == other.input_group
+            && self.input_port == other.input_port
+            && self.input_protocol == other.input_protocol
+            && self.input_source == other.input_source
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct FlowStats {
     pub input_group: Ipv4Addr,

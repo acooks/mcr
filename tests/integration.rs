@@ -51,6 +51,9 @@ mod group_join; // Rules join their input groups, so a snooping switch sends the
 #[path = "integration/rule_management.rs"]
 mod rule_management; // 1 test: E2E rule propagation from supervisor to data plane workers
 
+#[path = "integration/rule_replacement.rs"]
+mod rule_replacement; // One rule per input: a rule replaces the rule with its input (requires root)
+
 #[path = "integration/rule_lookup.rs"]
 mod rule_lookup; // (S,G) and (*,G) rules on one input: one rule per packet (requires root)
 
