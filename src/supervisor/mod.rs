@@ -8,6 +8,7 @@ mod group_join;
 mod link_log;
 mod netlink_monitor;
 mod pim_upstream;
+mod protocol_interfaces;
 mod protocol_state;
 mod running_config;
 pub mod socket_helpers;
@@ -531,17 +532,9 @@ pub fn initialize_protocol_subsystem(
         state.create_protocol_sockets()?;
     }
 
-    // Schedule any pending timers from protocol initialization
-    // This must happen AFTER socket creation so timers can send packets
-    for timer in state.pending_igmp_timers.drain(..) {
-        if let Err(e) = timer_tx.try_send(timer) {
-            log_warning!(
-                logger,
-                Facility::Supervisor,
-                &format!("Failed to schedule pending IGMP timer: {}", e)
-            );
-        }
-    }
+    // Start the protocols on the interfaces that are ready. This sends the
+    // first timers, and must be after the sockets exist.
+    state.update_protocol_interfaces();
 
     // Store event_tx in state for later use (e.g., spawning receiver loop via CLI)
     state.event_tx = Some(event_tx.clone());
@@ -626,6 +619,20 @@ fn full_rule_set(
         Some(coordinator) => coordinator.compile_rules(),
         None => master_rules.lock().unwrap().values().cloned().collect(),
     }
+}
+
+/// Start the protocols that a command added: the sockets that do not exist
+/// yet, the receiver loop with all sockets, and the interfaces.
+fn start_wanted_protocols(state: &mut protocol_state::ProtocolState) {
+    if let Err(e) = state.create_protocol_sockets() {
+        log_error!(
+            state.logger,
+            Facility::Supervisor,
+            &format!("Failed to create protocol sockets: {:#}", e)
+        );
+    }
+    state.restart_receiver_loop();
+    state.update_protocol_interfaces();
 }
 
 /// Log what a membership update did. A failure that is the same as the last
@@ -1582,114 +1589,28 @@ async fn handle_client(
                 SupervisorCommand::EnablePim {
                     ref interface,
                     dr_priority,
-                } => {
-                    // Check multicast capability
-                    if let Err(e) = socket_helpers::check_multicast_capability(interface) {
-                        log_warning!(
-                            logger,
-                            Facility::Supervisor,
-                            &format!("PIM on {}: {}", interface, e)
-                        );
-                    }
-
-                    // Look up interface IP
-                    match get_interface_ipv4(interface) {
-                        None => Some(Response::Error(format!(
-                            "Interface {} not found or has no IPv4 address",
-                            interface
-                        ))),
-                        Some(interface_ip) => {
-                            // Create PIM interface config
-                            let pim_config = if let Some(priority) = *dr_priority {
-                                crate::protocols::pim::PimInterfaceConfig {
-                                    dr_priority: priority,
-                                    ..Default::default()
-                                }
-                            } else {
-                                crate::protocols::pim::PimInterfaceConfig::default()
-                            };
-
-                            // Enable PIM on the interface
-                            let timers = coordinator.state.pim_state.enable_interface(
-                                interface,
-                                interface_ip,
-                                pim_config,
-                            );
-
-                            // Schedule the returned timers (Hello timer)
-                            if let Some(ref timer_tx) = coordinator.state.timer_tx {
-                                for timer in timers {
-                                    if let Err(e) = timer_tx.try_send(timer) {
-                                        log_warning!(
-                                            logger,
-                                            Facility::Supervisor,
-                                            &format!("Failed to schedule PIM timer: {}", e)
-                                        );
-                                    }
-                                }
-                            }
-
-                            // Ensure PIM socket exists and join multicast on this interface
-                            coordinator.state.pim_enabled = true;
-                            let need_pim_socket = coordinator.state.pim_socket.is_none();
-                            if need_pim_socket {
-                                if let Err(e) = coordinator.state.create_pim_socket() {
-                                    log_error!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Failed to create PIM socket: {}", e)
-                                    );
-                                }
-                            }
-
-                            // Also create IGMP socket for source detection
-                            // The AF_PACKET recv socket is needed for detecting local sources
-                            // which triggers MSDP SA origination
-                            let need_source_detect_socket =
-                                coordinator.state.igmp_recv_socket.is_none();
-                            if need_source_detect_socket {
-                                if let Err(e) = coordinator.state.create_igmp_socket() {
-                                    log_error!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Failed to create source detection socket: {}", e)
-                                    );
-                                }
-                            }
-
-                            // Restart receiver loop to include PIM socket
-                            // (this handles both initial spawn and restart after IGMP-only)
-                            coordinator.state.restart_receiver_loop();
-                            if let Err(e) =
-                                coordinator.state.join_pim_multicast_on_interface(interface)
-                            {
-                                log_warning!(
-                                    logger,
-                                    Facility::Supervisor,
-                                    &format!("Failed to join PIM multicast on {}: {} (may already be joined)", interface, e)
-                                );
-                            }
-
-                            log_info!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!(
-                                    "PIM enabled on interface {} (IP: {}, DR priority: {:?})",
-                                    interface, interface_ip, dr_priority
-                                )
-                            );
-                            Some(Response::Success(format!(
-                                "PIM enabled on {} (IP: {}, DR priority: {})",
-                                interface,
-                                interface_ip,
-                                dr_priority.unwrap_or(1)
-                            )))
+                } => match get_interface_ipv4(interface) {
+                    None => Some(Response::Error(format!(
+                        "Interface {} not found or has no IPv4 address",
+                        interface
+                    ))),
+                    Some(interface_ip) => {
+                        let mut pim_config = crate::protocols::pim::PimInterfaceConfig::default();
+                        if let Some(priority) = *dr_priority {
+                            pim_config.dr_priority = priority;
                         }
+                        coordinator.state.want_pim(interface, pim_config);
+                        start_wanted_protocols(&mut coordinator.state);
+                        Some(Response::Success(format!(
+                            "PIM enabled on {} (IP: {}, DR priority: {})",
+                            interface,
+                            interface_ip,
+                            dr_priority.unwrap_or(1)
+                        )))
                     }
-                }
+                },
                 SupervisorCommand::DisablePim { ref interface } => {
-                    // Disable PIM on the interface
-                    coordinator.state.pim_state.disable_interface(interface);
+                    coordinator.state.stop_pim(interface);
                     log_info!(
                         logger,
                         Facility::Supervisor,
@@ -1753,97 +1674,17 @@ async fn handle_client(
                     }
                 }
                 SupervisorCommand::EnableIgmpQuerier { ref interface } => {
-                    // Check multicast capability
-                    if let Err(e) = socket_helpers::check_multicast_capability(interface) {
-                        log_warning!(
-                            logger,
-                            Facility::Supervisor,
-                            &format!("IGMP on {}: {}", interface, e)
-                        );
-                    }
-
-                    // Look up interface IP
                     match get_interface_ipv4(interface) {
                         None => Some(Response::Error(format!(
                             "Interface {} not found or has no IPv4 address",
                             interface
                         ))),
                         Some(interface_ip) => {
-                            // Create IGMP interface state
-                            let igmp_config = crate::protocols::igmp::IgmpConfig::default();
-                            let state = crate::protocols::igmp::InterfaceIgmpState::new(
-                                interface.clone(),
-                                interface_ip,
-                                igmp_config,
+                            coordinator.state.want_igmp_querier(
+                                interface,
+                                crate::protocols::igmp::IgmpConfig::default(),
                             );
-                            coordinator
-                                .state
-                                .igmp_state
-                                .insert(interface.clone(), state);
-
-                            // Schedule initial General Query timer
-                            if let Some(ref timer_tx) = coordinator.state.timer_tx {
-                                let timer = crate::protocols::TimerRequest {
-                                    timer_type: crate::protocols::TimerType::IgmpGeneralQuery {
-                                        interface: interface.clone(),
-                                    },
-                                    fire_at: std::time::Instant::now(),
-                                    replace_existing: true,
-                                };
-                                if let Err(e) = timer_tx.try_send(timer) {
-                                    log_warning!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Failed to schedule IGMP timer: {}", e)
-                                    );
-                                }
-                            }
-
-                            // Ensure IGMP socket exists
-                            coordinator.state.igmp_enabled = true;
-                            let need_socket = coordinator.state.igmp_recv_socket.is_none();
-                            if need_socket {
-                                if let Err(e) = coordinator.state.create_igmp_socket() {
-                                    log_error!(
-                                        logger,
-                                        Facility::Supervisor,
-                                        &format!("Failed to create IGMP socket: {}", e)
-                                    );
-                                }
-                            }
-                            // Restart receiver loop to include IGMP socket
-                            // (this handles both initial spawn and restart after PIM-only)
-                            coordinator.state.restart_receiver_loop();
-
-                            // Enable ALLMULTI and join IGMPv3 all-routers on this interface
-                            if let Err(e) =
-                                coordinator.state.enable_allmulti_on_interface(interface)
-                            {
-                                log_warning!(
-                                    logger,
-                                    Facility::Supervisor,
-                                    &format!("Failed to enable ALLMULTI on {}: {}", interface, e)
-                                );
-                            }
-                            if let Err(e) = coordinator.state.join_igmp_v3_all_routers(interface) {
-                                log_warning!(
-                                    logger,
-                                    Facility::Supervisor,
-                                    &format!(
-                                        "Failed to join IGMPv3 all-routers on {}: {} (may already be joined)",
-                                        interface, e
-                                    )
-                                );
-                            }
-
-                            log_info!(
-                                logger,
-                                Facility::Supervisor,
-                                &format!(
-                                    "IGMP querier enabled on interface {} (IP: {})",
-                                    interface, interface_ip
-                                )
-                            );
+                            start_wanted_protocols(&mut coordinator.state);
                             Some(Response::Success(format!(
                                 "IGMP querier enabled on {} (IP: {})",
                                 interface, interface_ip
@@ -1852,8 +1693,7 @@ async fn handle_client(
                     }
                 }
                 SupervisorCommand::DisableIgmpQuerier { ref interface } => {
-                    // Remove IGMP state for the interface
-                    coordinator.state.igmp_state.remove(interface);
+                    coordinator.state.stop_igmp_querier(interface);
                     log_info!(
                         logger,
                         Facility::Supervisor,
@@ -2692,6 +2532,8 @@ pub async fn run(
         .then(group_join::GroupJoins::default);
     let mut joins_due = true;
     let mut join_failure = None;
+    // A link event may have changed where PIM and IGMP can run.
+    let mut protocol_interfaces_due = true;
 
     let running_config = Arc::new(Mutex::new(RunningConfig::new(startup_config)));
 
@@ -2853,6 +2695,7 @@ pub async fn run(
             // which `link_events` wakes.
             Some(event) = netlink_rx.recv() => {
                 joins_due = true;
+                protocol_interfaces_due = true;
                 // After lost link events, the log takes the states as they are.
                 let states = match &event {
                     netlink_monitor::InterfaceEvent::State(state) => vec![state.clone()],
@@ -2874,7 +2717,8 @@ pub async fn run(
                     }
                 }
                 match event {
-                netlink_monitor::InterfaceEvent::State(_) => {}
+                netlink_monitor::InterfaceEvent::State(_)
+                | netlink_monitor::InterfaceEvent::Address => {}
                 event @ (netlink_monitor::InterfaceEvent::Up(_)
                 | netlink_monitor::InterfaceEvent::Resync) => {
                     // Pending spawns for the interface that came up. After lost
@@ -2998,6 +2842,9 @@ pub async fn run(
                     if let Some(joins) = &mut group_joins {
                         joins.interface_removed(ifindex);
                     }
+                    if let Some(c) = protocol_coordinator.lock().unwrap().as_mut() {
+                        c.state.protocol_interfaces.interface_removed(ifindex);
+                    }
                 }
                 }
             }
@@ -3088,7 +2935,11 @@ pub async fn run(
                     let changes = joins.update(master_rules.lock().unwrap().values());
                     log_join_changes(&supervisor_logger, &changes, &mut join_failure);
                 }
+                let interfaces_changed = std::mem::take(&mut protocol_interfaces_due);
                 let processed = protocol_coordinator.lock().unwrap().as_mut().map(|c| {
+                    if interfaces_changed {
+                        c.state.update_protocol_interfaces();
+                    }
                     let (mrib_modified, timers) = c.process_pending_events();
                     (mrib_modified, timers, c.timer_tx.clone(), c.rules_dirty())
                 });

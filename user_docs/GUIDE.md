@@ -271,8 +271,9 @@ The workers change to the user `nobody`.
 
 MCR relays IPv4 only. IPv6 is not supported.
 
-MCR does not detect a change of an interface's IP address.
+MCR does not detect a change of an interface's IP address for the source address of relayed copies.
 After such a change, restart the supervisor or the affected worker.
+PIM and the IGMP querier [follow the change](./PROTOCOL_CAPABILITIES.md#interfaces-that-change).
 
 ### Interface Changes
 
