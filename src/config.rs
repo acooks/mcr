@@ -52,6 +52,10 @@ pub struct Config {
     /// Increase for relaying across routed subnets.
     #[serde(default)]
     pub multicast_ttl: Option<u8>,
+
+    /// Join the input groups of the rules (default: true). See ADR 005.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_groups: Option<bool>,
 }
 
 /// PIM-SM configuration
@@ -500,6 +504,7 @@ impl Config {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         }
     }
 }
@@ -1123,6 +1128,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1160,6 +1166,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         // Control block as input group (OSPF).
@@ -1198,6 +1205,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1229,6 +1237,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1262,6 +1271,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1295,6 +1305,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1333,6 +1344,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1364,6 +1376,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1397,6 +1410,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1438,6 +1452,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1472,6 +1487,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1488,6 +1504,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1509,6 +1526,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1627,6 +1645,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let interfaces = config.get_interfaces();
@@ -1660,6 +1679,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         // Serialize to JSON5 and parse back
@@ -1692,6 +1712,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         assert!(config.validate().is_ok());
@@ -1713,6 +1734,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1735,6 +1757,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1768,6 +1791,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1794,6 +1818,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1822,6 +1847,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1850,6 +1876,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1872,6 +1899,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         assert!(config.validate().is_ok());
@@ -1892,6 +1920,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1916,6 +1945,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1937,6 +1967,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1958,6 +1989,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -1979,6 +2011,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2077,6 +2110,7 @@ mod tests {
             }),
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         assert!(config.validate().is_ok());
@@ -2098,6 +2132,7 @@ mod tests {
             }),
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2125,6 +2160,7 @@ mod tests {
             }),
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2147,6 +2183,7 @@ mod tests {
             }),
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2169,6 +2206,7 @@ mod tests {
             }),
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2204,6 +2242,7 @@ mod tests {
             }),
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2231,6 +2270,7 @@ mod tests {
             }),
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2283,6 +2323,7 @@ mod tests {
                 event_buffer_size: 256,
             }),
             multicast_ttl: None,
+            join_groups: None,
         };
 
         assert!(config.validate().is_ok());
@@ -2302,6 +2343,7 @@ mod tests {
                 event_buffer_size: 1024,
             }),
             multicast_ttl: None,
+            join_groups: None,
         };
 
         assert!(config.validate().is_ok());
@@ -2321,6 +2363,7 @@ mod tests {
                 event_buffer_size: 512,
             }),
             multicast_ttl: None,
+            join_groups: None,
         };
 
         match config.validate() {
@@ -2345,6 +2388,7 @@ mod tests {
                 event_buffer_size: 256,
             }),
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2368,6 +2412,7 @@ mod tests {
                 event_buffer_size: 0, // Invalid
             }),
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2391,6 +2436,7 @@ mod tests {
                 event_buffer_size: 100000, // Too large
             }),
             multicast_ttl: None,
+            join_groups: None,
         };
 
         let result = config.validate();
@@ -2542,6 +2588,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
         // ESP with input port=0 should be valid (output port must be non-zero)
         assert!(
@@ -2577,6 +2624,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
         // UDP with port=0 should be rejected
         let result = config.validate();
@@ -2634,6 +2682,7 @@ mod tests {
             msdp: None,
             control_plane: None,
             multicast_ttl: None,
+            join_groups: None,
         };
 
         // Fix: UDP rule needs a non-zero port

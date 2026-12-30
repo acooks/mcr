@@ -35,6 +35,9 @@ StateDirectory=mcr
 ConfigurationDirectory=mcr
 ExecStart=/usr/bin/mcrd supervisor --config /etc/mcr/rules.json5 --control-socket-path /run/mcr/mcrd.sock
 
+# One open file for each 20 joined groups
+LimitNOFILE=65536
+
 # Restart policy
 Restart=on-failure
 RestartSec=5s

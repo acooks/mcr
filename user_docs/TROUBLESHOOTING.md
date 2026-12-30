@@ -154,9 +154,11 @@ worker, continue with the next entry.
 causes:
 
 - The traffic arrives on a different interface.
-- The network does not send the group to this host. MCR does not join the
-  group of a rule. A switch with IGMP snooping sends a group only to ports
-  that asked for it.
+- The network does not send the group to this host. A switch with IGMP
+  snooping sends a group only to ports that asked for it. MCR asks for the
+  group of a rule, unless the configuration file has `join_groups: false`.
+  It does not ask for a rule with input group `0.0.0.0`, or for a rule that
+  PIM made.
 - The interface drops the group in its multicast address filter.
 
 The host firewall is not a cause. The capture socket gets a frame before the
@@ -165,10 +167,25 @@ firewall rules apply.
 **Fix:**
 
 1. Look for the traffic: `tcpdump -n -i eth0 host 239.1.1.1`.
-2. If there is no traffic, configure the switch to send the group to this
-   port.
+2. Make sure that MCR joined the group: `ip maddr show dev eth0` lists it.
+   The log has a warning if the join failed. If MCR joined the group and there
+   is no traffic, look at the switch and at the multicast router.
 3. If `tcpdump` shows the traffic only while it runs, set the interface to
    receive all multicast: `ip link set dev eth0 allmulticast on`.
+
+### A different program receives the packets of a rule
+
+**Cause:** MCR joins the input group of each rule. By default, Linux then gives
+the packets also to a program that uses the same port on all addresses
+(`0.0.0.0`), although that program did not join the group on that interface.
+
+**Fix:** Do one of these:
+
+- Bind the program to the address of its group, not to `0.0.0.0`.
+- Set the socket option `IP_MULTICAST_ALL` to 0 in the program.
+- Set `join_groups: false` in the configuration file of MCR. The network must
+  then send the groups without a request, for example with a static entry in
+  the switch.
 
 ### `not_matched` increases, `matched` does not
 

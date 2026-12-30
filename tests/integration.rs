@@ -45,6 +45,9 @@ mod on_the_wire; // What a neighbour of a running mcrd sees: removal, marking, T
 #[path = "integration/tunnel.rs"]
 mod tunnel; // A feed through a real WireGuard tunnel between two mcrd (requires root, wg)
 
+#[path = "integration/group_join.rs"]
+mod group_join; // Rules join their input groups, so a snooping switch sends them (requires root)
+
 #[path = "integration/rule_management.rs"]
 mod rule_management; // 1 test: E2E rule propagation from supervisor to data plane workers
 
