@@ -34,8 +34,6 @@ The switch was a Linux bridge with IGMP snooping and a querier. One run of each 
 
 `allmulticast` and a packet-socket membership alone open the address filter, but a snooping switch then still sends nothing.
 
-The whole added cost of option 2 is the packet socket that receives the queries.
-
 ## Decision
 
 1. `mcrd` joins the input group of each static rule with the kernel, and leaves it when no rule needs it.
@@ -43,17 +41,31 @@ The whole added cost of option 2 is the packet socket that receives the queries.
 3. `join_groups: false` in the configuration file stops this.
 4. A join that fails gives a warning, and the rule stays active.
 
-## Reasons
+## Trade-off
 
-- **Shared memberships:** The kernel counts the memberships of all programs on the host. With option 2, a different program that leaves the group can stop the feed until the next query of the switch, 125 s by default.
+Own IGMP is better in three points: no other program receives the packets, the added cost is about 40 % less, and it needs one socket for each interface, not one for each 20 groups.
+The kernel join is better in these points:
+
+- **Shared memberships:** The kernel counts the memberships of all programs on the host. With own IGMP, a different program that leaves the group can stop the feed until the next query of the switch, 125 s by default.
 - **No state after a crash:** The kernel leaves the groups when the process ends.
-- **Less code:** Option 2 needs the host side of three IGMP versions.
+- **Less code:** Own IGMP needs the host side of three IGMP versions. The prototypes had about 100 and 300 lines.
+
+We accept the disadvantages of the kernel join for these reasons:
+
+- **Packets to other programs:** The operator can see the cause and correct it, in the program or with `join_groups: false`. A feed that stops because a different program ended is harder to find, and MCR has no setting that prevents it.
+- **Cost:** It is the usual cost of a multicast receiver on Linux. An operator whose network sends the groups without a request can avoid it with `join_groups: false`.
+
+The join is on by default, because a rule that receives nothing gives no error. An operator who does not know about the setting gets a relay that works.
+
+Documentation only (option 3) has the same disadvantages as the kernel join. The operator must also repeat the command for each group and after each restart of the host.
 
 ## Consequences
 
 - A rule that received nothing behind a snooping switch can start to relay after an upgrade.
-- The kernel processes each packet of a joined group itself, and a program that uses the same port on all addresses can receive it. Option 2 is worth another look if one of these becomes a problem. The workers could then pass on the queries that their capture sockets already see.
-- One socket holds up to 20 groups (`igmp_max_memberships`), so 10,000 groups on one interface need 500 open files.
+- The kernel processes each packet of a joined group itself, and a program that uses the same port on all addresses can receive it.
+- 10,000 groups on one interface need 500 open files, because one socket holds up to 20 groups (`igmp_max_memberships`).
+
+**When to look at this again:** if the cost or the packets to other programs become a problem that `join_groups: false` does not solve. Own IGMP could then be almost free: its whole added cost is the socket for the queries, and the capture sockets of the workers already see those.
 
 **Not covered:** Rules that PIM makes. They do not need a join on the Linux bridge: it sent the relay 0 of 50 packets before PIM was on, and 50 of 50 after the first PIM Hello.
 **Not tested:** a hardware switch, a hardware interface, and a multicast router of a different vendor.
