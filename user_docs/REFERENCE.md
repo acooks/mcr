@@ -223,7 +223,19 @@ mcrctl add --input-interface eth0 --input-group 239.1.1.1 --input-port 5001 \
 
 ### Rule IDs
 
-Each rule has an ID. Without `--rule-id`, the supervisor calculates the ID from the input: interface, group, port, protocol and source. The calculated ID is 16 hexadecimal characters. The same input always gives the same ID, thus a second rule for the same input replaces the first rule.
+Each rule has an ID. Without `--rule-id`, the supervisor calculates the ID from the input: interface, group, port, protocol and source. The calculated ID is 16 hexadecimal characters. The same input always gives the same ID.
+
+An input has one rule. A new rule replaces the rule with the same input, also when `--rule-id` gives it a different ID. The reply then names the rule that it replaces:
+
+```text
+Rule two added. It replaces rule one, which had the same input
+```
+
+If you remove the new rule, the old rule does not come back. To give a rule a new ID, add it again with the new ID. The old ID is then not in use, and the packets do not stop.
+
+A rule ID has one rule. If you add a rule with an ID that is in use and a different input, MCR stops the old input and relays the new one.
+
+An encapsulation rule is an exception: it can have the same input as other rules.
 
 ### Remove a rule
 
@@ -327,7 +339,7 @@ Facility names are case-sensitive.
 | `mcrctl config load --file <FILE> [--replace]` | Load the rules of a file. |
 | `mcrctl config save [--file <FILE>]` | Write the running configuration to a file. |
 
-`config load` adds the rules whose input (interface, group, port, source) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
+`config load` adds the rules whose input (interface, group, port, protocol, source) is not in a current rule. With `--replace`, it removes all current rules first. It loads only the `rules` section. It starts workers for a new input interface. Then it sends each worker the full rule set for its interface: the static rules and the protocol-learned rules.
 
 `config load` returns when each worker has its rules. If the input interface of a rule does not exist, the rule is stored, and the reply names the interface. If a worker does not confirm its rules within 5 seconds, or refuses them, the command returns an error, and the rules stay stored.
 

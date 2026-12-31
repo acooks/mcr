@@ -219,6 +219,7 @@ async fn sync_worker(
 async fn activate_rule(
     rule: ForwardingRule,
     added: crate::Response,
+    replaced: &command_handler::Replaced,
     master_rules: &Mutex<HashMap<String, ForwardingRule>>,
     protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
     worker_manager: &Mutex<WorkerManager>,
@@ -227,17 +228,42 @@ async fn activate_rule(
 
     let interface = rule.input_interface.as_str();
     let deadline = tokio::time::Instant::now() + WORKER_REPLY_TIMEOUT;
+    let note = &replaced.note;
+
+    let rules = full_rule_set(master_rules, protocol_coordinator);
+    worker_manager.lock().unwrap().prune_decap_listeners(&rules);
+    if let Some(left) = &replaced.left_interface {
+        let synced = sync_interface(
+            left,
+            deadline,
+            master_rules,
+            protocol_coordinator,
+            worker_manager,
+        );
+        if let Err(e) = synced.await {
+            return Response::Error(format!(
+                "Rule {} is stored, but not active, and its former input interface {left} can \
+                 still use it: {e:#}{note}",
+                rule.rule_id
+            ));
+        }
+    }
     loop {
         if socket_helpers::get_interface_index(interface).is_err() {
             return Response::Success(format!(
-                "Rule {} stored, but not active: interface {} does not exist. MCR relays when it exists",
+                "Rule {} stored, but not active: interface {} does not exist. MCR relays when it exists{note}",
                 rule.rule_id, interface
             ));
         }
         // Read again on each try: another client can remove or replace the rule.
-        if !master_rules.lock().unwrap().contains_key(&rule.rule_id) {
+        let is_current = master_rules
+            .lock()
+            .unwrap()
+            .get(&rule.rule_id)
+            .is_some_and(|r| r.input_interface == rule.input_interface);
+        if !is_current {
             return Response::Error(format!(
-                "Rule {} was removed before it was active",
+                "Rule {} was removed or replaced before it was active",
                 rule.rule_id
             ));
         }
@@ -297,10 +323,46 @@ async fn activate_rule(
         let retry_at = tokio::time::Instant::now() + Duration::from_millis(50);
         if problem.is::<WorkerRefused>() || retry_at >= deadline {
             return Response::Error(format!(
-                "Rule {} is stored, but not active: {}",
+                "Rule {} is stored, but not active: {}{note}",
                 rule.rule_id, problem
             ));
         }
+        tokio::time::sleep_until(retry_at).await;
+    }
+}
+
+/// Send the workers of `interface` their part of the full rule set, so that
+/// they stop a rule that has left. A worker that starts gets its rules then.
+async fn sync_interface(
+    interface: &str,
+    deadline: tokio::time::Instant,
+    master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    protocol_coordinator: &Mutex<Option<ProtocolCoordinator>>,
+    worker_manager: &Mutex<WorkerManager>,
+) -> Result<()> {
+    loop {
+        let mut own = full_rule_set(master_rules, protocol_coordinator);
+        own.retain(|r| r.input_interface == interface);
+        let streams = worker_manager
+            .lock()
+            .unwrap()
+            .get_all_dp_cmd_streams_with_interface();
+        let mut synced = Ok(());
+        for (_, stream) in streams.iter().filter(|(name, _)| name == interface) {
+            let listeners = decap_listeners(worker_manager, interface, &own);
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Err(e) = sync_worker(stream, listeners, own.clone(), left).await {
+                synced = Err(e);
+            }
+        }
+        let retry_at = tokio::time::Instant::now() + Duration::from_millis(50);
+        if synced.is_ok() || socket_helpers::get_interface_index(interface).is_err() {
+            return Ok(());
+        }
+        if retry_at >= deadline {
+            return synced;
+        }
+        // The worker can have ended: look again which workers there are.
         tokio::time::sleep_until(retry_at).await;
     }
 }
@@ -1836,7 +1898,11 @@ async fn handle_client(
                 }
             }
         }
-        CommandAction::EnsureWorkersAndAddRule { rule, is_pinned } => {
+        CommandAction::EnsureWorkersAndAddRule {
+            rule,
+            is_pinned,
+            replaced,
+        } => {
             // Spawn workers synchronously — this is a one-time operation per interface
             // (no backoff sleep) so brief blocking is acceptable for correctness.
             ensure_interface_workers(&rule.input_interface, is_pinned, &worker_manager, &logger)
@@ -1848,6 +1914,7 @@ async fn handle_client(
                 let reply = activate_rule(
                     rule,
                     final_response,
+                    &replaced,
                     &master_rules,
                     &protocol_coordinator,
                     &worker_manager,

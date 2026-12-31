@@ -26,6 +26,7 @@ pub enum CommandAction {
     EnsureWorkersAndAddRule {
         rule: ForwardingRule,
         is_pinned: bool,
+        replaced: Replaced,
     },
     /// Start workers for each input interface of the full rule set (static
     /// and protocol-learned rules), then send each worker its part of that
@@ -74,20 +75,44 @@ fn validate_port(port: u16, context: &str) -> Result<(), String> {
     validation::validate_port(port, context)
 }
 
-/// Add `rule` to the rules, or replace the rule with its ID. Changes nothing
-/// and returns the reason if the workers cannot take the result.
+/// What a new rule replaces
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Replaced {
+    /// The end of the reply: the rule that had the same input, or nothing
+    pub note: String,
+    /// The input interface of the rule before, if the new one has another
+    pub left_interface: Option<String>,
+}
+
+/// Add `rule` to the rules. It replaces the rule with its ID and the rule with
+/// its input, as in the workers. Changes nothing and returns the reason if the
+/// workers cannot take the result.
 fn store_rule(
     master_rules: &Mutex<HashMap<String, ForwardingRule>>,
     rule: &ForwardingRule,
-) -> Result<(), String> {
+) -> Result<Replaced, String> {
     let mut rules = master_rules.lock().unwrap();
+    let stays = |r: &ForwardingRule| r.rule_id != rule.rule_id && !r.has_input_of(rule);
     let others = rules
         .values()
-        .filter(|r| r.rule_id != rule.rule_id && r.input_interface == rule.input_interface);
+        .filter(|r| stays(r) && r.input_interface == rule.input_interface);
     crate::validation::check_rule_set(others.chain([rule]))
         .map_err(|e| format!("Rule {} not added: {e}", rule.rule_id))?;
+    let note = rules
+        .values()
+        .find(|r| r.rule_id != rule.rule_id && r.has_input_of(rule))
+        .map(|r| format!(". It replaces rule {}, which had the same input", r.rule_id))
+        .unwrap_or_default();
+    let left_interface = rules
+        .get(&rule.rule_id)
+        .map(|former| former.input_interface.clone())
+        .filter(|name| *name != rule.input_interface);
+    rules.retain(|_, r| stays(r));
     rules.insert(rule.rule_id.clone(), rule.clone());
-    Ok(())
+    Ok(Replaced {
+        note,
+        left_interface,
+    })
 }
 
 /// Handle a supervisor command by updating state and returning a response + action.
@@ -291,15 +316,18 @@ pub fn handle_supervisor_command(
                 );
             }
 
-            if let Err(e) = store_rule(master_rules, &rule) {
-                return (Response::Error(e), CommandAction::None);
-            }
+            let replaced = match store_rule(master_rules, &rule) {
+                Ok(replaced) => replaced,
+                Err(e) => return (Response::Error(e), CommandAction::None),
+            };
 
-            let response = Response::Success(format!("Rule {} added", rule.rule_id));
+            let response =
+                Response::Success(format!("Rule {} added{}", rule.rule_id, replaced.note));
             // Use EnsureWorkersAndAddRule to dynamically spawn workers for new interfaces
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
                 is_pinned: false, // Runtime rules create dynamic (non-pinned) workers
+                replaced,
             };
             (response, action)
         }
@@ -433,13 +461,18 @@ pub fn handle_supervisor_command(
                 source: crate::RuleSource::Dynamic,
             };
 
-            if let Err(e) = store_rule(master_rules, &rule) {
-                return (Response::Error(e), CommandAction::None);
-            }
-            let response = Response::Success(format!("Encap rule {} added", rule.rule_id));
+            let replaced = match store_rule(master_rules, &rule) {
+                Ok(replaced) => replaced,
+                Err(e) => return (Response::Error(e), CommandAction::None),
+            };
+            let response = Response::Success(format!(
+                "Encap rule {} added{}",
+                rule.rule_id, replaced.note
+            ));
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
                 is_pinned: false,
+                replaced,
             };
             (response, action)
         }
@@ -538,13 +571,18 @@ pub fn handle_supervisor_command(
                 source: crate::RuleSource::Dynamic,
             };
 
-            if let Err(e) = store_rule(master_rules, &rule) {
-                return (Response::Error(e), CommandAction::None);
-            }
-            let response = Response::Success(format!("Decap rule {} added", rule.rule_id));
+            let replaced = match store_rule(master_rules, &rule) {
+                Ok(replaced) => replaced,
+                Err(e) => return (Response::Error(e), CommandAction::None),
+            };
+            let response = Response::Success(format!(
+                "Decap rule {} added{}",
+                rule.rule_id, replaced.note
+            ));
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
                 is_pinned: false,
+                replaced,
             };
             (response, action)
         }
@@ -765,13 +803,7 @@ pub fn handle_supervisor_command(
                 let mut added = 0;
                 let mut skipped = 0;
                 for new_rule in new_rules {
-                    // Check for duplicate input tuple
-                    let exists = merged.values().any(|r| {
-                        r.input_interface == new_rule.input_interface
-                            && r.input_group == new_rule.input_group
-                            && r.input_port == new_rule.input_port
-                            && r.input_source == new_rule.input_source
-                    });
+                    let exists = merged.values().any(|r| r.has_input_of(&new_rule));
                     if exists {
                         skipped += 1;
                     } else {
@@ -1259,6 +1291,146 @@ mod tests {
         assert_eq!(load("10.0.0.8"), 1);
         assert_eq!(load("10.0.0.9"), 2, "another sender");
         assert_eq!(load("10.0.0.9"), 2, "the same sender again");
+    }
+
+    /// Run `command` on `master_rules`. Returns the text of the reply.
+    fn succeed(
+        command: crate::SupervisorCommand,
+        master_rules: &Mutex<HashMap<String, ForwardingRule>>,
+    ) -> String {
+        let (response, _) = handle_supervisor_command(
+            command,
+            master_rules,
+            &Mutex::new(HashMap::new()),
+            &std::sync::atomic::AtomicU8::new(0),
+            &std::sync::RwLock::new(HashMap::new()),
+            &Mutex::new(HashMap::new()),
+            None,
+            None,
+        );
+        match response {
+            crate::Response::Success(text) => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn relay(
+        id: &str,
+        interface: &str,
+        protocol: u8,
+        port: u16,
+        source: Option<&str>,
+    ) -> crate::SupervisorCommand {
+        crate::SupervisorCommand::AddRule {
+            rule_id: id.to_string(),
+            name: None,
+            input_interface: interface.to_string(),
+            input_group: "239.1.1.1".parse().unwrap(),
+            input_port: port,
+            input_protocol: protocol,
+            input_source: source.map(|s| s.parse().unwrap()),
+            outputs: vec![],
+            egress: crate::EgressMode::Forward,
+            ttl_policy: crate::TtlPolicy::Decrement,
+        }
+    }
+
+    fn ids(master_rules: &Mutex<HashMap<String, ForwardingRule>>) -> Vec<String> {
+        let mut ids: Vec<_> = master_rules.lock().unwrap().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// The supervisor has one rule for each input, as the workers do. A rule
+    /// replaces the rule with its input, and only that one, whatever the IDs.
+    #[test]
+    fn an_added_rule_replaces_the_rule_with_its_input() {
+        let rules = Mutex::new(HashMap::new());
+        let add = |id, interface, protocol, port, source| {
+            succeed(relay(id, interface, protocol, port, source), &rules)
+        };
+        assert_eq!(add("one", "in0", 17, 5001, None), "Rule one added");
+        // Each differs from `one` in one part of the input.
+        add("interface", "in1", 17, 5001, None);
+        add("protocol", "in0", 50, 5001, None);
+        add("port", "in0", 17, 5002, None);
+        add("source", "in0", 17, 5001, Some("10.0.0.1"));
+        assert_eq!(
+            ids(&rules),
+            ["interface", "one", "port", "protocol", "source"]
+        );
+
+        assert_eq!(
+            add("two", "in0", 17, 5001, None),
+            "Rule two added. It replaces rule one, which had the same input"
+        );
+        assert_eq!(
+            ids(&rules),
+            ["interface", "port", "protocol", "source", "two"]
+        );
+        assert_eq!(add("two", "in0", 17, 5001, None), "Rule two added");
+
+        // A calculated ID, as without `--rule-id`
+        let reply = add("", "in0", 17, 5001, None);
+        assert!(
+            reply.ends_with("It replaces rule two, which had the same input"),
+            "{reply}"
+        );
+        assert_eq!(rules.lock().unwrap().len(), 5);
+    }
+
+    /// Several encap rules can have one input, and a relay rule can share it.
+    #[test]
+    fn an_encap_rule_shares_its_input() {
+        let rules = Mutex::new(HashMap::new());
+        let encap = |id: &str| crate::SupervisorCommand::AddEncapRule {
+            rule_id: id.to_string(),
+            name: None,
+            input_interface: "in0".to_string(),
+            input_group: "239.1.1.1".parse().unwrap(),
+            input_protocol: 50,
+            input_source: None,
+            vni: 42,
+            outputs: vec![crate::EncapOutput {
+                dst: "10.9.0.9".parse().unwrap(),
+                port: 45000,
+                interface: "wg0".to_string(),
+                source_ip: None,
+            }],
+        };
+        succeed(encap("e1"), &rules);
+        succeed(relay("relay", "in0", 50, 0, None), &rules);
+        succeed(encap("e2"), &rules);
+        assert_eq!(ids(&rules), ["e1", "e2", "relay"]);
+    }
+
+    /// `config load` adds a UDP rule although an ESP rule has its group and
+    /// port, and keeps the current rule of an input that is in use.
+    #[test]
+    fn a_loaded_rule_for_another_protocol_is_added() {
+        let rules = Mutex::new(HashMap::new());
+        succeed(relay("esp", "in0", 50, 5001, None), &rules);
+        let load = || {
+            let config = crate::Config::parse(
+                r#"{ rules: [{ input: { interface: "in0", group: "239.1.1.1", port: 5001 }, outputs: [] }] }"#,
+            );
+            succeed(
+                crate::SupervisorCommand::LoadConfig {
+                    config: config.unwrap(),
+                    replace: false,
+                },
+                &rules,
+            )
+        };
+        assert_eq!(
+            load(),
+            "Configuration merged (1 rules added, 0 skipped as duplicates)"
+        );
+        assert_eq!(
+            load(),
+            "Configuration merged (0 rules added, 1 skipped as duplicates)"
+        );
+        assert_eq!(rules.lock().unwrap().len(), 2);
     }
 
     #[test]
