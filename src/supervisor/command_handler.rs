@@ -26,8 +26,7 @@ pub enum CommandAction {
     EnsureWorkersAndAddRule {
         rule: ForwardingRule,
         is_pinned: bool,
-        /// The end of the reply: which rule it replaces, or nothing
-        replaced: String,
+        replaced: Replaced,
     },
     /// Start workers for each input interface of the full rule set (static
     /// and protocol-learned rules), then send each worker its part of that
@@ -76,14 +75,22 @@ fn validate_port(port: u16, context: &str) -> Result<(), String> {
     validation::validate_port(port, context)
 }
 
+/// What a new rule replaces
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Replaced {
+    /// The end of the reply: the rule that had the same input, or nothing
+    pub note: String,
+    /// The input interface of the rule before, if the new one has another
+    pub left_interface: Option<String>,
+}
+
 /// Add `rule` to the rules. It replaces the rule with its ID and the rule with
-/// its input, as in the workers. Returns the end of the reply: which rule with
-/// another ID it replaces, if any. Changes nothing and returns the reason if
-/// the workers cannot take the result.
+/// its input, as in the workers. Changes nothing and returns the reason if the
+/// workers cannot take the result.
 fn store_rule(
     master_rules: &Mutex<HashMap<String, ForwardingRule>>,
     rule: &ForwardingRule,
-) -> Result<String, String> {
+) -> Result<Replaced, String> {
     let mut rules = master_rules.lock().unwrap();
     let stays = |r: &ForwardingRule| r.rule_id != rule.rule_id && !r.has_input_of(rule);
     let others = rules
@@ -91,13 +98,21 @@ fn store_rule(
         .filter(|r| stays(r) && r.input_interface == rule.input_interface);
     crate::validation::check_rule_set(others.chain([rule]))
         .map_err(|e| format!("Rule {} not added: {e}", rule.rule_id))?;
-    let replaced = rules
+    let note = rules
         .values()
         .find(|r| r.rule_id != rule.rule_id && r.has_input_of(rule))
-        .map(|r| format!(". It replaces rule {}, which had the same input", r.rule_id));
+        .map(|r| format!(". It replaces rule {}, which had the same input", r.rule_id))
+        .unwrap_or_default();
+    let left_interface = rules
+        .get(&rule.rule_id)
+        .map(|former| former.input_interface.clone())
+        .filter(|name| *name != rule.input_interface);
     rules.retain(|_, r| stays(r));
     rules.insert(rule.rule_id.clone(), rule.clone());
-    Ok(replaced.unwrap_or_default())
+    Ok(Replaced {
+        note,
+        left_interface,
+    })
 }
 
 /// Handle a supervisor command by updating state and returning a response + action.
@@ -306,7 +321,8 @@ pub fn handle_supervisor_command(
                 Err(e) => return (Response::Error(e), CommandAction::None),
             };
 
-            let response = Response::Success(format!("Rule {} added{replaced}", rule.rule_id));
+            let response =
+                Response::Success(format!("Rule {} added{}", rule.rule_id, replaced.note));
             // Use EnsureWorkersAndAddRule to dynamically spawn workers for new interfaces
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
@@ -449,8 +465,10 @@ pub fn handle_supervisor_command(
                 Ok(replaced) => replaced,
                 Err(e) => return (Response::Error(e), CommandAction::None),
             };
-            let response =
-                Response::Success(format!("Encap rule {} added{replaced}", rule.rule_id));
+            let response = Response::Success(format!(
+                "Encap rule {} added{}",
+                rule.rule_id, replaced.note
+            ));
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
                 is_pinned: false,
@@ -557,8 +575,10 @@ pub fn handle_supervisor_command(
                 Ok(replaced) => replaced,
                 Err(e) => return (Response::Error(e), CommandAction::None),
             };
-            let response =
-                Response::Success(format!("Decap rule {} added{replaced}", rule.rule_id));
+            let response = Response::Success(format!(
+                "Decap rule {} added{}",
+                rule.rule_id, replaced.note
+            ));
             let action = CommandAction::EnsureWorkersAndAddRule {
                 rule,
                 is_pinned: false,

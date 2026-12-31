@@ -233,6 +233,8 @@ Rule two added. It replaces rule one, which had the same input
 
 If you remove the new rule, the old rule does not come back. To give a rule a new ID, add it again with the new ID. The old ID is then not in use, and the packets do not stop.
 
+A rule ID has one rule. If you add a rule with an ID that is in use and a different input, MCR stops the old input and relays the new one.
+
 An encapsulation rule is an exception: it can have the same input as other rules.
 
 ### Remove a rule

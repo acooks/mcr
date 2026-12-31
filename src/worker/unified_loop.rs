@@ -737,7 +737,8 @@ impl UnifiedDataPlane {
         Ok(unified)
     }
 
-    /// Add a forwarding rule
+    /// Add a forwarding rule. It replaces the rule with its input, and the
+    /// rule with its ID also if that has another input.
     pub fn add_rule(&mut self, rule: ForwardingRule) -> Result<()> {
         let key: RuleKey = (
             rule.input_source,
@@ -759,10 +760,11 @@ impl UnifiedDataPlane {
             );
         }
 
-        // Check capacity (if limit is set and key doesn't already exist)
+        // Check capacity (if limit is set and it replaces no rule)
         if self.config.max_rules > 0
             && !self.rules.contains_key(&key)
             && self.rules.len() >= self.config.max_rules
+            && !self.rules.values().any(|r| r.rule.rule_id == rule.rule_id)
         {
             self.stats.rules_rejected += 1;
             return Err(anyhow::anyhow!(
@@ -771,7 +773,9 @@ impl UnifiedDataPlane {
             ));
         }
 
-        if matches!(rule.egress, crate::EgressMode::Encap { .. }) {
+        let rule_id = rule.rule_id.clone();
+        let is_encap = matches!(rule.egress, crate::EgressMode::Encap { .. });
+        if is_encap {
             self.insert_encap_rule(key, rule);
         } else {
             let is_decap = matches!(rule.egress, crate::EgressMode::Decap);
@@ -783,7 +787,25 @@ impl UnifiedDataPlane {
                 self.ensure_decap_socket(port);
             }
         }
+        // Last, because a listener that no rule needs is closed.
+        self.drop_former_rule(&rule_id, &key, is_encap);
         Ok(())
+    }
+
+    /// Drop the rule with this ID that is not at `key` of the encap rules or
+    /// of the others: what the rule was before its input or mode changed.
+    fn drop_former_rule(&mut self, rule_id: &str, key: &RuleKey, is_encap: bool) {
+        let before = self.rules.len();
+        self.rules
+            .retain(|k, r| r.rule.rule_id != rule_id || (!is_encap && k == key));
+        self.encap_rules.retain(|k, rules| {
+            rules.retain(|r| r.rule.rule_id != rule_id || (is_encap && k == key));
+            !rules.is_empty()
+        });
+        if self.rules.len() != before {
+            self.refresh_udp_inputs();
+            self.reconcile_decap_socket();
+        }
     }
 
     /// Remove a rule by id. Idempotent: removing an already-absent rule is

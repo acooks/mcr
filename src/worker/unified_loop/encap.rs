@@ -799,6 +799,44 @@ mod tests {
         assert!(dp.sent.is_empty());
     }
 
+    /// A rule with the ID of a rule that has another input or mode replaces
+    /// it, and nothing else.
+    #[test]
+    fn a_rule_with_a_new_input_leaves_the_old_one() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let groups = |dp: &UnifiedDataPlane| {
+            let of = |r: &super::super::Installed| r.rule.input_group.to_string();
+            let mut relay: Vec<_> = dp.rules.values().map(of).collect();
+            relay.sort();
+            let encap: Vec<_> = dp.encap_rules.values().flatten().map(of).collect();
+            (relay, encap)
+        };
+        let strings = |g: &[&str]| g.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let encap = |group| create_encap_rule("x", group, 42, &[[10, 9, 0, 9]]);
+
+        dp.add_rule(create_esp_rule("other", "239.0.0.1")).unwrap();
+        dp.add_rule(create_esp_rule("x", "239.0.0.2")).unwrap();
+        dp.add_rule(create_esp_rule("x", "239.0.0.3")).unwrap();
+        assert_eq!(groups(&dp), (strings(&["239.0.0.1", "239.0.0.3"]), vec![]));
+        dp.add_rule(encap("239.0.0.3")).unwrap();
+        assert_eq!(
+            groups(&dp),
+            (strings(&["239.0.0.1"]), strings(&["239.0.0.3"]))
+        );
+        dp.add_rule(encap("239.0.0.4")).unwrap();
+        assert_eq!(
+            groups(&dp),
+            (strings(&["239.0.0.1"]), strings(&["239.0.0.4"]))
+        );
+
+        // At the limit too, because the number of rules stays the same
+        dp.add_rule(create_esp_rule("x", "239.0.0.4")).unwrap();
+        dp.config.max_rules = 2;
+        dp.add_rule(create_esp_rule("x", "239.0.0.5")).unwrap();
+        assert_eq!(groups(&dp), (strings(&["239.0.0.1", "239.0.0.5"]), vec![]));
+        assert!(dp.add_rule(create_esp_rule("y", "239.0.0.6")).is_err());
+    }
+
     #[test]
     fn encap_rule_remove_and_sync_routing() {
         let (mut dp, _sup) = create_test_data_plane();
