@@ -190,6 +190,35 @@ async fn a_wrapper_the_kernel_drops_is_not_unwrapped() -> Result<()> {
     Ok(())
 }
 
+/// Given a decap rule that is added again with another port, only wrappers to
+/// the new port are unwrapped, and the listener of the old port is closed.
+#[tokio::test]
+async fn a_decap_rule_with_a_new_port_leaves_the_old_port() -> Result<()> {
+    require_root!();
+    let (_ns, _i, _o, mcr, capture) = setup().await?;
+    let client = ControlClient::new(mcr.control_socket());
+    let move_to = |port| {
+        client.send_command(SupervisorCommand::AddDecapRule {
+            rule_id: "moves".into(),
+            name: None,
+            input_interface: "in0p".into(),
+            port,
+            outputs: vec!["out0p".into()],
+        })
+    };
+    let from = Ipv4Addr::new(10, 0, 0, 7);
+    let here = Ipv4Addr::new(10, 0, 0, 2);
+    // The first replaces the rule of `setup`, which has the same port.
+    for (port, old) in [(PORT, LOW_PORT), (LOW_PORT, PORT), (PORT, LOW_PORT)] {
+        let reply = move_to(port).await?;
+        assert!(matches!(reply, Response::Success(_)), "{reply:?}");
+        assert_eq!(wrapped_through_to(port, &capture, from, here, 5)?, 5);
+        assert_eq!(wrapped_through_to(old, &capture, from, here, 5)?, 0);
+        assert!(listener_column(old, 7).is_err(), "port {old} is still open");
+    }
+    Ok(())
+}
+
 /// Datagrams this thread's namespace dropped on a full UDP receive buffer
 /// (`RcvbufErrors` on the `Udp:` lines of `/proc/net/snmp`).
 fn udp_rcvbuf_errors() -> Result<u64> {
