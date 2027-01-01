@@ -139,7 +139,7 @@ impl McrInstanceBuilder {
 /// MCR relay instance for testing
 ///
 /// Manages the lifecycle of an mcrd supervisor process. The process is
-/// automatically killed and sockets cleaned up when the instance is dropped.
+/// automatically stopped and sockets cleaned up when the instance is dropped.
 pub struct McrInstance {
     process: Child,
     control_socket: PathBuf,
@@ -583,24 +583,37 @@ impl McrInstance {
         }
     }
 
-    /// Shutdown gracefully and get final stats
-    pub fn shutdown_and_get_stats(mut self) -> Result<Stats> {
-        // Send SIGTERM for graceful shutdown
-        nix::sys::signal::kill(
+    /// Stop `mcrd` as an operator does, with SIGTERM. It then writes its final
+    /// stats and its coverage data; a process that gets SIGKILL writes
+    /// neither. SIGKILL is only for an `mcrd` that does not exit.
+    ///
+    /// Does nothing if `mcrd` has exited, for example because the test killed it.
+    fn stop(&mut self) {
+        // An error means that the test has reaped the process. Its PID can
+        // then be that of another process, so it must not get a signal.
+        let is_running = |process: &mut Child| matches!(process.try_wait(), Ok(None));
+        if !is_running(&mut self.process) {
+            return;
+        }
+        let _ = nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(self.process.id() as i32),
             nix::sys::signal::Signal::SIGTERM,
-        )
-        .context("Failed to send SIGTERM")?;
-
-        // Wait for process to exit
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while self.process.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+        while is_running(&mut self.process) {
+            if std::time::Instant::now() >= deadline {
+                eprintln!("mcrd did not exit within 5 s of SIGTERM, so it gets SIGKILL");
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+                return;
+            }
             thread::sleep(Duration::from_millis(20));
         }
+    }
 
-        // Force kill if still running
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+    /// Shutdown gracefully and get final stats
+    pub fn shutdown_and_get_stats(mut self) -> Result<Stats> {
+        self.stop();
 
         // Give logs time to flush
         thread::sleep(Duration::from_millis(500));
@@ -612,9 +625,7 @@ impl McrInstance {
 
 impl Drop for McrInstance {
     fn drop(&mut self) {
-        // Ensure process is killed
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        self.stop();
 
         // Clean up sockets
         let _ = std::fs::remove_file(&self.control_socket);
