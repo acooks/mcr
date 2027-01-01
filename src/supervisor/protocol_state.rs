@@ -66,6 +66,9 @@ pub struct ProtocolState {
     /// Raw socket for PIM packets (protocol 103)
     pub pim_socket: Option<OwnedFd>,
 
+    /// The rules changed since the last sync to the workers
+    pub rules_dirty: bool,
+
     /// Channel to send timer requests
     pub timer_tx: Option<mpsc::Sender<TimerRequest>>,
 
@@ -113,6 +116,7 @@ impl ProtocolState {
             igmp_send_socket: None,
             igmp_recv_socket: None,
             pim_socket: None,
+            rules_dirty: false,
             timer_tx: None,
             msdp_tcp_tx: None,
             event_tx: None,
@@ -694,33 +698,35 @@ impl ProtocolState {
                         }
                     }
                     1 => {
-                        // Register - only if we're RP
-                        if let Some(rp_address) = self.pim_state.config.rp_address {
-                            // Parse Register message
-                            // Register format: 4 bytes flags, then encapsulated IP packet
-                            if payload.len() >= 24 {
-                                // 4 bytes flags + 20 bytes min IP header
-                                let flags = u32::from_be_bytes([
-                                    payload[0], payload[1], payload[2], payload[3],
-                                ]);
-                                let null_register = (flags & 0x40000000) != 0;
+                        // Parse Register message
+                        // Register format: 4 bytes flags, then encapsulated IP packet
+                        if payload.len() >= 24 {
+                            // 4 bytes flags + 20 bytes min IP header
+                            let flags = u32::from_be_bytes([
+                                payload[0], payload[1], payload[2], payload[3],
+                            ]);
+                            let null_register = (flags & 0x40000000) != 0;
 
-                                // Extract source and group from encapsulated IP header
-                                let ip_header = &payload[4..];
-                                if ip_header.len() >= 20 {
-                                    let source = Ipv4Addr::new(
-                                        ip_header[12],
-                                        ip_header[13],
-                                        ip_header[14],
-                                        ip_header[15],
-                                    );
-                                    let group = Ipv4Addr::new(
-                                        ip_header[16],
-                                        ip_header[17],
-                                        ip_header[18],
-                                        ip_header[19],
-                                    );
+                            // Extract source and group from encapsulated IP header
+                            let ip_header = &payload[4..];
+                            if ip_header.len() >= 20 {
+                                let source = Ipv4Addr::new(
+                                    ip_header[12],
+                                    ip_header[13],
+                                    ip_header[14],
+                                    ip_header[15],
+                                );
+                                let group = Ipv4Addr::new(
+                                    ip_header[16],
+                                    ip_header[17],
+                                    ip_header[18],
+                                    ip_header[19],
+                                );
 
+                                // Register - only if we're RP for the group
+                                if let Some(rp_address) =
+                                    self.pim_state.config.own_rp_for_group(group)
+                                {
                                     // Check if this is a new source (not already in our state)
                                     let is_new_source =
                                         !self.pim_state.sg.contains_key(&(source, group));
@@ -991,8 +997,8 @@ impl ProtocolState {
                         timestamp: unix_timestamp(),
                     });
 
-                    // Notify MSDP of inactive source (if we're the RP and MSDP is enabled)
-                    if self.msdp_enabled && self.pim_state.config.rp_address.is_some() {
+                    // Notify MSDP of inactive source (only the RP has one)
+                    if self.msdp_enabled {
                         log_debug!(
                             self.logger,
                             Facility::Supervisor,
@@ -1036,10 +1042,8 @@ impl ProtocolState {
                 // we can shortcut the PIM Register process and directly create (S,G) state.
 
                 // Check if we're the RP for this group
-                let is_rp_for_group =
-                    self.pim_state.config.rp_address.is_some_and(|rp| {
-                        self.pim_state.config.get_rp_for_group(group) == Some(rp)
-                    });
+                let own_rp = self.pim_state.config.own_rp_for_group(group);
+                let is_rp_for_group = own_rp.is_some();
 
                 // Check if we're the DR on this interface
                 let is_dr = self
@@ -1144,7 +1148,7 @@ impl ProtocolState {
 
                     // Notify MSDP of local source active
                     if self.msdp_enabled {
-                        if let Some(rp_address) = self.pim_state.config.rp_address {
+                        if let Some(rp_address) = own_rp {
                             log_info!(
                                 self.logger,
                                 Facility::Supervisor,
@@ -1383,7 +1387,7 @@ impl ProtocolState {
                 }
             }
             MsdpEvent::LocalSourceActive { source, group } => {
-                if let Some(rp) = self.pim_state.config.rp_address {
+                if let Some(rp) = self.pim_state.config.own_rp_for_group(group) {
                     log_debug!(
                         self.logger,
                         Facility::Supervisor,
@@ -2071,25 +2075,24 @@ impl ProtocolState {
         let pim_interfaces: std::collections::HashSet<String> =
             self.pim_state.interfaces.keys().cloned().collect();
 
-        // Get this router's RP address (if configured)
-        let local_rp_address = self.pim_state.config.rp_address;
-
         // Debug: log MRIB state
         log_info!(
             self.logger,
             Facility::Supervisor,
             &format!(
-                "compile_forwarding_rules: mrib has {} star_g, {} sg, {} static, pim_interfaces={:?}, local_rp={:?}",
+                "compile_forwarding_rules: mrib has {} star_g, {} sg, {} static, pim_interfaces={:?}, rp_address={:?}",
                 self.mrib.star_g_routes.len(),
                 self.mrib.sg_routes.len(),
                 self.mrib.static_rules.len(),
                 pim_interfaces,
-                local_rp_address
+                self.pim_state.config.rp_address
             )
         );
 
-        self.mrib
-            .compile_forwarding_rules_with_pim_interfaces(&pim_interfaces, local_rp_address)
+        self.mrib.compile_forwarding_rules_with_pim_interfaces(
+            &pim_interfaces,
+            self.pim_state.config.own_rps(),
+        )
     }
 
     /// Get PIM neighbor information for CLI queries

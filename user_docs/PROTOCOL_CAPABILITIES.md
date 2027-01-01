@@ -35,7 +35,7 @@ A protocol-learned rule has these properties:
 
 | Property | Value |
 | --- | --- |
-| Input interface | The upstream interface. When MCR is the RP, a (\*,G) route makes one rule for each PIM interface. |
+| Input interface | The upstream interface. When MCR is the RP, a (\*,G) route makes one rule for each PIM interface, and one for the interface with the RP address if PIM is off there (not for `lo`). |
 | Input group | G |
 | Input source | S for an (S,G) route. Any source for a (\*,G) route. |
 | Input protocol and port | UDP, any port |
@@ -221,7 +221,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 {
   pim: {
     enabled: true,
-    rp_address: "10.0.0.1",        // only when this MCR is an RP
+    rp_address: "10.0.0.1",        // optional, see Static RP
     interfaces: [
       { name: "eth0", dr_priority: 100, hello_period: 30 },
       { name: "eth1" }             // dr_priority 1, hello_period 30 s
@@ -264,7 +264,14 @@ Each `static_rp` entry is a group prefix, for example `239.1.0.0/16`. A group ad
 
 To find the RP for a group, MCR uses the longest prefix that contains the group. Thus with `239.0.0.0/8` and `239.1.0.0/16`, group 239.1.1.1 uses the RP of `239.1.0.0/16`, and group 239.2.1.1 uses the RP of `239.0.0.0/8`. If no prefix contains the group, the group has no RP. A new entry for the same prefix replaces the old entry.
 
-MCR is the RP for a group when `rp_address` is the same as the static RP address for the group.
+MCR is the RP for a group in these cases:
+
+- The static RP address for the group is an address of this machine, on any interface.
+- `rp_address` is the same as the static RP address for the group.
+
+Thus `rp_address` is not necessary when this machine has the RP address. MCR follows address changes: it becomes the RP when the machine gets the RP address, and stops when the address goes. It writes each change to the log (`PIM: MCR is the RP for ...`).
+
+As the RP, MCR accepts the group from each PIM interface. If MSDP is on, it also announces the sources.
 
 ### Join/Prune
 
@@ -300,13 +307,13 @@ Each (\*,G) and (S,G) route has the upstream state machine of RFC 7761 §4.5.4 a
 
 A (\*,G) Join goes towards the RP, and an (S,G) Join goes towards the source. MCR sends no Join in these cases:
 
-- MCR is the RP for G (`rp_address` is the RP of G). This applies to (\*,G) only.
+- MCR is the RP for G (see [Static RP](#static-rp)). This applies to (\*,G) only.
 - The source of an (S,G) route is on the subnet of the upstream interface.
 - The route has no upstream interface, because the kernel has no route to the RP or the source. MCR looks for the upstream interface again only when it receives a Join for the route.
 - PIM is off on the upstream interface.
 - The kernel route to the RP or the source has no gateway, and the RP or the source is not a PIM neighbor on the upstream interface. MCR writes one debug message for the route. When the RP or the source sends its first Hello, MCR sends the Join.
 
-MCR sends each Join and Prune to 224.0.0.13 on the upstream interface with a Holdtime of 210 s. The upstream neighbor in the message is the gateway of the kernel route to the RP or the source (RFC 7761 §4.1.6, `MRIB.next_hop`). If the route has no gateway, the upstream neighbor is the RP or the source itself. MCR reads the route when it makes the (\*,G) or (S,G) route. It does not read the route again later.
+MCR sends each Join and Prune to 224.0.0.13 on the upstream interface with a Holdtime of 210 s. The upstream neighbor in the message is the gateway of the kernel route to the RP or the source (RFC 7761 §4.1.6, `MRIB.next_hop`). If the route has no gateway, the upstream neighbor is the RP or the source itself. MCR reads the route when it makes the (\*,G) or (S,G) route. It reads the route to an RP again when this machine gets or loses the address of that RP, and does not read a route again at other times.
 
 MCR does not do these parts of §4.5.4 and §4.5.5:
 
@@ -389,7 +396,7 @@ The side with the lower address tries to connect again each 30 s. Thus, if that 
 
 ### SA Messages
 
-MCR sends an SA only when it is an RP (`rp_address` is set) and MSDP is on. It sends one SA to all connected peers in two cases: it makes (S,G) state for a source at the RP, or it receives a Register for a new source. It does not send the SA again each 60 s as RFC 3618 §5.1 specifies. Thus the entry in the SA cache of an MCR peer expires after 60 s.
+MCR sends an SA only for a group of which it is the RP (see [Static RP](#static-rp)), and only when MSDP is on. It sends one SA to all connected peers in two cases: it makes (S,G) state for a source at the RP, or it receives a Register for a new source. It does not send the SA again each 60 s as RFC 3618 §5.1 specifies. Thus the entry in the SA cache of an MCR peer expires after 60 s.
 
 MCR puts each SA that it receives in the SA cache. It sends a new entry to all other connected peers.
 

@@ -388,18 +388,20 @@ impl MulticastRib {
     /// - (S,G) is more specific than (*,G) for the same group
     ///
     /// The `pim_interfaces` parameter specifies which interfaces are PIM-enabled.
-    /// The `local_rp_address` is this router's RP address (if it is an RP).
+    /// The `own_rps` are the RP addresses of this router.
     ///
-    /// When this router is the RP for a (*,G) route (route.rp == local_rp_address),
+    /// When this router is the RP for a (*,G) route (`own_rps` has route.rp),
     /// forwarding rules are generated for each PIM interface as a potential input
     /// interface, since multicast traffic can arrive from any direction when at the RP.
+    /// The interface with the RP address is an input too, also without PIM.
     ///
     /// The resulting rules can be sent to workers via SyncRules command.
     pub fn compile_forwarding_rules_with_pim_interfaces(
         &self,
         pim_interfaces: &HashSet<String>,
-        local_rp_address: Option<std::net::Ipv4Addr>,
+        own_rps: impl IntoIterator<Item = Ipv4Addr>,
     ) -> Vec<ForwardingRule> {
+        let own_rps: HashSet<Ipv4Addr> = own_rps.into_iter().collect();
         // Static rules keep their identity: two static rules can differ only by
         // input_source (per-source relay), so they are not deduplicated below.
         let mut static_rules = Vec::with_capacity(self.static_rules.len());
@@ -544,16 +546,15 @@ impl MulticastRib {
                 // When we ARE the RP, traffic can arrive from any PIM-enabled interface
                 // and needs to be forwarded to downstream receivers.
                 //
-                // Detection methods:
-                // 1. Explicit: local_rp_address matches route.rp (config has rp_address set)
-                // 2. Fallback: upstream is "lo" (RPF lookup returned loopback, meaning RP is local)
-                let is_local_rp = (local_rp_address.is_some()
-                    && local_rp_address == Some(route.rp))
-                    || upstream == "lo";
+                // Upstream "lo" means this too: the RP address is on loopback.
+                let is_local_rp = own_rps.contains(&route.rp) || upstream == "lo";
 
                 if is_local_rp && !pim_interfaces.is_empty() {
-                    // We are the RP - generate rules for each PIM interface as input
-                    for pim_iface in pim_interfaces {
+                    // We are the RP - generate rules for each PIM interface as input,
+                    // and for the interface with the RP address, if PIM is off there
+                    let no_pim = (upstream != "lo" && !pim_interfaces.contains(upstream))
+                        .then_some(upstream);
+                    for pim_iface in pim_interfaces.iter().chain(no_pim) {
                         // Create rule with this PIM interface as input, but exclude it
                         // from outputs (no hairpin forwarding)
                         let outputs_without_input: HashSet<String> = route
@@ -1245,6 +1246,25 @@ mod tests {
             "Expected no rule for non-RP case, got {:?}",
             rules_not_rp
         );
+    }
+
+    /// The interface with the RP address is an input of the RP, also when PIM
+    /// is off there.
+    #[test]
+    fn the_interface_with_the_rp_address_is_an_input() {
+        let group = Ipv4Addr::new(239, 1, 1, 1);
+        let rp = Ipv4Addr::new(10, 1, 0, 1);
+        let mut mrib = MulticastRib::new();
+        let mut route = StarGRoute::new(group, rp);
+        route.upstream_interface = Some("eth0".to_string());
+        route.add_downstream("eth2");
+        mrib.add_star_g_route(route);
+
+        let pim_interfaces = HashSet::from(["eth1".to_string(), "eth2".to_string()]);
+        let rules = mrib.compile_forwarding_rules_with_pim_interfaces(&pim_interfaces, [rp]);
+        let mut inputs: Vec<&str> = rules.iter().map(|r| &*r.input_interface).collect();
+        inputs.sort_unstable();
+        assert_eq!(inputs, ["eth0", "eth1"]);
     }
 
     #[test]

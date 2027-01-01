@@ -92,7 +92,7 @@ impl ProtocolState {
                 let Some(star_g) = self.pim_state.star_g.get(&group) else {
                     return UpstreamRpf::None;
                 };
-                if self.pim_state.config.rp_address == Some(star_g.rp) {
+                if self.pim_state.config.is_own_rp(star_g.rp) {
                     return UpstreamRpf::None;
                 }
                 let Some(interface) = star_g.upstream_interface.clone() else {

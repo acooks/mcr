@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::common::packet::{
@@ -286,20 +287,33 @@ async fn each_output_sends_with_its_configured_ttl() -> Result<()> {
 #[tokio::test]
 async fn a_host_gets_each_sender_of_its_group_from_the_rp() -> Result<()> {
     require_root!();
+    the_rp_relays_two_senders(r#"rp_address: "10.0.1.2","#).await
+}
+
+/// The same without `rp_address`: the RP address of the group is an address
+/// of MCR, here on the interface of the host.
+#[tokio::test]
+async fn mcr_is_the_rp_when_it_has_the_rp_address() -> Result<()> {
+    require_root!();
+    the_rp_relays_two_senders("").await
+}
+
+async fn the_rp_relays_two_senders(rp_address: &str) -> Result<()> {
     const PACKETS: u8 = 50;
     let _links = two_links().await?;
-    let config = r#"{
+    let config = format!(
+        r#"{{
         rules: [],
-        pim: {
-            enabled: true,
-            rp_address: "10.0.1.2",
-            interfaces: [{ name: "veth0p" }, { name: "out0p" }],
-            static_rp: [{ rp: "10.0.1.2", group: "239.0.0.0/8" }]
-        }
-    }"#;
+        pim: {{
+            enabled: true, {rp_address}
+            interfaces: [{{ name: "veth0p" }}, {{ name: "out0p" }}],
+            static_rp: [{{ rp: "10.0.1.2", group: "239.0.0.0/8" }}]
+        }}
+    }}"#
+    );
     let mcr = McrInstance::builder()
         .interface("veth0p")
-        .config_content(config)
+        .config_content(&config)
         .start_async()
         .await?;
     let group = Ipv4Addr::new(239, 1, 1, 1);
@@ -349,6 +363,55 @@ async fn a_host_gets_each_sender_of_its_group_from_the_rp() -> Result<()> {
         })
         .collect();
     assert_eq!(got, sent, "what the host got, as (sender, number)");
+    Ok(())
+}
+
+/// MCR becomes the RP when it gets the RP address, also after a host joined,
+/// and stops when the address goes. PIM is off on the interface of the
+/// address, as for an address that moves between two routers.
+#[tokio::test]
+async fn mcr_is_the_rp_only_while_it_has_the_rp_address() -> Result<()> {
+    require_root!();
+    let _links = two_links().await?;
+    let config = r#"{
+        rules: [],
+        pim: {
+            enabled: true,
+            interfaces: [{ name: "veth0p" }],
+            static_rp: [{ rp: "10.9.9.9", group: "239.0.0.0/8" }]
+        },
+        igmp: { querier_interfaces: ["out0p"] }
+    }"#;
+    let _mcr = McrInstance::builder()
+        .interface("veth0p")
+        .config_content(config)
+        .start_async()
+        .await?;
+    let group = Ipv4Addr::new(239, 1, 1, 1);
+    let wire = Capture::open("out0")?;
+    let host = Ipv4Addr::new(10, 0, 1, 9);
+    let join = igmpv3_report(host, &[(CHANGE_TO_EXCLUDE_MODE, group, &[])]);
+    inject_multicast("out0", &join)?;
+
+    // Whether the host gets the group, 500 ms after the last change.
+    let relays = || async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        send(group, b"now")?;
+        let seen = wire.collect(Duration::from_millis(300));
+        anyhow::Ok(seen.iter().any(|ip| ipv4_dst(ip) == group))
+    };
+    let address = |action: &str| {
+        let status = Command::new("ip")
+            .args(["address", action, "10.9.9.9/32", "dev", "out0p"])
+            .status()?;
+        anyhow::ensure!(status.success(), "ip address {action}: {status}");
+        Ok(())
+    };
+    assert!(!relays().await?, "relayed without a route to the RP");
+    address("add")?;
+    assert!(relays().await?, "not relayed with the RP address");
+    address("del")?;
+    assert!(!relays().await?, "relayed after the RP address went");
     Ok(())
 }
 

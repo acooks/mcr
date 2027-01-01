@@ -467,8 +467,6 @@ pub struct ProtocolCoordinator {
     event_tx: mpsc::Sender<ProtocolEvent>,
     /// Channel to send timer requests
     timer_tx: mpsc::Sender<TimerRequest>,
-    /// Flag to track if rules need syncing
-    rules_dirty: bool,
 }
 
 impl ProtocolCoordinator {
@@ -484,7 +482,6 @@ impl ProtocolCoordinator {
             event_rx,
             event_tx,
             timer_tx,
-            rules_dirty: false,
         }
     }
 
@@ -522,7 +519,7 @@ impl ProtocolCoordinator {
         }
 
         if mrib_modified {
-            self.rules_dirty = true;
+            self.state.rules_dirty = true;
             log_info!(
                 self.state.logger,
                 Facility::Supervisor,
@@ -543,12 +540,12 @@ impl ProtocolCoordinator {
 
     /// Check if rules are dirty (need syncing)
     pub fn rules_dirty(&self) -> bool {
-        self.rules_dirty
+        self.state.rules_dirty
     }
 
     /// Clear the dirty flag
     pub fn clear_dirty(&mut self) {
-        self.rules_dirty = false;
+        self.state.rules_dirty = false;
     }
 }
 

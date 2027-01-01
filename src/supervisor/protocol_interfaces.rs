@@ -4,11 +4,12 @@
 //! is bound to now. An interface can be absent or without an address, can be
 //! made again with a new ifindex, and can get another address. See ADR 003.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Instant;
 
-use super::actions::ProtocolType;
+use super::actions::{MribAction, ProtocolHandlerResult, ProtocolType};
+use super::lookup_rpf_route;
 use super::protocol_state::ProtocolState;
 use super::socket_helpers::{self, NetworkInterface};
 use crate::logging::Facility;
@@ -87,12 +88,7 @@ enum Step {
 /// for as long as the interface has it, so that another address changes nothing.
 fn binding(bound: Option<Binding>, now: Option<&NetworkInterface>) -> Option<Binding> {
     let now = now?;
-    let addresses = || {
-        now.ips.iter().filter_map(|net| match net.ip() {
-            IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
-            _ => None,
-        })
-    };
+    let addresses = || ipv4_addresses(now).filter(|ip| !ip.is_loopback());
     let kept = bound.filter(|b| b.ifindex == now.index && addresses().any(|a| a == b.address));
     kept.or_else(|| {
         Some(Binding {
@@ -129,6 +125,13 @@ impl ProtocolInterfaces {
             ProtocolType::Igmp => self.igmp.get(interface).is_some_and(|w| w.bound.is_none()),
         }
     }
+}
+
+fn ipv4_addresses(interface: &NetworkInterface) -> impl Iterator<Item = Ipv4Addr> + '_ {
+    interface.ips.iter().filter_map(|net| match net.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    })
 }
 
 /// Add an interface, or replace its settings. A second start is then
@@ -174,7 +177,8 @@ impl ProtocolState {
 
     /// Start each protocol where it can run and does not, and start it again
     /// where the interface or its address changed. Call it after each change
-    /// of the links or addresses, when the sockets exist.
+    /// of the links or addresses, when the sockets exist. Also follow the
+    /// addresses of this machine, which decide where MCR is the RP.
     ///
     /// The neighbors and groups that a protocol learned stay, also while the
     /// interface is absent. Their own timers remove them.
@@ -184,6 +188,7 @@ impl ProtocolState {
             return;
         }
         let present = socket_helpers::get_interfaces();
+        self.set_own_addresses(present.iter().flat_map(ipv4_addresses).collect());
         let find = |name: &String| present.iter().find(|i| i.name == *name);
 
         let mut steps = Vec::new();
@@ -232,13 +237,7 @@ impl ProtocolState {
             fire_at: Instant::now(),
             replace_existing: true,
         };
-        if let Some(Err(e)) = self.timer_tx.as_ref().map(|tx| tx.try_send(timer)) {
-            log_warning!(
-                self.logger,
-                Facility::Supervisor,
-                &format!("Failed to schedule {} timer: {}", label(protocol), e)
-            );
-        }
+        self.schedule(protocol, timer);
         log_info!(
             self.logger,
             Facility::Supervisor,
@@ -250,6 +249,65 @@ impl ProtocolState {
                 detail
             )
         );
+    }
+
+    fn schedule(&self, protocol: ProtocolType, timer: TimerRequest) {
+        if let Some(Err(e)) = self.timer_tx.as_ref().map(|tx| tx.try_send(timer)) {
+            log_warning!(
+                self.logger,
+                Facility::Supervisor,
+                &format!("Failed to schedule {} timer: {}", label(protocol), e)
+            );
+        }
+    }
+
+    /// Take the addresses of this machine. MCR is the RP of each group whose
+    /// RP address is one of them. When an RP address comes or goes, its (*,G)
+    /// routes get the upstream interface of now, and a Join or a Prune goes
+    /// upstream if necessary.
+    fn set_own_addresses(&mut self, addresses: BTreeSet<Ipv4Addr>) {
+        let config = &mut self.pim_state.config;
+        let old = std::mem::replace(&mut config.own_addresses, addresses);
+        let changed: BTreeSet<Ipv4Addr> = &old ^ &config.own_addresses;
+
+        for ((network, prefix_len), rp) in &config.static_rp {
+            if changed.contains(rp) {
+                let role = if config.is_own_rp(*rp) {
+                    "the RP"
+                } else {
+                    "not the RP now"
+                };
+                log_info!(
+                    self.logger,
+                    Facility::Supervisor,
+                    &format!("PIM: MCR is {role} for {network}/{prefix_len} (RP address {rp})")
+                );
+            }
+        }
+
+        let mut result = ProtocolHandlerResult::new();
+        let mut groups = Vec::new();
+        for star_g in self.pim_state.star_g.values_mut() {
+            if changed.contains(&star_g.rp) {
+                let rpf = lookup_rpf_route(star_g.rp);
+                star_g.rpf_gateway = rpf.as_ref().and_then(|r| r.gateway);
+                star_g.upstream_interface = rpf.map(|r| r.interface);
+                result.add_action(MribAction::AddStarGRoute((&*star_g).into()));
+                groups.push(star_g.group);
+            }
+        }
+        if groups.is_empty() {
+            return;
+        }
+        for group in groups {
+            self.update_upstream(None, group, Instant::now(), &mut result);
+        }
+        self.rules_dirty = true;
+        self.apply_mrib_actions(result.mrib_actions);
+        self.send_outgoing_packets(result.packets);
+        for timer in result.timers {
+            self.schedule(ProtocolType::Pim, timer);
+        }
     }
 
     fn start_pim(&mut self, name: &str, address: Ipv4Addr) -> (TimerType, String) {

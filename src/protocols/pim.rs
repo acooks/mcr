@@ -38,7 +38,7 @@
 //! | Bootstrap | 4 | BSR election (not implemented) |
 //! | Assert | 5 | Forwarder election (not implemented) |
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -113,8 +113,12 @@ pub struct PimConfig {
     /// Static RP mappings ((group network, prefix length) -> RP address).
     /// Use `set_static_rp` to add an entry: it masks the network.
     pub static_rp: HashMap<(Ipv4Addr, u8), Ipv4Addr>,
-    /// Our RP address (if we are an RP)
+    /// Our RP address (if we are an RP). Not necessary for an RP address in
+    /// `own_addresses`.
     pub rp_address: Option<Ipv4Addr>,
+    /// The addresses on the interfaces of this machine, as
+    /// `update_protocol_interfaces` found them
+    pub own_addresses: BTreeSet<Ipv4Addr>,
     /// Join/Prune period
     pub join_prune_period: Duration,
     /// Join/Prune holdtime
@@ -142,13 +146,28 @@ impl PimConfig {
             .map(|(_, rp)| *rp)
     }
 
+    /// The addresses for which we are the RP, if a group has one of them as
+    /// its RP: `rp_address`, and each address of this machine.
+    pub fn own_rps(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        self.rp_address
+            .into_iter()
+            .chain(self.own_addresses.iter().copied())
+    }
+
+    /// Check if we are the RP with the address `rp`
+    pub fn is_own_rp(&self, rp: Ipv4Addr) -> bool {
+        self.rp_address == Some(rp) || self.own_addresses.contains(&rp)
+    }
+
+    /// The RP address of this group, if we are its RP
+    pub fn own_rp_for_group(&self, group: Ipv4Addr) -> Option<Ipv4Addr> {
+        self.get_rp_for_group(group)
+            .filter(|rp| self.is_own_rp(*rp))
+    }
+
     /// Check if we are the RP for this group
     pub fn is_rp_for_group(&self, group: Ipv4Addr) -> bool {
-        if let Some(our_rp) = self.rp_address {
-            self.get_rp_for_group(group) == Some(our_rp)
-        } else {
-            false
-        }
+        self.own_rp_for_group(group).is_some()
     }
 }
 
@@ -1709,6 +1728,27 @@ mod tests {
         // No entry contains these groups.
         assert_eq!(config.get_rp_for_group(ip("238.2.0.1")), None);
         assert_eq!(config.get_rp_for_group(ip("224.1.1.1")), None);
+    }
+
+    /// MCR is the RP of a group when the RP address of the group is its
+    /// `rp_address` or one of its own addresses.
+    #[test]
+    fn own_rp_is_the_rp_address_or_an_own_address() {
+        let ip = |last| Ipv4Addr::new(10, 0, 0, last);
+        let group = |third| Ipv4Addr::new(239, 1, third, 1);
+        let mut config = PimConfig {
+            rp_address: Some(ip(1)),
+            own_addresses: BTreeSet::from([ip(2), ip(3)]),
+            ..PimConfig::default()
+        };
+        for (third, rp) in [(1, ip(1)), (2, ip(2)), (4, ip(4))] {
+            config.set_static_rp(group(third), 24, rp);
+        }
+        assert_eq!(config.own_rp_for_group(group(1)), Some(ip(1)));
+        assert_eq!(config.own_rp_for_group(group(2)), Some(ip(2)));
+        // No static RP, and the address of another router
+        assert_eq!(config.own_rp_for_group(group(3)), None);
+        assert_eq!(config.own_rp_for_group(group(4)), None);
     }
 
     /// A /32 entry matches only its own group.

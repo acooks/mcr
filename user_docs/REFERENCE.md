@@ -501,7 +501,7 @@ The protocol sections are optional. [Protocol Capabilities](./PROTOCOL_CAPABILIT
 | `pim.interfaces[].hello_period` | `30` | The time in seconds between Hello messages. |
 | `pim.static_rp[].group` | Required | A group or a group prefix, for example `239.0.0.0/8`. A group without a prefix length is /32. The longest prefix that contains a group gives its RP. |
 | `pim.static_rp[].rp` | Required | The RP address for that group. |
-| `pim.rp_address` | None | The RP address of this router, if it is an RP. |
+| `pim.rp_address` | None | The RP address of this router, if it is an RP. Not necessary when an interface of this machine has the address. |
 | `igmp.querier_interfaces` | Empty | The interfaces where MCR is an IGMP querier. |
 | `igmp.query_interval` | `125` | The time in seconds between General Queries. |
 | `igmp.robustness` | `2` | The robustness variable. |
