@@ -590,42 +590,7 @@ impl MulticastRib {
         // which is handled separately by the PIM state machine when it observes
         // new IGMP memberships.
 
-        // Deduplicate rules with the same (input_interface, input_group, input_port).
-        // This can happen when both (*,G) and (S,G) routes exist for the same group
-        // and the router is the RP - both generate rules for the same input interface.
-        // We merge outputs and prefer the (S,G) source filter if present.
-        let mut deduplicated: HashMap<(String, Ipv4Addr, u16, u8), ForwardingRule> = HashMap::new();
-        for rule in rules {
-            let key = (
-                rule.input_interface.clone(),
-                rule.input_group,
-                rule.input_port,
-                rule.input_protocol,
-            );
-            if let Some(existing) = deduplicated.get_mut(&key) {
-                // Merge outputs (avoiding duplicates by interface)
-                let existing_output_ifaces: HashSet<Arc<str>> = existing
-                    .outputs
-                    .iter()
-                    .map(|o| Arc::clone(&o.interface))
-                    .collect();
-                let new_outputs: Vec<_> = rule
-                    .outputs
-                    .iter()
-                    .filter(|o| !existing_output_ifaces.contains(&o.interface))
-                    .cloned()
-                    .collect();
-                existing.outputs.extend(new_outputs);
-                // Prefer the source filter from (S,G) route if the existing rule doesn't have one
-                if existing.input_source.is_none() && rule.input_source.is_some() {
-                    existing.input_source = rule.input_source;
-                }
-            } else {
-                deduplicated.insert(key, rule);
-            }
-        }
-
-        static_rules.extend(deduplicated.into_values());
+        static_rules.extend(merge_learned_rules(rules));
         static_rules
     }
 
@@ -714,6 +679,41 @@ pub struct MribStats {
     pub igmp_memberships: usize,
     /// Number of interfaces with IGMP memberships
     pub igmp_interfaces: usize,
+}
+
+/// The rules to send, from the rules of the (S,G) and (*,G) routes.
+///
+/// A worker uses one rule for a packet: the rule for its sender, or else the
+/// rule for any sender. So an (S,G) rule also gets the outputs of the (*,G)
+/// rule for the same input (inherited_olist in RFC 7761). An (S,G) rule
+/// without an output of its own does the same as the (*,G) rule and is left
+/// out, so an RP does not need a rule for each sender.
+fn merge_learned_rules(rules: Vec<ForwardingRule>) -> Vec<ForwardingRule> {
+    let (mut one_sender, mut any_sender): (Vec<_>, Vec<_>) =
+        rules.into_iter().partition(|r| r.input_source.is_some());
+
+    // A route makes at most one rule for an input interface.
+    let any_sender_on: HashMap<(&str, Ipv4Addr), &ForwardingRule> = any_sender
+        .iter()
+        .map(|r| ((r.input_interface.as_str(), r.input_group), r))
+        .collect();
+    one_sender.retain_mut(|rule| {
+        let input = (rule.input_interface.as_str(), rule.input_group);
+        let Some(any) = any_sender_on.get(&input) else {
+            return true;
+        };
+        let missing_in = |outputs: &[OutputDestination], output: &OutputDestination| {
+            !outputs.iter().any(|o| o.interface == output.interface)
+        };
+        let has_own_output = rule.outputs.iter().any(|o| missing_in(&any.outputs, o));
+        let inherited = any.outputs.iter().filter(|o| missing_in(&rule.outputs, o));
+        let inherited: Vec<_> = inherited.cloned().collect();
+        rule.outputs.extend(inherited);
+        has_own_output
+    });
+
+    any_sender.append(&mut one_sender);
+    any_sender
 }
 
 #[cfg(test)]
@@ -1382,8 +1382,74 @@ mod tests {
         assert_eq!(rule.outputs.len(), 1);
         assert_eq!(&*rule.outputs[0].interface, "veth_r");
 
-        // The (S,G) route has a source filter - verify it's preserved
-        assert_eq!(rule.input_source, Some(source_addr));
+        // The rule is for any sender: the (*,G) route relays them all
+        assert_eq!(rule.input_source, None);
+    }
+
+    /// The sender and the sorted output interfaces of each rule, sorted.
+    fn senders_and_outputs(rules: &[ForwardingRule]) -> Vec<(Option<Ipv4Addr>, Vec<&str>)> {
+        let mut all: Vec<_> = rules
+            .iter()
+            .map(|r| {
+                let mut outputs: Vec<&str> = r.outputs.iter().map(|o| &*o.interface).collect();
+                outputs.sort_unstable();
+                (r.input_source, outputs)
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// Two (S,G) routes with one input interface make two rules. One rule
+    /// with the sender of only one of them would lose the other sender.
+    #[test]
+    fn two_senders_of_a_group_on_one_interface_have_their_own_rules() {
+        let group = Ipv4Addr::new(239, 1, 1, 1);
+        let senders = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 3)];
+        let mut mrib = MulticastRib::new();
+        for (sender, output) in senders.into_iter().zip(["eth1", "eth2"]) {
+            let mut sg = SGRoute::new(sender, group);
+            sg.upstream_interface = Some("eth0".to_string());
+            sg.add_downstream(output);
+            mrib.add_sg_route(sg);
+        }
+
+        assert_eq!(
+            senders_and_outputs(&mrib.compile_forwarding_rules()),
+            [
+                (Some(senders[0]), vec!["eth1"]),
+                (Some(senders[1]), vec!["eth2"])
+            ]
+        );
+    }
+
+    /// With a (*,G) route for the same input, a sender that has an output of
+    /// its own keeps its rule, which also has the outputs of the (*,G) rule.
+    /// A sender without one needs no rule: the (*,G) rule relays it.
+    #[test]
+    fn a_sender_has_its_own_rule_only_for_an_output_of_its_own() {
+        let group = Ipv4Addr::new(239, 1, 1, 1);
+        let with_own_output = Ipv4Addr::new(10, 0, 0, 1);
+        let without = Ipv4Addr::new(10, 0, 0, 3);
+        let mut mrib = MulticastRib::new();
+        let mut star_g = StarGRoute::new(group, Ipv4Addr::new(10, 1, 0, 1));
+        star_g.upstream_interface = Some("eth0".to_string());
+        star_g.add_downstream("eth1");
+        mrib.add_star_g_route(star_g);
+        for (sender, output) in [(with_own_output, "eth2"), (without, "eth1")] {
+            let mut sg = SGRoute::new(sender, group);
+            sg.upstream_interface = Some("eth0".to_string());
+            sg.add_downstream(output);
+            mrib.add_sg_route(sg);
+        }
+
+        assert_eq!(
+            senders_and_outputs(&mrib.compile_forwarding_rules()),
+            [
+                (None, vec!["eth1"]),
+                (Some(with_own_output), vec!["eth1", "eth2"])
+            ]
+        );
     }
 
     #[test]
