@@ -663,12 +663,19 @@ mod phase1 {
             .await?;
 
         let client_a = topology.client("node_a").unwrap();
+        let client_b = topology.client("node_b").unwrap();
         let neighbor_b = assert_has_pim_neighbor(&client_a, "10.0.0.2".parse()?).await?;
+        let neighbor_a = assert_has_pim_neighbor(&client_b, "10.0.0.1".parse()?).await?;
 
-        // With equal priority, higher IP (10.0.0.2) should be DR
+        // With equal priority, higher IP (10.0.0.2) should be DR. Both
+        // routers must agree, or a link has two DRs or none.
         assert!(
             neighbor_b.is_dr,
-            "Node B (higher IP) should be DR when priorities are equal"
+            "Node A: Node B (higher IP) should be DR when priorities are equal"
+        );
+        assert!(
+            !neighbor_a.is_dr,
+            "Node B: Node A (lower IP) should NOT be DR when priorities are equal"
         );
         println!("✓ DR tiebreaker correct: Node B (higher IP) is DR");
 
@@ -828,7 +835,8 @@ mod phase2 {
     use super::*;
     use anyhow::Context;
     use common_topology::{
-        assert_has_pim_neighbor, assert_pim_neighbor_count, join_multicast_group, TopologyBuilder,
+        assert_has_pim_neighbor, assert_msdp_peer_state, assert_pim_neighbor_count,
+        join_multicast_group, TopologyBuilder,
     };
     use std::net::Ipv4Addr;
     use std::time::Duration;
@@ -1468,7 +1476,9 @@ mod phase2 {
 
     /// Test 5.2: MSDP with Keepalives
     ///
-    /// Tests that MSDP sessions stay up with keepalive exchange.
+    /// Keepalives hold the session between two `mcrd` open for longer than the
+    /// hold time. Without them, each side ends the session when its hold time
+    /// ends (RFC 3618, section 5.4).
     #[tokio::test]
     async fn test_msdp_keepalives() -> Result<()> {
         require_root!();
@@ -1479,8 +1489,8 @@ mod phase2 {
             msdp: {
                 enabled: true,
                 local_address: "10.0.0.1",
-                keepalive_interval: 5,
-                hold_time: 20,
+                keepalive_interval: 1,
+                hold_time: 5,
                 peers: [{ address: "10.0.0.2" }]
             }
         }"#;
@@ -1490,8 +1500,8 @@ mod phase2 {
             msdp: {
                 enabled: true,
                 local_address: "10.0.0.2",
-                keepalive_interval: 5,
-                hold_time: 20,
+                keepalive_interval: 1,
+                hold_time: 5,
                 peers: [{ address: "10.0.0.1" }]
             }
         }"#;
@@ -1503,7 +1513,7 @@ mod phase2 {
             .build()
             .await?;
 
-        println!("Topology: RP1 <-> RP2 (keepalive=5s, hold=20s)");
+        println!("Topology: RP1 <-> RP2 (keepalive=1s, hold=5s)");
 
         // Wait for session establishment
         topology
@@ -1511,22 +1521,21 @@ mod phase2 {
             .await?;
         println!("✓ Session established");
 
-        // Wait for some keepalives to be exchanged
-        println!("Waiting for keepalives (15 seconds)...");
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        // More than two hold times
+        const WATCH: Duration = Duration::from_secs(12);
+        println!("Waiting for keepalives ({WATCH:?})...");
+        tokio::time::sleep(WATCH).await;
 
-        // Session should still be established (state remains Established per RFC 3618)
-        let client_rp1 = topology.client("rp1").unwrap();
-        let peers = client_rp1.get_msdp_peers().await?;
-        let state = peers.iter().map(|p| &p.state).next();
-        assert!(
-            peers
-                .iter()
-                .any(|p| p.state.to_lowercase().contains("established")),
-            "Session should remain established after keepalives, got state: {:?}",
-            state
-        );
-        println!("✓ Session still established after 15 seconds");
+        // The uptime tells that it is the same session, not a new one.
+        for (node, peer) in [("rp1", "10.0.0.2"), ("rp2", "10.0.0.1")] {
+            let client = topology.client(node).unwrap();
+            let peer = assert_msdp_peer_state(&client, peer.parse()?, "established").await?;
+            assert!(
+                peer.uptime_secs >= Some(WATCH.as_secs() - 1),
+                "{node}: the session ended and came back in {WATCH:?}: {peer:?}"
+            );
+        }
+        println!("✓ Same session after {WATCH:?}");
 
         // Check for keepalive activity in logs
         topology.print_log_filtered("rp1", "keepalive", 10);
