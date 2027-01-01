@@ -25,49 +25,13 @@ mod common_topology {
         ControlClient, McrInstance, McrInstanceBuilder, NetworkNamespace, VethPair,
     };
     use anyhow::{Context, Result};
-    use multicast_relay::{IgmpGroupInfo, MsdpPeerInfo, PimNeighborInfo};
-    use socket2::{Domain, Protocol, Socket, Type};
+    use multicast_relay::{MsdpPeerInfo, PimNeighborInfo};
     use std::collections::HashMap;
     use std::future::Future;
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::Ipv4Addr;
     use std::path::Path;
     use std::time::Duration;
     use tokio::time::sleep;
-
-    // ========================================================================
-    // Multicast group join helper
-    // ========================================================================
-
-    /// Join a multicast group on an interface and hold the membership.
-    ///
-    /// Returns a socket that must be kept alive to maintain group membership.
-    /// When the socket is dropped, the kernel sends an IGMP Leave.
-    ///
-    /// This triggers actual IGMP reports to be sent, unlike `ip maddr add`
-    /// which only updates the kernel's multicast table.
-    pub fn join_multicast_group(group: Ipv4Addr, interface_addr: Ipv4Addr) -> Result<Socket> {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-            .context("Failed to create UDP socket")?;
-
-        // Allow address reuse
-        socket.set_reuse_address(true)?;
-
-        // Bind to any port on the interface
-        let bind_addr = SocketAddrV4::new(interface_addr, 0);
-        socket.bind(&bind_addr.into())?;
-
-        // Join the multicast group on the specified interface
-        socket
-            .join_multicast_v4(&group, &interface_addr)
-            .with_context(|| {
-                format!(
-                    "Failed to join multicast group {} on interface {}",
-                    group, interface_addr
-                )
-            })?;
-
-        Ok(socket)
-    }
 
     // ========================================================================
     // Test Timeouts (configurable via environment variables)
@@ -189,20 +153,6 @@ mod common_topology {
         /// Get the log path for a node
         pub fn log_path(&self, node: &str) -> Option<&Path> {
             self.nodes.get(node).map(|m| m.log_path())
-        }
-
-        /// Print the last N lines from a node's log
-        pub fn print_log_tail(&self, node: &str, lines: usize) {
-            if let Some(log_path) = self.log_path(node) {
-                if let Ok(log) = std::fs::read_to_string(log_path) {
-                    let log_lines: Vec<&str> = log.lines().collect();
-                    let start = log_lines.len().saturating_sub(lines);
-                    println!("\n{} log (last {} lines):", node, lines);
-                    for line in &log_lines[start..] {
-                        println!("  {}", line);
-                    }
-                }
-            }
         }
 
         /// Print log lines matching a filter
@@ -339,33 +289,6 @@ mod common_topology {
                 peer_ip,
                 node
             )
-        }
-
-        // ====================================================================
-        // IGMP wait methods
-        // ====================================================================
-
-        /// Wait for an IGMP group to appear on a node
-        pub async fn wait_for_igmp_group(
-            &self,
-            node: &str,
-            group: Ipv4Addr,
-            timeout: Duration,
-        ) -> Result<IgmpGroupInfo> {
-            let start = std::time::Instant::now();
-            let client = self
-                .client(node)
-                .ok_or_else(|| anyhow::anyhow!("Node '{}' not found", node))?;
-
-            while start.elapsed() < timeout {
-                if let Ok(groups) = client.get_igmp_groups().await {
-                    if let Some(g) = groups.into_iter().find(|g| g.group == group) {
-                        return Ok(g);
-                    }
-                }
-                sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-            }
-            anyhow::bail!("Timeout waiting for IGMP group {} at {}", group, node)
         }
     }
 
@@ -663,12 +586,19 @@ mod phase1 {
             .await?;
 
         let client_a = topology.client("node_a").unwrap();
+        let client_b = topology.client("node_b").unwrap();
         let neighbor_b = assert_has_pim_neighbor(&client_a, "10.0.0.2".parse()?).await?;
+        let neighbor_a = assert_has_pim_neighbor(&client_b, "10.0.0.1".parse()?).await?;
 
-        // With equal priority, higher IP (10.0.0.2) should be DR
+        // With equal priority, higher IP (10.0.0.2) should be DR. Both
+        // routers must agree, or a link has two DRs or none.
         assert!(
             neighbor_b.is_dr,
-            "Node B (higher IP) should be DR when priorities are equal"
+            "Node A: Node B (higher IP) should be DR when priorities are equal"
+        );
+        assert!(
+            !neighbor_a.is_dr,
+            "Node B: Node A (lower IP) should NOT be DR when priorities are equal"
         );
         println!("✓ DR tiebreaker correct: Node B (higher IP) is DR");
 
@@ -826,11 +756,9 @@ mod phase1 {
 /// Phase 2 Tests: Multi-node and integration tests
 mod phase2 {
     use super::*;
-    use anyhow::Context;
     use common_topology::{
-        assert_has_pim_neighbor, assert_pim_neighbor_count, join_multicast_group, TopologyBuilder,
+        assert_has_pim_neighbor, assert_msdp_peer_state, assert_pim_neighbor_count, TopologyBuilder,
     };
-    use std::net::Ipv4Addr;
     use std::time::Duration;
 
     /// Test 2.1: Three-Node PIM Linear Topology
@@ -1112,363 +1040,11 @@ mod phase2 {
         Ok(())
     }
 
-    /// Test 2.5: End-to-end IGMP → MRIB → Forwarding Rules
-    ///
-    /// This is a full end-to-end test that verifies:
-    /// 1. Socket-level multicast group join generates IGMP report
-    /// 2. IGMP report creates MRIB entry on querier
-    /// 3. MRIB entry generates forwarding rules
-    ///
-    /// This test uses actual socket operations to join multicast groups,
-    /// which triggers real IGMP protocol messages.
-    #[tokio::test]
-    async fn test_igmp_to_mrib_to_rules() -> Result<()> {
-        require_root!();
-        println!("\n=== Test 2.5: End-to-End IGMP → MRIB → Rules ===\n");
-
-        // Topology:
-        //   Host (veth_h: 10.0.0.2) <---> Router/Querier (veth_r: 10.0.0.1)
-        //
-        // The host will join a multicast group, which triggers:
-        // 1. Kernel sends IGMP Membership Report
-        // 2. Router's IGMP querier receives report
-        // 3. Router creates MRIB entry for the group
-        // 4. MRIB compiles to forwarding rules
-
-        let config_router = r#"{
-            rules: [],
-            igmp: {
-                querier_interfaces: ["veth_r", "veth_h"],
-                query_interval: 5,
-                query_response_interval: 2
-            },
-            pim: {
-                enabled: true,
-                interfaces: [
-                    { name: "veth_r" }
-                ],
-                static_rp: [
-                    { rp: "10.0.0.1", group: "239.0.0.0/8" }
-                ]
-            }
-        }"#;
-
-        let topology = TopologyBuilder::new()
-            .add_link("veth_r", "10.0.0.1/24", "veth_h", "10.0.0.2/24")
-            .add_node("router", "veth_r", config_router)
-            .build()
-            .await?;
-
-        println!("Topology: Host (10.0.0.2) <---> Router/Querier (10.0.0.1)");
-
-        // Force IGMP V2 on veth_h so it responds to our queries
-        // Also enable multicast forwarding to ensure packets are processed
-        let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.veth_h.force_igmp_version=2"])
-            .output()
-            .await;
-        let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.all.mc_forwarding=1"])
-            .output()
-            .await;
-        let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.veth_r.mc_forwarding=1"])
-            .output()
-            .await;
-        let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.veth_h.mc_forwarding=1"])
-            .output()
-            .await;
-
-        // Wait for IGMP querier to start
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let client = topology.client("router").unwrap();
-
-        // Verify initial state - may have protocol groups from MCR's own joins:
-        // - 224.0.0.22 (IGMPv3 all-routers)
-        // - 224.0.0.13 (ALL-PIM-ROUTERS)
-        let initial_groups = client.get_igmp_groups().await?;
-        println!("Initial IGMP groups: {:?}", initial_groups);
-        let protocol_groups: [Ipv4Addr; 2] = [
-            "224.0.0.22".parse().unwrap(), // IGMPv3 all-routers
-            "224.0.0.13".parse().unwrap(), // ALL-PIM-ROUTERS
-        ];
-        let user_groups: Vec<_> = initial_groups
-            .iter()
-            .filter(|g| !protocol_groups.contains(&g.group))
-            .collect();
-        assert!(
-            user_groups.is_empty(),
-            "Should have no user IGMP groups initially (ignoring protocol groups): {:?}",
-            user_groups
-        );
-
-        let initial_mroute = client.get_mroute().await?;
-        println!("Initial mroute: {:?}", initial_mroute);
-
-        // Join multicast group from the "host" side
-        // This creates a socket and sends an IGMP Membership Report
-        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
-        let host_addr: Ipv4Addr = "10.0.0.2".parse().unwrap();
-
-        println!(
-            "\nJoining multicast group {} from host {}...",
-            group, host_addr
-        );
-
-        let _membership_socket =
-            join_multicast_group(group, host_addr).context("Failed to join multicast group")?;
-        println!("✓ Multicast group joined (socket created)");
-
-        // Debug: show multicast group memberships on interfaces
-        let maddr_output = tokio::process::Command::new("ip")
-            .args(["maddr", "show"])
-            .output()
-            .await?;
-        println!(
-            "Interface multicast groups:\n{}",
-            String::from_utf8_lossy(&maddr_output.stdout)
-        );
-
-        // Debug: show kernel IGMP state
-        let igmp_output = tokio::process::Command::new("cat")
-            .arg("/proc/net/igmp")
-            .output()
-            .await?;
-        println!(
-            "Kernel IGMP state (/proc/net/igmp):\n{}",
-            String::from_utf8_lossy(&igmp_output.stdout)
-        );
-
-        // Wait for IGMP report to be processed
-        // The report is sent immediately on join, and again in response to queries
-        println!("Waiting for IGMP report processing...");
-
-        // Wait for IGMP group to appear
-        let igmp_result = topology
-            .wait_for_igmp_group("router", group, Duration::from_secs(10))
-            .await;
-
-        match &igmp_result {
-            Ok(g) => println!("✓ IGMP group detected: {:?}", g),
-            Err(e) => {
-                println!("✗ IGMP group not detected: {}", e);
-                topology.print_log_filtered("router", "IGMP", 20);
-                topology.print_log_filtered("router", "igmp", 20);
-            }
-        }
-
-        // Check MRIB entries
-        let mroute = client.get_mroute().await?;
-        println!("Mroute entries after join: {:?}", mroute);
-
-        // Check forwarding rules
-        let rules = client.list_rules().await?;
-        println!("Forwarding rules: {:?}", rules);
-
-        // Print relevant logs for debugging
-        println!("\n--- Router logs ---");
-        topology.print_log_filtered("router", "IGMP", 15);
-        topology.print_log_filtered("router", "packet", 10);
-        topology.print_log_filtered("router", "membership", 10);
-        topology.print_log_filtered("router", "group", 10);
-
-        // Print all logs for debugging
-        println!("\n--- Full router log ---");
-        topology.print_log_tail("router", 50);
-
-        // Verify IGMP group was detected
-        igmp_result.context("IGMP group should be detected by querier")?;
-
-        // Verify the group is in IGMP state
-        let final_groups = client.get_igmp_groups().await?;
-        assert!(
-            final_groups.iter().any(|g| g.group == group),
-            "Group {} should be in IGMP groups: {:?}",
-            group,
-            final_groups
-        );
-        println!("✓ IGMP group {} confirmed in state", group);
-
-        println!("\n=== Test 2.5 PASSED ===\n");
-        Ok(())
-    }
-
-    /// Test 2.6: End-to-End Data Plane Forwarding with Protocol-Learned Routes
-    ///
-    /// Verifies that multicast packets are actually forwarded when routes
-    /// are learned via IGMP/PIM (not just static rules).
-    ///
-    /// Test flow:
-    /// 1. IGMP host joins multicast group
-    /// 2. MCR creates (*,G) route via IGMP+PIM
-    /// 3. Send multicast packets to the group
-    /// 4. Verify packets are matched and forwarded
-    #[tokio::test]
-    async fn test_protocol_learned_forwarding() -> Result<()> {
-        require_root!();
-        println!("\n=== Test 2.6: Protocol-Learned Route Forwarding ===\n");
-
-        // Topology:
-        //   Source (10.0.1.1) --[veth_src]-- MCR --[veth_h]-- Host/Receiver (10.0.0.2)
-        //                        veth_r (10.0.0.1)
-        //
-        // MCR config:
-        // - IGMP querier on veth_h (downstream)
-        // - PIM on veth_r (upstream) with static RP = 10.0.0.1
-        //
-        // Data flow:
-        // 1. Host joins 239.1.1.1 via IGMP
-        // 2. MCR creates (*,239.1.1.1) route: upstream=veth_r, downstream=veth_h
-        // 3. Source sends to 239.1.1.1 on veth_src
-        // 4. Packets arrive on veth_r, get forwarded to veth_h
-
-        let config_router = r#"{
-            rules: [],
-            igmp: {
-                querier_interfaces: ["veth_r", "veth_h"],
-                query_interval: 5,
-                query_response_interval: 2
-            },
-            pim: {
-                enabled: true,
-                interfaces: [
-                    { name: "veth_r" }
-                ],
-                static_rp: [
-                    { rp: "10.0.0.1", group: "239.0.0.0/8" }
-                ]
-            }
-        }"#;
-
-        let topology = TopologyBuilder::new()
-            .add_link("veth_r", "10.0.0.1/24", "veth_h", "10.0.0.2/24")
-            .add_node("router", "veth_r", config_router)
-            .build()
-            .await?;
-
-        println!("Topology: Source → veth_r (10.0.0.1) [MCR] veth_h (10.0.0.2) ← Receiver");
-
-        // Force IGMP V2 on veth_h for reliable reports
-        let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.veth_h.force_igmp_version=2"])
-            .output()
-            .await;
-        let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", "net.ipv4.conf.all.mc_forwarding=1"])
-            .output()
-            .await;
-
-        // Wait for IGMP querier to start
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let client = topology.client("router").unwrap();
-
-        // Step 1: Host joins multicast group
-        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
-        let host_addr: Ipv4Addr = "10.0.0.2".parse().unwrap();
-
-        println!("\nStep 1: Host joining multicast group {}...", group);
-        let _membership_socket =
-            join_multicast_group(group, host_addr).context("Failed to join multicast group")?;
-        println!("✓ Multicast group joined");
-
-        // Step 2: Wait for IGMP group and (*,G) route
-        println!("\nStep 2: Waiting for IGMP group detection and route creation...");
-        let igmp_result = topology
-            .wait_for_igmp_group("router", group, Duration::from_secs(10))
-            .await;
-
-        igmp_result.context("IGMP group should be detected")?;
-        println!("✓ IGMP group {} detected", group);
-
-        // Wait for route creation and worker spawning
-        // (route creation triggers rule compilation which triggers worker spawning)
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        // Check that (*,G) route was created
-        let mroute = client.get_mroute().await?;
-        println!("Mroute entries: {:?}", mroute);
-
-        let has_route = mroute.iter().any(|r| {
-            r.group == group
-                && r.entry_type == multicast_relay::MrouteEntryType::StarG
-                && r.input_interface == "veth_r"
-        });
-        assert!(
-            has_route,
-            "Should have (*,{}) route with input=veth_r: {:?}",
-            group, mroute
-        );
-        println!("✓ (*,{}) route created with upstream=veth_r", group);
-
-        // Step 3: Send multicast packets
-        println!(
-            "\nStep 3: Sending 100 multicast packets to {}:5001...",
-            group
-        );
-
-        // Give workers more time to spawn, initialize, and receive rules
-        // Workers need time to: spawn process, initialize io_uring, receive rules
-        tokio::time::sleep(Duration::from_millis(2000)).await;
-
-        // Send packets from the router's veth_r interface
-        // In the namespace, we send from veth_h side which goes to veth_r
-        crate::common::traffic::send_packets_with_options(
-            "10.0.0.2", // source IP (host side, packets go through veth pair to veth_r)
-            "239.1.1.1",
-            5001,
-            100,  // count
-            1400, // size
-            1000, // rate
-        )?;
-        println!("✓ Packets sent");
-
-        // Step 4: Verify forwarding via stats
-        println!("\nStep 4: Checking forwarding stats...");
-
-        // Wait for packets to be processed
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-
-        let stats = client.get_stats().await?;
-        println!("Stats: {:?}", stats);
-
-        // Print logs for debugging
-        println!("\n--- Router logs (forwarding) ---");
-        topology.print_log_filtered("router", "rule", 10);
-        topology.print_log_filtered("router", "forward", 10);
-        topology.print_log_filtered("router", "match", 10);
-        topology.print_log_filtered("router", "Worker", 20);
-
-        // Check if packets were forwarded
-        // FlowStats has: packets_relayed, bytes_relayed, packets_per_second, bits_per_second
-        let total_relayed: u64 = stats.iter().map(|s| s.packets_relayed).sum();
-        let total_bytes: u64 = stats.iter().map(|s| s.bytes_relayed).sum();
-
-        println!("\nForwarding results:");
-        println!("  Total packets relayed: {}", total_relayed);
-        println!("  Total bytes relayed: {}", total_bytes);
-        println!("  Flow stats: {:?}", stats);
-
-        // Check if packets were forwarded
-        if total_relayed > 0 {
-            println!("✓ Packets forwarded through data plane!");
-        } else {
-            println!("⚠ No packets forwarded");
-            println!("  This may be expected if workers weren't spawned or rules not synced");
-            topology.print_log_tail("router", 50);
-        }
-
-        // For now, consider the test passed if the route was created correctly
-        // Full data plane forwarding requires proper worker spawning
-        println!("\n=== Test 2.6 PASSED (route creation verified) ===\n");
-        Ok(())
-    }
-
     /// Test 5.2: MSDP with Keepalives
     ///
-    /// Tests that MSDP sessions stay up with keepalive exchange.
+    /// Keepalives hold the session between two `mcrd` open for longer than the
+    /// hold time. Without them, each side ends the session when its hold time
+    /// ends (RFC 3618, section 5.4).
     #[tokio::test]
     async fn test_msdp_keepalives() -> Result<()> {
         require_root!();
@@ -1479,8 +1055,8 @@ mod phase2 {
             msdp: {
                 enabled: true,
                 local_address: "10.0.0.1",
-                keepalive_interval: 5,
-                hold_time: 20,
+                keepalive_interval: 1,
+                hold_time: 5,
                 peers: [{ address: "10.0.0.2" }]
             }
         }"#;
@@ -1490,8 +1066,8 @@ mod phase2 {
             msdp: {
                 enabled: true,
                 local_address: "10.0.0.2",
-                keepalive_interval: 5,
-                hold_time: 20,
+                keepalive_interval: 1,
+                hold_time: 5,
                 peers: [{ address: "10.0.0.1" }]
             }
         }"#;
@@ -1503,7 +1079,7 @@ mod phase2 {
             .build()
             .await?;
 
-        println!("Topology: RP1 <-> RP2 (keepalive=5s, hold=20s)");
+        println!("Topology: RP1 <-> RP2 (keepalive=1s, hold=5s)");
 
         // Wait for session establishment
         topology
@@ -1511,22 +1087,21 @@ mod phase2 {
             .await?;
         println!("✓ Session established");
 
-        // Wait for some keepalives to be exchanged
-        println!("Waiting for keepalives (15 seconds)...");
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        // More than two hold times
+        const WATCH: Duration = Duration::from_secs(12);
+        println!("Waiting for keepalives ({WATCH:?})...");
+        tokio::time::sleep(WATCH).await;
 
-        // Session should still be established (state remains Established per RFC 3618)
-        let client_rp1 = topology.client("rp1").unwrap();
-        let peers = client_rp1.get_msdp_peers().await?;
-        let state = peers.iter().map(|p| &p.state).next();
-        assert!(
-            peers
-                .iter()
-                .any(|p| p.state.to_lowercase().contains("established")),
-            "Session should remain established after keepalives, got state: {:?}",
-            state
-        );
-        println!("✓ Session still established after 15 seconds");
+        // The uptime tells that it is the same session, not a new one.
+        for (node, peer) in [("rp1", "10.0.0.2"), ("rp2", "10.0.0.1")] {
+            let client = topology.client(node).unwrap();
+            let peer = assert_msdp_peer_state(&client, peer.parse()?, "established").await?;
+            assert!(
+                peer.uptime_secs >= Some(WATCH.as_secs() - 1),
+                "{node}: the session ended and came back in {WATCH:?}: {peer:?}"
+            );
+        }
+        println!("✓ Same session after {WATCH:?}");
 
         // Check for keepalive activity in logs
         topology.print_log_filtered("rp1", "keepalive", 10);

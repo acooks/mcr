@@ -761,33 +761,6 @@ wait_for_pim_neighbor() {
     done
 }
 
-# Wait for PIM neighbor to expire/disappear
-# Usage: wait_for_pim_neighbor_expiry <socket> <neighbor_ip> [timeout]
-# Example: wait_for_pim_neighbor_expiry /tmp/mcr1.sock 10.1.0.2 120
-wait_for_pim_neighbor_expiry() {
-    local socket="$1"
-    local neighbor_ip="$2"
-    local timeout="${3:-120}"
-    local start
-    start=$(date +%s)
-
-    log_info "Waiting for PIM neighbor $neighbor_ip to expire..."
-
-    while true; do
-        if ! grep -q "$neighbor_ip" < <("$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null); then
-            log_info "PIM neighbor $neighbor_ip expired"
-            return 0
-        fi
-
-        if [ "$(($(date +%s) - start))" -gt "$timeout" ]; then
-            log_error "Timeout waiting for PIM neighbor $neighbor_ip to expire"
-            return 1
-        fi
-
-        sleep 1
-    done
-}
-
 # Print the state of an MSDP peer: disabled, connecting or established.
 # Prints nothing if there is no such peer or no reply.
 # Usage: msdp_peer_state <socket> <peer_ip>
@@ -939,40 +912,6 @@ wait_for_mroute() {
 
         sleep 0.5
     done
-}
-
-# Get PIM DR for an interface
-# Usage: get_pim_dr <socket> <interface>
-# Returns: The DR IP address, or empty string if not found
-get_pim_dr() {
-    local socket="$1"
-    local interface="$2"
-
-    # Parse pim neighbors output for DR information
-    "$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null | \
-        grep -A5 "$interface" | grep -oP 'DR:\s*\K[0-9.]+' || echo ""
-}
-
-# Verify PIM DR election result
-# Usage: verify_pim_dr <socket> <interface> <expected_dr_ip>
-verify_pim_dr() {
-    local socket="$1"
-    local interface="$2"
-    local expected_dr="$3"
-
-    local neighbors_output
-    neighbors_output=$("$CONTROL_CLIENT_BINARY" --socket-path "$socket" pim neighbors 2>/dev/null || echo "")
-
-    # Check if the expected DR is marked as DR in the output
-    if grep -q "DR.*$expected_dr\|$expected_dr.*DR\|is_dr.*true" <<< "$neighbors_output"; then
-        log_info "✅ DR election correct: $expected_dr is DR"
-        return 0
-    else
-        log_error "❌ DR election mismatch: expected $expected_dr to be DR"
-        log_info "Neighbors output:"
-        echo "$neighbors_output" >&2
-        return 1
-    fi
 }
 
 # Start MCR with a config file (for protocol tests)

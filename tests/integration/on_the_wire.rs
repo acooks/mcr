@@ -10,11 +10,12 @@ use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::common::packet::{
-    inject_multicast, internet_checksum, ipv4_datagram, ipv4_dst, ipv4_payload, udp_datagram,
-    Capture,
+    igmpv3_report, inject_multicast, internet_checksum, ipv4_datagram, ipv4_dst, ipv4_payload,
+    udp_datagram, Capture, CHANGE_TO_EXCLUDE_MODE,
 };
 use crate::common::{ControlClient, McrInstance, NetworkNamespace, VethPair};
 use multicast_relay::{EgressMode, ForwardingRule, OutputDestination, RuleSource, TtlPolicy};
@@ -98,6 +99,23 @@ fn wait_until_relayed(wire: &Capture, group: Ipv4Addr, copy: Ipv4Addr) -> Result
         }
     }
     anyhow::bail!("nothing sent to {group} arrived at {copy} within 5 s")
+}
+
+/// Send `packets` numbered packets to `group`, and return the numbers of the
+/// copies on the wire, in the order of arrival.
+fn relay_numbered(wire: &Capture, group: Ipv4Addr, packets: u8) -> Result<Vec<u8>> {
+    let number = |ip: &[u8]| -> Option<u8> {
+        let payload = udp_payload(ip).strip_prefix(b"packet".as_slice())?;
+        (ipv4_dst(ip) == group).then(|| payload.first().copied())?
+    };
+    let mut seen = Vec::new();
+    for n in 0..packets {
+        send(group, &[b"packet".as_slice(), &[n]].concat())?;
+        seen.extend(wire.collect_until(Duration::from_secs(1), |ip| number(ip) == Some(n)));
+    }
+    // Copies that should not be there
+    seen.extend(wire.collect(Duration::from_millis(300)));
+    Ok(seen.iter().filter_map(|ip| number(ip)).collect())
 }
 
 /// Given two rules on one interface, when one is removed, packets for it
@@ -337,8 +355,21 @@ async fn each_of_50_outputs_gets_each_packet_one_time() -> Result<()> {
     Ok(())
 }
 
+/// Connect to the MSDP port of `mcrd` at 10.0.0.2. The peer with the higher
+/// address listens, so the test connects.
+fn connect_as_msdp_peer() -> Result<std::net::TcpStream> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+    socket.bind(&SocketAddrV4::new(SENDER, 0).into())?;
+    socket
+        .connect(&SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 639).into())
+        .context("connect to the MSDP port of mcrd")?;
+    let peer: std::net::TcpStream = socket.into();
+    peer.set_read_timeout(Some(Duration::from_millis(100)))?;
+    Ok(peer)
+}
+
 /// An MSDP peer that is connected and gets no other message gets a
-/// Keepalive in each keepalive interval (RFC 3618, section 5.4). The peer
+/// Keepalive in each keepalive interval (RFC 3618, section 5.5). The peer
 /// here is the test, not a second `mcrd`.
 #[tokio::test]
 async fn an_msdp_peer_gets_keepalives() -> Result<()> {
@@ -361,14 +392,7 @@ async fn an_msdp_peer_gets_keepalives() -> Result<()> {
         .start_async()
         .await?;
 
-    // The peer with the higher address listens, so the test connects.
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
-    socket.bind(&SocketAddrV4::new(SENDER, 0).into())?;
-    socket
-        .connect(&SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 639).into())
-        .context("connect to the MSDP port of mcrd")?;
-    let mut peer: std::net::TcpStream = socket.into();
-    peer.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let mut peer = connect_as_msdp_peer()?;
     peer.write_all(&KEEPALIVE)?;
 
     let (mut got, mut buf) = (Vec::new(), [0; 64]);
@@ -385,6 +409,70 @@ async fn an_msdp_peer_gets_keepalives() -> Result<()> {
         got,
         KEEPALIVE.repeat(3),
         "what the peer got in 10 s, with a keepalive interval of 1 s"
+    );
+    Ok(())
+}
+
+/// Keepalives hold an MSDP session open, and a peer that goes silent loses
+/// its session when the hold time ends, and not before: each message starts
+/// the hold timer again (RFC 3618, section 5.4). The peer here is the test.
+/// It keeps its TCP connection open, so only the hold timer can end the
+/// session.
+#[tokio::test]
+async fn an_msdp_peer_that_goes_silent_is_dropped() -> Result<()> {
+    require_root!();
+    const KEEPALIVE: [u8; 3] = [4, 0, 3];
+    const HOLD: Duration = Duration::from_secs(3);
+    let _links = two_links().await?;
+    let config = r#"{
+        rules: [],
+        msdp: {
+            enabled: true,
+            local_address: "10.0.0.2",
+            keepalive_interval: 1,
+            hold_time: 3,
+            peers: [{ address: "10.0.0.1" }]
+        }
+    }"#;
+    let _mcr = McrInstance::builder()
+        .interface("veth0p")
+        .config_content(config)
+        .start_async()
+        .await?;
+
+    let mut peer = connect_as_msdp_peer()?;
+    let started = Instant::now();
+    let mut last_sent = started;
+    peer.write_all(&KEEPALIVE)?;
+
+    // For three hold times the test sends keepalives. Then it is silent.
+    let mut buf = [0; 64];
+    let closed = loop {
+        if started.elapsed() > 6 * HOLD {
+            break None;
+        }
+        if started.elapsed() < 3 * HOLD && last_sent.elapsed() >= Duration::from_secs(1) {
+            peer.write_all(&KEEPALIVE)
+                .context("mcrd closed the session while it got keepalives")?;
+            last_sent = Instant::now();
+        }
+        match peer.read(&mut buf) {
+            Ok(0) => break Some(last_sent.elapsed()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => break Some(last_sent.elapsed()),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    assert!(
+        started.elapsed() >= 3 * HOLD,
+        "mcrd closed the session after {:?}, while it got keepalives",
+        started.elapsed()
+    );
+    let closed = closed.context("mcrd did not close the session of a silent peer")?;
+    assert!(
+        (HOLD - Duration::from_millis(500)..HOLD + Duration::from_secs(2)).contains(&closed),
+        "mcrd closed the session {closed:?} after the last keepalive, with a hold time of {HOLD:?}"
     );
     Ok(())
 }
@@ -431,5 +519,106 @@ async fn a_silent_pim_neighbour_expires() -> Result<()> {
         (holdtime - 0.5..holdtime + 2.0).contains(&last),
         "the neighbour was there until {last:.1} s after its Hello, with a Holdtime of {holdtime} s"
     );
+    Ok(())
+}
+
+/// A host that joins a group on an interface with no IGMP configuration gets
+/// each packet of the group, one time, in order. There is no rule in the
+/// configuration. Before the IGMP report, the host gets nothing. MCR is the
+/// RP, so it also makes a route from the packets of the sender. In
+/// `a_host_gets_its_group_from_another_rp`, only the report makes a route.
+#[tokio::test]
+async fn a_host_gets_its_group_on_an_interface_without_igmp_configuration() -> Result<()> {
+    require_root!();
+    const PACKETS: u8 = 100;
+    let _links = two_links().await?;
+    // mcrd is the RP, so it needs no other router.
+    let config = r#"{
+        rules: [],
+        pim: {
+            enabled: true,
+            router_id: "10.0.1.2",
+            rp_address: "10.0.1.2",
+            interfaces: [{ name: "veth0p" }, { name: "out0p" }],
+            static_rp: [{ rp: "10.0.1.2", group: "239.0.0.0/8" }]
+        }
+    }"#;
+    let _mcr = McrInstance::builder()
+        .interface("veth0p")
+        .config_content(config)
+        .start_async()
+        .await?;
+    let group = Ipv4Addr::new(239, 1, 1, 1);
+    let wire = Capture::open("out0")?;
+
+    send(group, b"early")?;
+    let early = wire.collect(Duration::from_millis(500));
+    assert!(
+        !early.iter().any(|ip| ipv4_dst(ip) == group),
+        "a packet of {group} arrived before a host joined"
+    );
+
+    // Not an address of this machine: the kernel drops packets from its own.
+    let host = Ipv4Addr::new(10, 0, 1, 9);
+    let join = igmpv3_report(host, &[(CHANGE_TO_EXCLUDE_MODE, group, &[])]);
+    inject_multicast("out0", &join)?;
+    wait_until_relayed(&wire, group, group)?;
+
+    let got = relay_numbered(&wire, group, PACKETS)?;
+    assert_eq!(got, (0..PACKETS).collect::<Vec<_>>(), "what the host got");
+    Ok(())
+}
+
+/// The RP is another router, towards the sender. A host that joins gets each
+/// packet of the group, one time, in order. Before the IGMP report, it gets
+/// nothing. Only the report can make the route here: MCR makes a route from
+/// the packets of a sender only when it is the RP.
+#[tokio::test]
+async fn a_host_gets_its_group_from_another_rp() -> Result<()> {
+    require_root!();
+    const PACKETS: u8 = 100;
+    let _links = two_links().await?;
+    let route = Command::new("ip")
+        .args(["route", "add", "10.9.9.9/32", "dev", "veth0p"])
+        .status()?;
+    anyhow::ensure!(route.success(), "ip route: {route}");
+    let config = r#"{
+        rules: [],
+        pim: {
+            enabled: true,
+            interfaces: [{ name: "veth0p" }],
+            static_rp: [{ rp: "10.9.9.9", group: "239.0.0.0/8" }]
+        },
+        igmp: { querier_interfaces: ["out0p"] }
+    }"#;
+    let mcr = McrInstance::builder()
+        .interface("veth0p")
+        .config_content(config)
+        .start_async()
+        .await?;
+    let group = Ipv4Addr::new(239, 1, 1, 1);
+    let wire = Capture::open("out0")?;
+
+    send(group, b"early")?;
+    let early = wire.collect(Duration::from_millis(500));
+    assert!(
+        !early.iter().any(|ip| ipv4_dst(ip) == group),
+        "a packet of {group} arrived before a host joined"
+    );
+
+    // Not an address of this machine: the kernel drops packets from its own.
+    let host = Ipv4Addr::new(10, 0, 1, 9);
+    let join = igmpv3_report(host, &[(CHANGE_TO_EXCLUDE_MODE, group, &[])]);
+    inject_multicast("out0", &join)?;
+    wait_until_relayed(&wire, group, group)?;
+
+    let got = relay_numbered(&wire, group, PACKETS)?;
+    assert_eq!(got, (0..PACKETS).collect::<Vec<_>>(), "what the host got");
+
+    let routes = ControlClient::new(mcr.control_socket())
+        .get_mroute()
+        .await?;
+    assert_eq!(routes.len(), 1, "more than the (*,G) route: {routes:?}");
+    assert_eq!(routes[0].source, None, "{routes:?}");
     Ok(())
 }
