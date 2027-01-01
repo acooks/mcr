@@ -101,7 +101,9 @@ The instance writes the standard output and standard error of `mcrd` to `/tmp/te
 `log_path()` returns that path.
 The test process removes its log files when it exits, if all its tests passed.
 If a test failed, it keeps all of them.
-When the instance goes out of scope, it kills `mcrd` and removes the control socket.
+When the instance goes out of scope, it stops `mcrd` and removes the control socket.
+It sends `SIGTERM`, and `SIGKILL` if `mcrd` does not exit within 5 seconds.
+`mcrd` writes its coverage data only when it exits by itself. After `SIGKILL`, `just coverage` does not show the lines that this `mcrd` ran.
 
 `shutdown_and_get_stats()` does these steps:
 
