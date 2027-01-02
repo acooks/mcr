@@ -231,7 +231,7 @@ flowchart LR
     MR -- "AddRule, RemoveRule" --> W
 ```
 
-A PIM route makes a rule only when it has an upstream interface and one or more outputs. The upstream interface is the input of the rule. The outputs are the downstream interfaces of the route and the interfaces with IGMP members of the group. IGMP membership without a PIM route makes no rule. An (S,G) route from an MSDP SA has no upstream interface, so it makes no rule.
+A PIM route makes a rule only when it has an upstream interface and one or more outputs. The upstream interface is the input of the rule. The outputs are the downstream interfaces of the route and the interfaces with IGMP members of the group. A worker uses one rule for a packet, so an (S,G) rule also gets the outputs of the (\*,G) rule for the same input. An (S,G) rule without an output of its own is left out. IGMP membership without a PIM route makes no rule. An (S,G) route from an MSDP SA has no upstream interface, so it makes no rule.
 
 Static rules and protocol-learned rules stay separate rules. `full_rule_set` (`src/supervisor/mod.rs`) copies `master_rules` into the MRIB and compiles the MRIB. The result has each static rule with the IGMP interfaces and the (\*,G) downstream interfaces of its group added to its outputs (not for Encap and Decap rules), and the protocol-learned rules. Each `SyncRules` that replaces the rules of a worker uses this set: the sync after a protocol event, the periodic sync, the sync after `config load`, and the sync to a worker that starts or restarts. The only exception is the first sync at startup, which runs before the protocol subsystem exists. `AddRule` for a new static rule also carries the added outputs.
 
