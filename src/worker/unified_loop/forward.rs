@@ -29,7 +29,7 @@ fn format_mac(mac: &[u8; 6]) -> String {
 /// Why a Forward copy is not sent.
 #[derive(Debug, PartialEq)]
 enum ForwardDrop {
-    /// The TTL policy decrements a TTL of 1 or 0.
+    /// The TTL policy decrements a TTL of 1 or 0, or the last TTL of a copy.
     TtlExpired,
     /// The IHL is below 20 or reaches past the packet.
     BadHeader,
@@ -58,7 +58,10 @@ fn forward_header(
     match ttl_policy {
         crate::TtlPolicy::Preserve => {}
         crate::TtlPolicy::Decrement => {
-            if header[8] <= 1 {
+            // Below `COPY_TTLS`, a copy would look like a packet of a sender,
+            // and its next relay would start the count again.
+            let is_copy = crate::COPY_TTLS.contains(&header[8]);
+            if header[8] <= 1 || (is_copy && header[8] <= crate::LAST_COPY_TTL) {
                 return Err(ForwardDrop::TtlExpired);
             }
             header[8] -= 1;
@@ -733,13 +736,32 @@ mod tests {
             shim: None,
             dest_addr: dest.parse().unwrap(),
             iface,
-            multicast_ttl: 4,
+            ttl: 4,
             source_ip: None,
             protocol: 0,
             egress: crate::EgressMode::Forward,
             ttl_policy: crate::TtlPolicy::Preserve,
             dst_mac: None,
             tos: 0,
+        }
+    }
+
+    /// A Forward relay counts as one in the TTL of a copy, and the last copy
+    /// does not leave the range. The other policies do not look at the TTL.
+    #[test]
+    fn a_forward_relay_stops_the_last_copy() {
+        use crate::TtlPolicy::{Decrement, Preserve};
+        let ttl_of_copy = |ttl: u8, policy| {
+            let ip = make_ip_payload(ttl, [10, 0, 0, 1], [239, 1, 1, 1]);
+            let header = forward_header(&[1; 6], &[2; 6], &ip, policy);
+            header.map(|(header, _)| header[ETHERNET_HEADER_LEN + 8])
+        };
+        for (ttl, want) in [(209, 208), (208, 207), (201, 200), (192, 191)] {
+            assert_eq!(ttl_of_copy(ttl, Decrement), Ok(want));
+        }
+        for ttl in [*crate::COPY_TTLS.start(), crate::LAST_COPY_TTL] {
+            assert_eq!(ttl_of_copy(ttl, Decrement), Err(ForwardDrop::TtlExpired));
+            assert_eq!(ttl_of_copy(ttl, Preserve), Ok(ttl));
         }
     }
 

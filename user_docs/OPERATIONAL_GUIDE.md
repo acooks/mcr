@@ -134,7 +134,7 @@ decap rules. `mcrctl` has no command for these rules.
 | --- | --- |
 | `bytes_received` | Bytes of the frames in `packets_received`, without oversize frames. |
 | `bytes_sent` | Bytes sent. Republish counts payload bytes. Forward counts frame bytes. |
-| `ttl_expired_dropped` | Forward copies dropped because the TTL decreased to 0. |
+| `ttl_expired_dropped` | Forward copies dropped because the TTL decreased to 0, and [copies of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy) that came back or went through too many relays. |
 | `stats_pipe_errors` | Reports that the worker could not deliver to the supervisor. |
 | `rules_rejected` | Rules refused because the worker holds its maximum of 10000 rules. |
 | `flow_counters_evicted` | Flow counters removed because the worker holds its maximum of 100000. |

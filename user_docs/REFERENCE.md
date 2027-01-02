@@ -81,7 +81,7 @@ Set these variables in the environment of the supervisor. The workers get the sa
 | :------- | :------ | :---------- |
 | `MCR_STATS_INTERVAL_MS` | `10000` | The time in milliseconds between the statistics reports of a worker. Use a small value, for example `100`, in tests. |
 | `MCR_PERIODIC_SYNC_SECS` | `300` | The time in seconds between the full rule synchronizations that the supervisor sends to all workers. |
-| `MCR_MULTICAST_TTL` | `1` | The TTL of Republish copies to a group. The config field `multicast_ttl` replaces this value. |
+| `MCR_MULTICAST_TTL` | `1` | The TTL of Republish copies to a group. The config field `multicast_ttl` replaces this value. A value from 193 to 208 has no effect. |
 
 The supervisor sets `MCR_STATS_PIPE_FD` for each worker. Do not set it.
 
@@ -279,7 +279,7 @@ A flow has a row only after one of its packets matches a rule with outputs. Thus
 | `packets_filtered` | Frames that are not IPv4 UDP or ESP packets. |
 | `fragments_dropped` | IPv4 fragments that the worker dropped: no rule names their addresses, or the packet stayed incomplete. |
 | `rules_default_dropped` | Packets that matched a rule without outputs. |
-| `ttl_expired_dropped` | Forward copies that the `decrement` TTL policy dropped. |
+| `ttl_expired_dropped` | Forward copies that the `decrement` TTL policy dropped, and [copies of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy) that came back or went through too many relays. |
 | `capture_dropped` | Frames that the kernel dropped because the queue of the capture socket was full. |
 | `oversize_dropped` | Frames longer than the receive buffer. |
 | `egress_full_dropped` | Copies dropped because the send buffer was full or, in Forward mode, the qdisc dropped the frame. |
@@ -442,11 +442,11 @@ All top-level fields are optional. If the file has a field name that MCR does no
 | `rules[].outputs[].group` | Required | The destination address of the copy. Forward mode does not use it. |
 | `rules[].outputs[].port` | Required | The destination UDP port of the copy. It cannot be 0. Forward mode and ESP rules do not use it. |
 | `rules[].outputs[].interface` | Required | The interface that sends the copy. |
-| `rules[].outputs[].ttl` | `multicast_ttl` | The TTL of a Republish copy to a group. |
+| `rules[].outputs[].ttl` | `multicast_ttl` | The TTL of a Republish copy to a group. MCR refuses 193 to 208, which are for [the copies of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy). |
 | `rules[].egress` | `"republish"` | The egress mode: `"republish"` or `"forward"`. See [Egress modes](#egress-modes). |
 | `rules[].ttl_policy` | `"decrement"` | The TTL policy of Forward mode: `"decrement"`, `"preserve"` or `{ reset: N }`. |
 | `pinning` | Empty | A map from an interface name to a list of CPU cores. The list cannot be empty. See [Workers](#workers). |
-| `multicast_ttl` | `1` | The TTL of Republish copies to a group. The supervisor reads it only at startup. |
+| `multicast_ttl` | `1` | The TTL of Republish copies to a group, except [the copies of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy). MCR refuses 193 to 208. The supervisor reads it only at startup. |
 | `join_groups` | `true` | Join the input group of each rule on its input interface. See [Input groups](#input-groups). The supervisor reads it only at startup. |
 | `pim`, `igmp`, `msdp`, `control_plane` | None | See [Protocol configuration](#protocol-configuration). |
 
@@ -528,14 +528,14 @@ A rule has one egress mode. The mode applies to all outputs of the rule.
 | Egress socket | A UDP socket, or a raw IP socket for ESP | An `AF_PACKET` socket on the output interface |
 | Source address | An address of the output interface | The source address of the packet |
 | Destination | The `group` and `port` of the output | The destination address and port of the packet |
-| TTL | The `ttl` of the output, or `multicast_ttl` | The TTL of the packet, changed by `ttl_policy` |
+| TTL | The `ttl` of the output, or `multicast_ttl`. [The copies of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy) have a different TTL. | The TTL of the packet, changed by `ttl_policy` |
 | Output interfaces | All interfaces that have an IPv4 address | Ethernet interfaces |
 
 ### Republish
 
 The kernel makes the IP header and finds the next hop. Thus Republish works on tunnel interfaces and with unicast destinations. The copy keeps the TOS byte of the packet.
 
-The `ttl` and `multicast_ttl` values apply only to a copy that goes to a group. If the output interface has no IPv4 address, the worker drops the copy and counts it in `send_errors`.
+The `ttl` and `multicast_ttl` values apply only to a copy that goes to a group. A packet that arrives with a TTL from 193 to 208 is [a copy of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy), also for a static rule on a host without PIM. If the output interface has no IPv4 address, the worker drops the copy and counts it in `send_errors`.
 
 ### Forward
 
@@ -561,9 +561,9 @@ The TTL policy applies only to Forward mode.
 
 | Policy | `mcrctl` | Configuration file | Behavior |
 | :----- | :------- | :----------------- | :------- |
-| Decrement (default) | `decrement` | `"decrement"` | The worker decreases the TTL by 1. It drops a packet with a TTL of 0 or 1 and counts it in `ttl_expired_dropped`. This policy stops loops. |
+| Decrement (default) | `decrement` | `"decrement"` | The worker decreases the TTL by 1. It drops a packet with a TTL of 0 or 1, or of 193 to 200 ([a copy of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy)), and counts it in `ttl_expired_dropped`. This policy stops loops of Forward rules. |
 | Preserve | `preserve` | `"preserve"` | The worker does not change the TTL. |
-| Reset | `reset:<N>` | `{ reset: N }` | The worker sets the TTL to N. |
+| Reset | `reset:<N>` | `{ reset: N }` | The worker sets the TTL to N. MCR refuses 193 to 208. |
 
 ## Control socket
 

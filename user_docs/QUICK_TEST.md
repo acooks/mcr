@@ -68,7 +68,7 @@ For each instance, the script prints the two final lines that the worker logs wh
 | `no_match` | Valid packets that matched no rule |
 | `oversize` | Frames longer than 1972 bytes. The worker drops them. |
 | `default_dropped` | Packets that matched a rule with no outputs |
-| `ttl_dropped` | Packets dropped in Forward mode because the TTL reached 0 |
+| `ttl_dropped` | Copies that were not sent because of their TTL: in Forward mode at 0, and [copies of PIM](./PROTOCOL_CAPABILITIES.md#the-ttl-of-a-copy) |
 | `submitted`, `ch_recv` | Always equal to `sent` |
 | `errors` | Sends that failed for a reason other than a full egress socket |
 | `bytes` | Bytes sent |

@@ -144,10 +144,12 @@ Each rule has an egress mode in its `egress` field.
 | Egress socket | `SOCK_DGRAM` for UDP, a raw protocol 50 socket for ESP | `AF_PACKET`, bound to the output interface |
 | What the worker sends | The UDP payload, or the ESP packet from its ESP header | The original IP packet in a new Ethernet frame |
 | IP header | New, from the kernel. The source is the `source_ip` of the output or an address of the output interface. | The original header. The source address does not change. |
-| TTL | For a multicast destination, the `ttl` of the output or `multicast_ttl` (default 1) | Set by `ttl_policy` |
+| TTL | For a multicast destination, the `ttl` of the output or `multicast_ttl` (default 1). A copy for PIM counts its relays. | Set by `ttl_policy` |
 | Kernel routing and fragmentation | Yes | No |
 
 **Republish:** The worker connects each egress socket to its destination. It binds the socket to the output interface with `SO_BINDTODEVICE`. The kernel does routing, neighbour resolution and IP fragmentation. Thus Republish works on each interface type that the kernel can send IP on. The copy keeps the TOS byte of the packet. An output with port 0 keeps the destination port of the packet.
+
+A Republish copy has nothing of the original IP header, so nothing stops a copy that comes back. For this reason, the TTL of a copy for PIM marks it and counts its relays. The supervisor sets the TTL of the output (`copy_ttl` in `src/mroute.rs`). The worker finds a copy by its TTL and sends the next lower one (`next_copy_ttl` in `src/worker/unified_loop.rs`). It sends nothing if the count is at its end, if it sent the copy itself, or if the output has TTL 208. The supervisor uses 208 on the RP, and 207 on other routers. Forward has the same limit (`forward_header`). See [ADR 006](./decisions/006_copies_that_come_back.md).
 
 **Forward:** The worker builds the Ethernet header and sends the frame on the output interface. The send does not go through kernel routing, fragmentation or XFRM. The destination MAC address comes from the group address (RFC 1112). For a unicast destination, the output must give a `dst_mac`. Without one, the worker does not send the copy, logs a warning and counts it in `send_errors`.
 

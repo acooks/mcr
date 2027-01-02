@@ -42,6 +42,7 @@ A protocol-learned rule has these properties:
 | Outputs | The downstream interfaces of the route and the interfaces with IGMP members of G. The rule of an (S,G) route also has the outputs of the (\*,G) rule for the same input interface. The input interface is not an output. |
 | Output group and port | The group and the port of the packet |
 | Egress mode | Republish. The source address of a copy is the address of the MCR interface. |
+| TTL | 200 to 208. See [The TTL of a Copy](#the-ttl-of-a-copy). |
 
 An (S,G) route makes no rule when the (\*,G) rule for the same input interface has all its outputs, because that rule relays each sender.
 
@@ -213,7 +214,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 | Receive Register at the RP | Partial. MCR makes (S,G) state and tells MSDP. It does not relay the packet in the Register and does not send Register-Stop. | §4.4.2 |
 | SPT switchover | No | §4.2.1 |
 | Assert | No. MCR ignores Assert messages. | §4.6 |
-| RPF check on data packets | No | §4.2 |
+| RPF check on data packets | No. See [The TTL of a Copy](#the-ttl-of-a-copy). | §4.2 |
 | SSM | No | §4.8 |
 | Checksum check on received messages | Yes. For a Register, MCR accepts a checksum over the first 8 bytes or over the whole message. | §4.9, §4.9.3 |
 
@@ -326,10 +327,55 @@ The RP makes (S,G) state for a source when all of these conditions are true:
 
 The (S,G) route gets the downstream interfaces that the (\*,G) route has at that time. It is removed after 210 s. The (\*,G) rules relay the group, before and after that.
 
+### The TTL of a Copy
+
+The source address of a copy is the address of its relay. By this address, a router cannot tell a copy from the packet of one more sender. This is important when a copy comes back, because two interfaces of a router are in one network, or because two routers connect the same networks. Without a mark, the copy then goes round without end.
+
+For this reason, the TTL of a copy marks it and counts its relays. The outputs of protocol-learned rules work as follows:
+
+| TTL of the packet that arrives | The RP of the group | A different PIM router |
+| --- | --- | --- |
+| 1 to 192, or 209 to 255: the packet of a sender | Sends the copies with TTL 208 | Sends the copies with TTL 207 |
+| 201 to 208: a copy | Does not relay it | Sends the next copies with a TTL that is one lower |
+| 193 to 200: a copy after the maximum number of relays | Does not relay it | Does not relay it |
+
+The RP relays no copy, because copies go away from the RP. A router that is not the RP also does not relay a copy that it sent itself.
+
+`ttl_expired_dropped` in `mcrctl worker-stats` counts each copy that MCR did not send for one of these reasons.
+
+The outputs that MCR adds to a static rule work in the same way, if PIM has a (\*,G) route for the group. Without such a route, they have the TTL `multicast_ttl`.
+
+The outputs that you configure mark nothing. What they do with a packet that is already a copy depends on the output:
+
+| Output of a static rule | The mark of a copy |
+| --- | --- |
+| Republish to a group, without `ttl` | Stays. The TTL is one lower. |
+| Republish to a group, with its own `ttl` | Is removed |
+| Republish to a unicast address | Is removed |
+| Forward with the policy `decrement` or `preserve` | Stays |
+| Forward with the policy `reset` | Is removed |
+
+The next router takes a copy without a mark for the packet of a sender.
+
+[ADR 006](../developer_docs/decisions/006_copies_that_come_back.md) has the reasons.
+
 ### PIM Limits
 
 - Receivers must be on the RP or on a chain of MCR routers to the RP. The routers in the chain must use point-to-point links, or links with one PIM router on each side, because MCR does no Join suppression or Prune override.
-- A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP.
+- A group can go through eight MCR routers, one after the other. Do not use more. A different multicast router between them also decreases the TTL, and counts as one.
+- If more than one router sends a group to a network, its hosts get more than one copy of each packet, because MCR does no Assert. With two routers between the same networks, hosts get each packet two times.
+- Make sure that all routers that connect the same networks have their route to the RP through the same network. If not, they relay the copies of each other until the count ends. With five such routers and three networks, hosts got about 1,000 copies of each packet in our tests.
+- These loops have no end. Do not configure them:
+  - A static rule in the loop removes the mark of the copies.
+  - Static rules alone make the loop, for example one rule from network A to network B and one from B to A. PIM does not have to be part of it.
+  - A static rule has one network as its input and its output. This also occurs when MCR adds an output for IGMP members on a second interface in the input network.
+  - One of the routers has a version of MCR without this function.
+- A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP. Configure the link to the RP as an output of that rule. If the link is an output only because MCR adds it for IGMP members, the RP does not relay the copies.
+- To take a group from one PIM domain to the RP of another one, or back to the same RP as a different group, use a static rule that removes the mark of the copies. For Republish to a group, set `ttl` on the output. Without this, the RP does not relay the copies.
+- If two RPs are on one link, the second RP does not relay the copies of the first one. Add a static rule to the first RP, with the link as its output.
+- If you move an RP with `mcrctl pim set-rp` and `set-rp-address`, the (\*,G) routes that exist keep the old RP. Set a different address on the old RP with `set-rp-address`, or it does not relay the copies of the new one.
+- A sender must not use a TTL from 193 to 208, also if MCR does not use PIM. MCR takes its packets for copies. `mcrd` does not start with a configuration file that has one of these values, and `mcrctl` refuses them.
+- The copies have a high TTL. Thus a multicast router that is not MCR can forward them to more networks. To keep a group in a network, use a static rule without PIM, or a multicast boundary on that router.
 - A downstream router sees the address of MCR as the source address, because protocol-learned rules use Republish.
 - The RPF provider (`control_plane.rpf_provider`, `mcrctl pim set-rpf`) and the static RPF routes (`mcrctl pim add-rpf-route`) are stored. `mcrctl pim query-rpf` shows them. MCR does not use them to make routes or to examine packets. The provider is `disabled` or `static`. MCR has no external RPF provider, and it rejects a socket path.
 

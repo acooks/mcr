@@ -48,7 +48,7 @@ use crate::worker::packet_parser::{
     finish_offloaded_checksum, parse_packet_any_l2, ParseError, ParsedPacket, ETH_HLEN,
     VNET_HDR_LEN,
 };
-use crate::ForwardingRule;
+use crate::{ForwardingRule, COPY_TTLS, LAST_COPY_TTL, NO_COPY_TTL};
 use std::time::Instant;
 
 mod egress;
@@ -102,6 +102,7 @@ struct SentCopy {
     interface_name: Arc<str>,
     protocol: u8,
     egress: crate::EgressMode,
+    ttl: u8,
     tos: u8,
 }
 
@@ -114,7 +115,9 @@ struct ForwardingTarget {
     shim: Option<[u8; crate::ENCAP_SHIM_LEN]>,
     dest_addr: SocketAddr,
     iface: IfaceId,
-    multicast_ttl: u8,
+    /// Republish: the TTL of a copy to a group. A unicast copy has the default
+    /// TTL of the kernel.
+    ttl: u8,
     /// Explicit source IP for egress, if specified in the rule
     source_ip: Option<Ipv4Addr>,
     /// IP protocol number (17 = UDP, 50 = ESP)
@@ -169,6 +172,7 @@ impl Default for UnifiedConfig {
             multicast_ttl: std::env::var("MCR_MULTICAST_TTL")
                 .ok()
                 .and_then(|v| v.parse().ok())
+                .filter(|ttl| !COPY_TTLS.contains(ttl))
                 .unwrap_or(1),
         }
     }
@@ -303,6 +307,8 @@ struct Iface {
     name: Arc<str>,
     /// Source address for Republish and encap sends without an explicit one.
     ip: Option<Ipv4Addr>,
+    /// `sends_from` looked for `ip`.
+    ip_looked_up: bool,
     /// Forward egress: ifindex and MAC.
     info: Option<(i32, [u8; 6])>,
     /// Encap oversize guard: the MTU (None when it cannot be read), once read.
@@ -312,8 +318,20 @@ struct Iface {
 }
 
 impl Iface {
+    /// Whether Republish copies to this interface have the source `address`. A
+    /// failed lookup is kept until `forget_resolved`, because this runs for
+    /// each copy that arrives. A send that finds the address sets `ip`.
+    fn sends_from(&mut self, address: Ipv4Addr) -> bool {
+        if self.ip.is_none() && !self.ip_looked_up {
+            self.ip_looked_up = true;
+            self.ip = egress::get_interface_ip(&self.name).ok();
+        }
+        self.ip == Some(address)
+    }
+
     fn forget_resolved(&mut self) {
         self.ip = None;
+        self.ip_looked_up = false;
         self.info = None;
         self.mtu = None;
     }
@@ -520,6 +538,17 @@ pub struct UnifiedDataPlane {
 
     #[cfg(test)]
     sent: Vec<SentCopy>,
+}
+
+/// The TTL to republish a copy with, if it arrived with the TTL `arrived`.
+/// `output` is the TTL of the output. None: do not relay the copy.
+fn next_copy_ttl(arrived: u8, output: Option<u8>) -> Option<u8> {
+    match output {
+        Some(NO_COPY_TTL) => None,
+        // The operator set it.
+        Some(ttl) if !COPY_TTLS.contains(&ttl) => Some(ttl),
+        _ => (arrived > LAST_COPY_TTL).then(|| arrived - 1),
+    }
 }
 
 /// Rule storage key: (input_source, input_group, input_protocol, input_port).
@@ -858,6 +887,7 @@ impl UnifiedDataPlane {
         self.ifaces.push(Iface {
             name: Arc::clone(name),
             ip: None,
+            ip_looked_up: false,
             info: None,
             mtu: None,
             gone_until: None,
@@ -1546,8 +1576,8 @@ impl UnifiedDataPlane {
         }
 
         // Parse packet and lookup rule(s) - populates self.targets for fan-out support
-        self.process_received_packet(frame)?;
-        if !self.targets.is_empty() && self.config.track_stats {
+        let relayed = self.process_received_packet(frame)?;
+        if relayed && self.config.track_stats {
             // Once per matched packet, not per output
             self.stats.rules_matched += 1;
         }
@@ -1627,7 +1657,9 @@ impl UnifiedDataPlane {
 
     /// Process a received packet and determine where to forward it.
     /// Populates `self.targets` with forwarding destinations (supports fan-out).
-    fn process_received_packet(&mut self, packet_data: &[u8]) -> Result<()> {
+    /// Returns whether a rule with outputs takes the packet. Then there can
+    /// still be no target, for a copy that went through too many relays.
+    fn process_received_packet(&mut self, packet_data: &[u8]) -> Result<bool> {
         self.targets.clear();
 
         // Parse packet headers (Ethernet → IPv4 → UDP/ESP/IGMP/PIM)
@@ -1637,14 +1669,14 @@ impl UnifiedDataPlane {
                 if self.config.track_stats {
                     self.stats.fragments_dropped += 1;
                 }
-                return Ok(());
+                return Ok(false);
             }
             Err(_) => {
                 // Not a valid packet (could be ARP, IPv6, unsupported protocol, etc.)
                 if self.config.track_stats {
                     self.stats.packets_filtered += 1;
                 }
-                return Ok(());
+                return Ok(false);
             }
         };
 
@@ -1667,11 +1699,12 @@ impl UnifiedDataPlane {
                 if self.config.track_stats {
                     self.stats.packets_filtered += 1;
                 }
-                return Ok(());
+                return Ok(false);
             }
         };
 
         let src_ip = parsed.src_ip();
+        let mut ended = false;
 
         let rule = lookup_rule(&self.rules, src_ip, dst_ip, protocol, port);
         // An encap rule COEXISTS with the normal ESP relay rule for
@@ -1706,7 +1739,7 @@ impl UnifiedDataPlane {
                     ),
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Source filtering is handled by lookup_rule: source-specific keys
@@ -1756,6 +1789,18 @@ impl UnifiedDataPlane {
                         (payload_offset, payload_len)
                     };
 
+                let arrived = parsed.ttl();
+                let is_copy =
+                    COPY_TTLS.contains(&arrived) && rule.egress == crate::EgressMode::Republish;
+                // MCR sent the copy itself, and it came back, because two of
+                // its interfaces are in one network.
+                let mut outputs = rule.outputs.iter().zip(&installed.ifaces);
+                let came_back = is_copy
+                    && outputs.any(|(output, &iface)| match output.source_ip {
+                        Some(ip) => ip == src_ip,
+                        None => self.ifaces[iface as usize].sends_from(src_ip),
+                    });
+
                 // Create forwarding targets for ALL outputs (fan-out support)
                 // For protocol-learned routes (port=0), preserve the original packet's port
                 for (output, &iface) in rule.outputs.iter().zip(&installed.ifaces) {
@@ -1773,13 +1818,28 @@ impl UnifiedDataPlane {
                     } else {
                         output.group
                     };
+                    // A copy to a unicast address does not count: each IP
+                    // router on the way decreases its TTL. Forward has its own
+                    // limit, in `forward_header`.
+                    let ttl = if is_copy && dest_ip.is_multicast() {
+                        next_copy_ttl(arrived, output.ttl).filter(|_| !came_back)
+                    } else {
+                        Some(output.ttl.unwrap_or(self.config.multicast_ttl))
+                    };
+                    let Some(ttl) = ttl else {
+                        ended = true;
+                        if self.config.track_stats {
+                            self.stats.ttl_expired_dropped += 1;
+                        }
+                        continue;
+                    };
                     self.targets.push(ForwardingTarget {
                         payload_offset: fwd_payload_offset,
                         payload_len: fwd_payload_len,
                         shim: None,
                         dest_addr: SocketAddr::new(dest_ip.into(), dest_port),
                         iface,
-                        multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
+                        ttl,
                         source_ip: output.source_ip,
                         protocol,
                         egress: rule.egress,
@@ -1792,7 +1852,7 @@ impl UnifiedDataPlane {
                 }
 
                 // Update per-flow counters (use packet key for granular stats)
-                if self.config.track_stats && !self.targets.is_empty() {
+                if self.config.track_stats {
                     let flow_key = (src_ip, dst_ip, protocol, port);
                     let bytes = fwd_payload_len as u64;
                     match &mut self.flow_pending {
@@ -1867,7 +1927,7 @@ impl UnifiedDataPlane {
                     shim: Some(shim),
                     dest_addr: SocketAddr::new(output.group.into(), output.port),
                     iface,
-                    multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
+                    ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
                     source_ip: output.source_ip,
                     // Plain connected-UDP unicast send (Republish path).
                     protocol: 17,
@@ -1879,7 +1939,7 @@ impl UnifiedDataPlane {
             }
         }
 
-        Ok(())
+        Ok(ended || !self.targets.is_empty())
     }
 
     /// Poll the command stream. A `Read` would drop the sockets that the
@@ -3330,6 +3390,102 @@ mod tests {
 
         assert_eq!(dp.stats.rules_matched, 1, "Exactly one match for drop rule");
         assert_eq!(dp.stats.rules_default_dropped, 1);
+    }
+
+    #[test]
+    fn a_copy_goes_through_a_limited_number_of_relays() {
+        let learned = Some(crate::FIRST_COPY_TTL);
+        // The first relay got the packet of a sender.
+        let (mut ttl, mut relays) = (crate::FIRST_COPY_TTL, 1);
+        while let Some(next) = next_copy_ttl(ttl, learned) {
+            assert!(next < ttl && COPY_TTLS.contains(&next));
+            (ttl, relays) = (next, relays + 1);
+        }
+        assert_eq!((ttl, relays), (LAST_COPY_TTL, 8));
+        // Another router decreased it more.
+        assert_eq!(next_copy_ttl(*COPY_TTLS.start(), learned), None);
+        for arrived in COPY_TTLS {
+            assert_eq!(next_copy_ttl(arrived, Some(NO_COPY_TTL)), None);
+        }
+    }
+
+    /// The TTL of each copy, and the count of those that the worker does not
+    /// send.
+    #[test]
+    fn a_worker_counts_the_relays_of_a_copy() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let mut rule = create_test_rule("pim", "239.0.0.1", 5000);
+        let output = rule.outputs[0].clone();
+        // Two learned outputs, one of a static rule, and two with a TTL of the
+        // operator. With 0, only this host gets the copy.
+        let learned = [NO_COPY_TTL, crate::FIRST_COPY_TTL].map(Some);
+        rule.outputs = [learned[0], learned[1], None, Some(5), Some(0)]
+            .map(|ttl| OutputDestination {
+                ttl,
+                ..output.clone()
+            })
+            .to_vec();
+        // The last one sends to a unicast address, from an address of its own.
+        rule.outputs.push(OutputDestination {
+            group: "10.9.9.9".parse().unwrap(),
+            source_ip: Some("10.8.8.8".parse().unwrap()),
+            ..output
+        });
+        for protocol in [17, 50] {
+            let mut rule = rule.clone();
+            if protocol == 50 {
+                (rule.input_protocol, rule.input_port) = (50, 0);
+            }
+            dp.add_rule(rule).unwrap();
+            let receive = |dp: &mut UnifiedDataPlane, sender: [u8; 4], ttl: u8| {
+                let mut packet = match protocol {
+                    50 => make_esp_packet([239, 0, 0, 1], sender),
+                    _ => make_udp_packet([239, 0, 0, 1], 5000, sender),
+                };
+                packet[ETH_HLEN + 8] = ttl;
+                dp.sent.clear();
+                dp.stats = Default::default();
+                recv_frame(dp, &packet).unwrap();
+                assert_eq!(dp.stats.rules_matched, 1);
+                let ttls: Vec<u8> = dp.sent.iter().map(|copy| copy.ttl).collect();
+                (ttls, dp.stats.ttl_expired_dropped)
+            };
+            // The configured default TTL is 1.
+            let sender = [10, 0, 0, 1];
+            let of_sender = (vec![208, 207, 1, 5, 0, 1], 0);
+            for ttl in [1, 64, 192, 209, 255] {
+                assert_eq!(receive(&mut dp, sender, ttl), of_sender);
+            }
+            let want = (vec![206, 206, 5, 0, 1], 1);
+            assert_eq!(receive(&mut dp, sender, 207), want);
+            assert_eq!(receive(&mut dp, sender, 200), (vec![5, 0, 1], 3));
+
+            // A copy from an address that an output sends from came back, also
+            // when the worker does not know the address yet. A packet with
+            // another TTL is from a program on this host.
+            for here in [[127, 0, 0, 1], [10, 8, 8, 8]] {
+                dp.ifaces[0].forget_resolved();
+                assert_eq!(receive(&mut dp, here, 207), (vec![1], 5));
+                assert_eq!(receive(&mut dp, here, 64), of_sender);
+            }
+        }
+    }
+
+    /// To find the address of an interface, the worker reads all interfaces.
+    /// For an output that has none, it does this one time and not for each
+    /// copy.
+    #[test]
+    fn a_missing_address_is_looked_up_one_time() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let id = dp.intern(&Arc::from("nosuchif0"));
+        let iface = &mut dp.ifaces[id as usize];
+        let address = Ipv4Addr::LOCALHOST;
+        assert!(!iface.sends_from(address));
+        // Now the lookup would find it.
+        iface.name = Arc::from("lo");
+        assert!(!iface.sends_from(address));
+        iface.forget_resolved();
+        assert!(iface.sends_from(address));
     }
 
     // === Component Tests: Rule Management ===

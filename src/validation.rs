@@ -52,6 +52,18 @@ pub fn check_rule_set<'a>(
     Ok(())
 }
 
+/// Check a TTL that an operator sets. The TTLs in `COPY_TTLS` count the relays
+/// of a copy (ADR 006), so the next MCR would not relay all of these packets.
+pub fn validate_ttl(ttl: u8, context: &str) -> ValidationResult {
+    if crate::COPY_TTLS.contains(&ttl) {
+        let (first, last) = (crate::COPY_TTLS.start(), crate::COPY_TTLS.end());
+        return Err(format!(
+            "invalid TTL {ttl} in {context}: {first} to {last} are for the copies of PIM"
+        ));
+    }
+    Ok(())
+}
+
 /// Check if an IPv4 address is a valid unicast address.
 ///
 /// Returns `false` for multicast, broadcast, and unspecified (0.0.0.0) addresses.

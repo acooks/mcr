@@ -30,7 +30,7 @@ pub struct UnifiedStats {
     pub egress_sockets_evicted: u64, // Egress sockets evicted due to max_egress_sockets limit
     pub esp_not_matched_logged: u64, // Diagnostic: count of logged not-matched ESP packets
     pub rules_default_dropped: u64,  // Packets matched by empty-output rules (intentional drops)
-    pub ttl_expired_dropped: u64, // Packets dropped because TTL reached 0 (Forward mode + Decrement)
+    pub ttl_expired_dropped: u64, // Copies not sent: TTL at 0 (Forward), or the last or returned copy of PIM
     // Encap/decap (D27: every drop counted)
     pub encap_packets: u64,       // Captured packets matched by an encap rule
     pub encap_mtu_dropped: u64,   // Encap outputs skipped: shim+frame exceeds egress MTU

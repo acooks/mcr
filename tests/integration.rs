@@ -91,6 +91,9 @@ mod protocol_igmp; // IGMP querier control and configuration tests (requires roo
 #[path = "integration/protocol_interfaces.rs"]
 mod protocol_interfaces; // PIM and IGMP on interfaces that appear late or change (requires root)
 
+#[path = "integration/relay_loops.rs"]
+mod relay_loops; // A copy that comes back does not go round without end (requires root)
+
 #[path = "integration/protocol_pim.rs"]
 mod protocol_pim; // PIM neighbor management and configuration tests (requires root)
 

@@ -18,7 +18,7 @@
 //! 3. PIM (*,G) routes (shared trees rooted at RP)
 //! 4. IGMP-learned membership (local receiver interest)
 
-use crate::{EgressMode, TtlPolicy};
+use crate::{EgressMode, TtlPolicy, FIRST_COPY_TTL, NO_COPY_TTL};
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -85,7 +85,7 @@ impl StarGRoute {
                 group: self.group,
                 port,
                 interface: Arc::from(iface.as_str()),
-                ttl: None,
+                ttl: Some(FIRST_COPY_TTL),
                 source_ip: None,
                 dst_mac: None,
             })
@@ -192,7 +192,7 @@ impl SGRoute {
                 group: self.group,
                 port,
                 interface: Arc::from(iface.as_str()),
-                ttl: None,
+                ttl: Some(FIRST_COPY_TTL),
                 source_ip: None,
                 dst_mac: None,
             })
@@ -416,6 +416,19 @@ impl MulticastRib {
             }
         }
 
+        // Whether this router is the RP of a (*,G) route:
+        // 1. Explicit: local_rp_address matches route.rp (config has rp_address set)
+        // 2. Fallback: upstream is "lo" (RPF lookup returned loopback, meaning RP is local)
+        let is_local_rp = |route: &StarGRoute| {
+            local_rp_address == Some(route.rp) || route.upstream_interface.as_deref() == Some("lo")
+        };
+
+        // The TTL of the learned outputs of a group. The RP relays no copy.
+        let copy_ttl = |group: &Ipv4Addr| match self.star_g_routes.get(group) {
+            Some(route) if is_local_rp(route) => NO_COPY_TTL,
+            _ => FIRST_COPY_TTL,
+        };
+
         // 1. Add all static rules, merging IGMP and PIM (*,G) interfaces into outputs
         for rule in self.static_rules.values() {
             let mut rule = rule.clone();
@@ -426,6 +439,12 @@ impl MulticastRib {
                 static_rules.push(rule);
                 continue;
             }
+
+            // When PIM routes the group, a copy can come back through another
+            // router. Otherwise a learned output has the configured TTL, as
+            // the outputs of the rule.
+            let star_g_route = self.star_g_routes.get(&rule.input_group);
+            let learned_ttl = star_g_route.map(|_| copy_ttl(&rule.input_group));
 
             // Check if there are IGMP-learned interfaces for this group
             if let Some(igmp_interfaces) = igmp_interfaces_by_group.get(&rule.input_group) {
@@ -447,7 +466,7 @@ impl MulticastRib {
                             group: rule.input_group,
                             port: rule.input_port,
                             interface: Arc::from(igmp_iface.as_str()),
-                            ttl: None,
+                            ttl: learned_ttl,
                             source_ip: None,
                             dst_mac: None,
                         });
@@ -457,7 +476,7 @@ impl MulticastRib {
 
             // Merge PIM (*,G) downstream interfaces into static rule outputs (additive)
             // This allows protocol-learned receivers to extend static rule forwarding
-            if let Some(star_g_route) = self.star_g_routes.get(&rule.input_group) {
+            if let Some(star_g_route) = star_g_route {
                 for downstream_iface in &star_g_route.downstream_interfaces {
                     // Don't add the input interface as an output (would create a loop)
                     if downstream_iface == &rule.input_interface {
@@ -475,7 +494,7 @@ impl MulticastRib {
                             group: rule.input_group,
                             port: rule.input_port,
                             interface: Arc::from(downstream_iface.as_str()),
-                            ttl: None,
+                            ttl: learned_ttl,
                             source_ip: None,
                             dst_mac: None,
                         });
@@ -542,15 +561,7 @@ impl MulticastRib {
                 // Check if this router is the RP for this (*,G) route.
                 // When we ARE the RP, traffic can arrive from any PIM-enabled interface
                 // and needs to be forwarded to downstream receivers.
-                //
-                // Detection methods:
-                // 1. Explicit: local_rp_address matches route.rp (config has rp_address set)
-                // 2. Fallback: upstream is "lo" (RPF lookup returned loopback, meaning RP is local)
-                let is_local_rp = (local_rp_address.is_some()
-                    && local_rp_address == Some(route.rp))
-                    || upstream == "lo";
-
-                if is_local_rp && !pim_interfaces.is_empty() {
+                if is_local_rp(star_g_route) && !pim_interfaces.is_empty() {
                     // We are the RP - generate rules for each PIM interface as input
                     for pim_iface in pim_interfaces {
                         // Create rule with this PIM interface as input, but exclude it
@@ -588,6 +599,13 @@ impl MulticastRib {
         // upstream routing configuration (e.g., PIM join towards RP) to be useful,
         // which is handled separately by the PIM state machine when it observes
         // new IGMP memberships.
+
+        for rule in &mut rules {
+            let ttl = copy_ttl(&rule.input_group);
+            for output in &mut rule.outputs {
+                output.ttl = Some(ttl);
+            }
+        }
 
         static_rules.extend(merge_learned_rules(rules));
         static_rules
@@ -1484,6 +1502,102 @@ mod tests {
             senders_and_outputs(&second),
             [(None, vec!["eth3"]), (Some(sender), vec!["eth2", "eth3"])]
         );
+    }
+
+    /// The TTL of each output, for each input interface. Here `hosts` has IGMP
+    /// members of the group, and `joined` has a PIM Join.
+    fn ttls_of_outputs(
+        mrib: &MulticastRib,
+        local_rp: Option<Ipv4Addr>,
+    ) -> Vec<(String, String, Option<u8>)> {
+        let pim = HashSet::from(["hosts", "up"].map(String::from));
+        let rules = mrib.compile_forwarding_rules_with_pim_interfaces(&pim, local_rp);
+        let mut ttls: Vec<_> = rules
+            .iter()
+            .flat_map(|r| r.outputs.iter().map(move |o| (r, o)))
+            .map(|(r, o)| (r.input_interface.clone(), o.interface.to_string(), o.ttl))
+            .collect();
+        ttls.sort();
+        ttls
+    }
+
+    /// The outputs that PIM makes or IGMP adds count the relays of a copy, for
+    /// a group that PIM routes. The outputs of an operator do not. The RP
+    /// relays no copy.
+    #[test]
+    fn the_outputs_of_a_group_that_pim_routes_count_relays() {
+        let group: Ipv4Addr = "239.1.1.1".parse().unwrap();
+        let rp: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let other_rp: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let owned = |outputs: &[(&str, &str, Option<u8>)]| {
+            let owned = outputs
+                .iter()
+                .map(|(i, o, t)| (i.to_string(), o.to_string(), *t));
+            owned.collect::<Vec<_>>()
+        };
+
+        let mut mrib = MulticastRib::new();
+        mrib.add_static_rule(create_test_static_rule("1", "in", "239.1.1.1", 5000));
+        mrib.add_static_rule(create_test_static_rule("2", "joined", "239.1.1.1", 5000));
+        let membership = IgmpMembership {
+            group,
+            expires_at: Instant::now() + std::time::Duration::from_secs(260),
+            last_reporter: None,
+        };
+        mrib.add_igmp_membership("hosts", group, membership);
+        let without_pim = [
+            ("in", "eth1", None),
+            ("in", "hosts", None),
+            ("joined", "eth1", None),
+            ("joined", "hosts", None),
+        ];
+        assert_eq!(ttls_of_outputs(&mrib, Some(rp)), owned(&without_pim));
+
+        let mut route = StarGRoute::new(group, rp);
+        route.upstream_interface = Some("up".to_string());
+        route.add_downstream("joined");
+        mrib.add_star_g_route(route.clone());
+        for (sender, upstream) in [("10.0.0.5", "source"), ("10.0.0.6", "joined")] {
+            let mut route = SGRoute::new(sender.parse().unwrap(), group);
+            route.upstream_interface = Some(upstream.to_string());
+            route.add_downstream("joined");
+            mrib.add_sg_route(route);
+        }
+        let (count, no_copy) = (Some(FIRST_COPY_TTL), Some(NO_COPY_TTL));
+        let as_other_router = owned(&[
+            ("in", "eth1", None),
+            ("in", "hosts", count),
+            ("in", "joined", count),
+            ("joined", "eth1", None),
+            ("joined", "hosts", count), // the static rule
+            ("joined", "hosts", count), // the (S,G) route
+            ("source", "hosts", count),
+            ("source", "joined", count),
+            ("up", "hosts", count),
+            ("up", "joined", count),
+        ]);
+        // The RP of a different group is not the RP of this one.
+        for local_rp in [None, Some(other_rp)] {
+            assert_eq!(ttls_of_outputs(&mrib, local_rp), as_other_router);
+        }
+        let as_rp = owned(&[
+            ("hosts", "joined", no_copy),
+            ("in", "eth1", None),
+            ("in", "hosts", no_copy),
+            ("in", "joined", no_copy),
+            ("joined", "eth1", None),
+            ("joined", "hosts", no_copy),
+            ("joined", "hosts", no_copy),
+            ("source", "hosts", no_copy),
+            ("source", "joined", no_copy),
+            ("up", "hosts", no_copy),
+            ("up", "joined", no_copy),
+        ]);
+        assert_eq!(ttls_of_outputs(&mrib, Some(rp)), as_rp);
+        // The route to the RP goes to this host.
+        route.upstream_interface = Some("lo".to_string());
+        mrib.add_star_g_route(route);
+        assert_eq!(ttls_of_outputs(&mrib, None), as_rp);
     }
 
     #[test]
