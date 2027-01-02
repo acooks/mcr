@@ -39,9 +39,11 @@ A protocol-learned rule has these properties:
 | Input group | G |
 | Input source | S for an (S,G) route. Any source for a (\*,G) route. |
 | Input protocol and port | UDP, any port |
-| Outputs | The downstream interfaces of the route and the interfaces with IGMP members of G. The input interface is not an output. |
+| Outputs | The downstream interfaces of the route and the interfaces with IGMP members of G. The rule of an (S,G) route also has the outputs of the (\*,G) rule for the same input interface. The input interface is not an output. |
 | Output group and port | The group and the port of the packet |
 | Egress mode | Republish. The source address of a copy is the address of the MCR interface. |
+
+An (S,G) route makes no rule when the (\*,G) rule for the same input interface has all its outputs, because that rule relays each sender.
 
 If the input interface has no worker, the supervisor starts one.
 
@@ -322,7 +324,7 @@ The RP makes (S,G) state for a source when all of these conditions are true:
 - MCR is the DR on that interface.
 - MCR is the RP for the group.
 
-The (S,G) route gets the downstream interfaces that the (\*,G) route has at that time. Its rule is removed after 210 s. The (\*,G) rules stay and continue to relay the group.
+The (S,G) route gets the downstream interfaces that the (\*,G) route has at that time. It is removed after 210 s. The (\*,G) rules relay the group, before and after that.
 
 ### PIM Limits
 

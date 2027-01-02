@@ -521,8 +521,7 @@ impl MulticastRib {
         // 3. Add PIM (*,G) routes, merging IGMP interfaces
         // Note: (*,G) downstream interfaces are also merged into static rules above,
         // so protocol-learned receivers extend static rule forwarding (additive semantics).
-        // The (*,G) route is still created here for its own upstream interface, and
-        // deduplication merges any overlapping protocol-learned rules.
+        // The (*,G) route is still created here for its own upstream interface.
         for star_g_route in self.star_g_routes.values() {
             if let Some(ref upstream) = star_g_route.upstream_interface {
                 // Create a mutable copy to merge IGMP interfaces
@@ -685,9 +684,10 @@ pub struct MribStats {
 ///
 /// A worker uses one rule for a packet: the rule for its sender, or else the
 /// rule for any sender. So an (S,G) rule also gets the outputs of the (*,G)
-/// rule for the same input (inherited_olist in RFC 7761). An (S,G) rule
-/// without an output of its own does the same as the (*,G) rule and is left
-/// out, so an RP does not need a rule for each sender.
+/// rule for the same input (as inherited_olist in RFC 7761, but only for one
+/// input and without the (S,G,rpt) state). An (S,G) rule without an output of
+/// its own does the same as the (*,G) rule and is left out, so an RP does not
+/// need a rule for each sender.
 fn merge_learned_rules(rules: Vec<ForwardingRule>) -> Vec<ForwardingRule> {
     let (mut one_sender, mut any_sender): (Vec<_>, Vec<_>) =
         rules.into_iter().partition(|r| r.input_source.is_some());
@@ -1333,8 +1333,8 @@ mod tests {
     fn test_dedup_star_g_and_sg_routes_same_group() {
         // Test that when both (*,G) and (S,G) routes exist for the same group,
         // and the router is the RP, duplicate rules are deduplicated.
-        // This was a bug: both routes generated rules for the same input interface,
-        // causing collisions in worker rule storage keyed by (group, port).
+        // Both routes generate a rule for the same input interface. The (S,G) rule
+        // has no output of its own, so only the (*,G) rule is necessary.
         let mut mrib = MulticastRib::new();
 
         let rp_addr: Ipv4Addr = "10.1.0.1".parse().unwrap();
@@ -1449,6 +1449,40 @@ mod tests {
                 (None, vec!["eth1"]),
                 (Some(with_own_output), vec!["eth1", "eth2"])
             ]
+        );
+    }
+
+    /// As at an RP: the (S,G) route has an output of the (*,G) route, and one
+    /// of its own from an (S,G) Join. Its rule has each of them one time, and
+    /// no output of another group.
+    #[test]
+    fn a_shared_output_is_in_the_rule_of_a_sender_one_time() {
+        let sender = Ipv4Addr::new(10, 0, 0, 1);
+        let groups = [1, 2].map(|last| Ipv4Addr::new(239, 1, 1, last));
+        let mut mrib = MulticastRib::new();
+        for (group, shared) in groups.into_iter().zip(["eth1", "eth3"]) {
+            let mut star_g = StarGRoute::new(group, Ipv4Addr::new(10, 1, 0, 1));
+            star_g.upstream_interface = Some("eth0".to_string());
+            star_g.add_downstream(shared);
+            mrib.add_star_g_route(star_g);
+            let mut sg = SGRoute::new(sender, group);
+            sg.upstream_interface = Some("eth0".to_string());
+            sg.add_downstream(shared);
+            sg.add_downstream("eth2");
+            mrib.add_sg_route(sg);
+        }
+
+        let (first, second): (Vec<_>, Vec<_>) = mrib
+            .compile_forwarding_rules()
+            .into_iter()
+            .partition(|r| r.input_group == groups[0]);
+        assert_eq!(
+            senders_and_outputs(&first),
+            [(None, vec!["eth1"]), (Some(sender), vec!["eth1", "eth2"])]
+        );
+        assert_eq!(
+            senders_and_outputs(&second),
+            [(None, vec!["eth3"]), (Some(sender), vec!["eth2", "eth3"])]
         );
     }
 

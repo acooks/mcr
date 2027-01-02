@@ -66,7 +66,7 @@ These values are constants. No option changes them.
 | Packets in one read | 64 | The worker reads again. |
 | Receive ring slot | 2048 bytes | A frame longer than 1972 bytes (1982 without a virtio-net header) does not fit. It is dropped and counted in `oversize_dropped`. |
 | Egress send buffer | 416 KB on a 64-bit kernel | The copy is dropped and counted in `egress_full_dropped`. |
-| Rules for one input interface | 10000 | The supervisor refuses the new rule or configuration, and the running rules stay. A start with such a configuration file fails. Rules from IGMP and PIM can also reach the limit in the worker, which counts them in `rules_rejected`. |
+| Rules for one input interface | 10000 | The supervisor refuses the new rule or configuration, and the running rules stay. A start with such a configuration file fails. Rules from IGMP and PIM can also reach the limit in the worker, which counts them in `rules_rejected`. It then keeps its old rules and takes no change until the number is below the limit. |
 | Size of the rules for one input interface | 8 MiB as JSON | As above. 10000 rules with one output need about 2 MiB. |
 | Flows with statistics in one worker | 100000 | A new flow removes the tenth of the flows with the fewest packets. They are counted in `flow_counters_evicted`. |
 | Egress sockets in one worker | 10000 | One socket is closed and counted in `egress_sockets_evicted`. |

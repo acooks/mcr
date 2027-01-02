@@ -307,7 +307,6 @@ async fn a_host_gets_each_sender_of_its_group_from_the_rp() -> Result<()> {
     // Not an address of this machine: the kernel drops packets from its own.
     let host = Ipv4Addr::new(10, 0, 1, 9);
     let join = igmpv3_report(host, &[(CHANGE_TO_EXCLUDE_MODE, group, &[])]);
-    inject_multicast("out0", &join)?;
 
     let senders = [SENDER, Ipv4Addr::new(10, 0, 0, 3)];
     let send = |sender: usize, n: u8| {
@@ -318,6 +317,7 @@ async fn a_host_gets_each_sender_of_its_group_from_the_rp() -> Result<()> {
     let client = ControlClient::new(mcr.control_socket());
     let mut routes = Vec::new();
     for _ in 0..50 {
+        inject_multicast("out0", &join)?;
         send(0, u8::MAX)?;
         send(1, u8::MAX)?;
         tokio::time::sleep(Duration::from_millis(100)).await;
