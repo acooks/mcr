@@ -13,8 +13,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use crate::common::packet::{
-    inject_multicast, internet_checksum, ipv4_datagram, ipv4_dst, ipv4_payload, udp_datagram,
-    Capture,
+    igmpv3_report, inject_multicast, internet_checksum, ipv4_datagram, ipv4_dst, ipv4_payload,
+    udp_datagram, Capture, CHANGE_TO_EXCLUDE_MODE,
 };
 use crate::common::{ControlClient, McrInstance, NetworkNamespace, VethPair};
 use multicast_relay::{EgressMode, ForwardingRule, OutputDestination, RuleSource, TtlPolicy};
@@ -278,6 +278,77 @@ async fn each_output_sends_with_its_configured_ttl() -> Result<()> {
             .collect();
         assert_eq!(got, [ttl], "TTL of the copies to {to}");
     }
+    Ok(())
+}
+
+/// MCR is the RP, and a host joins a group that has two senders on one
+/// interface. The host gets each packet of both, one time, in order.
+#[tokio::test]
+async fn a_host_gets_each_sender_of_its_group_from_the_rp() -> Result<()> {
+    require_root!();
+    const PACKETS: u8 = 50;
+    let _links = two_links().await?;
+    let config = r#"{
+        rules: [],
+        pim: {
+            enabled: true,
+            rp_address: "10.0.1.2",
+            interfaces: [{ name: "veth0p" }, { name: "out0p" }],
+            static_rp: [{ rp: "10.0.1.2", group: "239.0.0.0/8" }]
+        }
+    }"#;
+    let mcr = McrInstance::builder()
+        .interface("veth0p")
+        .config_content(config)
+        .start_async()
+        .await?;
+    let group = Ipv4Addr::new(239, 1, 1, 1);
+    let wire = Capture::open("out0")?;
+    // Not an address of this machine: the kernel drops packets from its own.
+    let host = Ipv4Addr::new(10, 0, 1, 9);
+    let join = igmpv3_report(host, &[(CHANGE_TO_EXCLUDE_MODE, group, &[])]);
+
+    let senders = [SENDER, Ipv4Addr::new(10, 0, 0, 3)];
+    let send = |sender: usize, n: u8| {
+        let packet = udp_datagram(senders[sender], group, PORT, &[b'#', sender as u8, n]);
+        inject_multicast("veth0", &packet)
+    };
+    // The first packet of a sender makes its (S,G) route.
+    let client = ControlClient::new(mcr.control_socket());
+    let mut routes = Vec::new();
+    for _ in 0..50 {
+        inject_multicast("out0", &join)?;
+        send(0, u8::MAX)?;
+        send(1, u8::MAX)?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        routes = client.get_mroute().await?;
+        if routes.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(routes.len(), 3, "not one (*,G) and two (S,G): {routes:?}");
+    // The workers get the rules after the next 100 ms tick.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    wire.collect(Duration::from_millis(200));
+
+    let sent: Vec<(u8, u8)> = (0..PACKETS).flat_map(|n| [(0, n), (1, n)]).collect();
+    let mut got = Vec::new();
+    for &(sender, n) in &sent {
+        send(sender.into(), n)?;
+        got.extend(wire.collect_until(Duration::from_millis(100), |ip| {
+            udp_payload(ip) == [b'#', sender, n]
+        }));
+    }
+    got.extend(wire.collect(Duration::from_millis(300)));
+    let got: Vec<(u8, u8)> = got
+        .iter()
+        .filter(|ip| ipv4_dst(ip) == group)
+        .filter_map(|ip| match *udp_payload(ip) {
+            [b'#', sender, n] => Some((sender, n)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, sent, "what the host got, as (sender, number)");
     Ok(())
 }
 

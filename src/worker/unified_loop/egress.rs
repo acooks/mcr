@@ -26,7 +26,7 @@ use crate::supervisor::socket_helpers;
 /// lower and clamps the request to it.
 pub(super) const EGRESS_SNDBUF: usize = 212_992;
 
-fn get_interface_ip(interface_name: &str) -> Result<Ipv4Addr> {
+pub(super) fn get_interface_ip(interface_name: &str) -> Result<Ipv4Addr> {
     for iface in crate::supervisor::socket_helpers::get_interfaces() {
         if iface.name == interface_name {
             for ip_net in iface.ips {
@@ -45,7 +45,7 @@ fn get_interface_ip(interface_name: &str) -> Result<Ipv4Addr> {
 fn create_connected_udp_socket(
     source_ip: Ipv4Addr,
     dest_addr: SocketAddr,
-    multicast_ttl: u8,
+    ttl: u8,
     interface_name: &str,
     is_unnumbered: bool,
 ) -> Result<OwnedFd> {
@@ -68,7 +68,7 @@ fn create_connected_udp_socket(
             } else {
                 socket_helpers::set_multicast_if_by_addr(socket.as_raw_fd(), source_ip)?;
             }
-            socket_helpers::set_multicast_ttl(socket.as_raw_fd(), multicast_ttl)?;
+            socket_helpers::set_multicast_ttl(socket.as_raw_fd(), ttl)?;
         }
     }
 
@@ -91,7 +91,7 @@ fn create_connected_udp_socket(
 fn create_raw_esp_socket(
     source_ip: Ipv4Addr,
     dest_addr: SocketAddr,
-    multicast_ttl: u8,
+    ttl: u8,
     interface_name: &str,
     is_unnumbered: bool,
 ) -> Result<OwnedFd> {
@@ -114,7 +114,7 @@ fn create_raw_esp_socket(
             } else {
                 socket_helpers::set_multicast_if_by_addr(socket.as_raw_fd(), source_ip)?;
             }
-            socket_helpers::set_multicast_ttl(socket.as_raw_fd(), multicast_ttl)?;
+            socket_helpers::set_multicast_ttl(socket.as_raw_fd(), ttl)?;
         }
     }
 
@@ -234,6 +234,7 @@ impl UnifiedDataPlane {
             interface_name: Arc::clone(&self.ifaces[target.iface as usize].name),
             protocol: target.protocol,
             egress: target.egress,
+            ttl: target.ttl,
             tos: target.tos,
         });
         if !self.output_present(target.iface) {
@@ -277,7 +278,7 @@ impl UnifiedDataPlane {
         let key = (
             target.iface,
             target.dest_addr,
-            target.multicast_ttl,
+            target.ttl,
             source_ip,
             target.protocol,
         );
@@ -329,7 +330,7 @@ impl UnifiedDataPlane {
             create_raw_esp_socket(
                 source_ip,
                 target.dest_addr,
-                target.multicast_ttl,
+                target.ttl,
                 &name,
                 target.source_ip.is_some(),
             )
@@ -337,7 +338,7 @@ impl UnifiedDataPlane {
             create_connected_udp_socket(
                 source_ip,
                 target.dest_addr,
-                target.multicast_ttl,
+                target.ttl,
                 &name,
                 target.source_ip.is_some(),
             )
@@ -518,7 +519,7 @@ mod tests {
             shim: None,
             dest_addr: closed,
             iface: lo,
-            multicast_ttl: 1,
+            ttl: 1,
             source_ip: None,
             protocol: 17,
             egress: crate::EgressMode::Republish,
@@ -811,7 +812,7 @@ mod tests {
                     shim: None,
                     dest_addr: format!("239.1.2.{group}:5000").parse().unwrap(),
                     iface: ev0,
-                    multicast_ttl: 4,
+                    ttl: 4,
                     source_ip: None,
                     protocol: 17,
                     egress: crate::EgressMode::Republish,
@@ -936,7 +937,7 @@ mod tests {
                 shim: None,
                 dest_addr: dest.parse().unwrap(),
                 iface: tos0,
-                multicast_ttl: 4,
+                ttl: 4,
                 source_ip: None,
                 protocol,
                 egress: crate::EgressMode::Republish,

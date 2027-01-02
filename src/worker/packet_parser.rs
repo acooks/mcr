@@ -339,6 +339,16 @@ impl ParsedPacket {
         (ipv4.dscp << 2) | ipv4.ecn
     }
 
+    /// The TTL of the IP header
+    pub fn ttl(&self) -> u8 {
+        match self {
+            ParsedPacket::Udp(h) => h.ipv4.ttl,
+            ParsedPacket::Esp { ipv4, .. } => ipv4.ttl,
+            ParsedPacket::Igmp { ipv4, .. } => ipv4.ttl,
+            ParsedPacket::Pim { ipv4, .. } => ipv4.ttl,
+        }
+    }
+
     /// Get the source IP address
     pub fn src_ip(&self) -> Ipv4Addr {
         match self {

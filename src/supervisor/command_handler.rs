@@ -219,6 +219,16 @@ pub fn handle_supervisor_command(
                 }
             }
 
+            let ttls = outputs.iter().filter_map(|output| output.ttl);
+            for ttl in ttls.chain(match ttl_policy {
+                crate::TtlPolicy::Reset(ttl) => Some(ttl),
+                _ => None,
+            }) {
+                if let Err(e) = validation::validate_ttl(ttl, "the rule") {
+                    return (Response::Error(e), CommandAction::None);
+                }
+            }
+
             // RFC 5771 §4: refuse to relay the 224.0.0.0/24 Local Network Control
             // Block. Link-local protocols use that block (OSPF 224.0.0.5, PIM
             // 224.0.0.13, mDNS 224.0.0.251) and it must never leave the local
@@ -2329,6 +2339,56 @@ mod tests {
                 assert!(msg.contains("output[0]"));
             }
             _ => panic!("Expected Error response, got {:?}", response),
+        }
+    }
+
+    /// The next MCR would not relay these packets, see ADR 006.
+    #[test]
+    fn the_ttls_of_pim_copies_are_refused() {
+        let add = |ttl: Option<u8>, ttl_policy| {
+            let command = crate::SupervisorCommand::AddRule {
+                rule_id: "test-rule".to_string(),
+                name: None,
+                input_interface: "eth0".to_string(),
+                input_group: "239.1.1.1".parse().unwrap(),
+                input_port: 5000,
+                input_protocol: 17,
+                input_source: None,
+                outputs: vec![crate::OutputDestination {
+                    group: "239.1.1.2".parse().unwrap(),
+                    port: 5001,
+                    interface: "eth1".into(),
+                    ttl,
+                    source_ip: None,
+                    dst_mac: None,
+                }],
+                egress: crate::EgressMode::Republish,
+                ttl_policy,
+            };
+            let (response, _) = handle_supervisor_command(
+                command,
+                &Mutex::new(HashMap::new()),
+                &Mutex::new(HashMap::new()),
+                &std::sync::atomic::AtomicU8::new(crate::logging::Severity::Info as u8),
+                &std::sync::RwLock::new(HashMap::new()),
+                &Mutex::new(HashMap::new()),
+                None,
+                None,
+            );
+            response
+        };
+        use crate::TtlPolicy::{Decrement, Reset};
+        for response in [add(Some(200), Decrement), add(None, Reset(200))] {
+            let crate::Response::Error(msg) = response else {
+                panic!("expected an error, got {response:?}");
+            };
+            assert!(msg.contains("invalid TTL 200"), "{msg}");
+        }
+        for response in [add(Some(192), Decrement), add(None, Reset(209))] {
+            assert!(
+                !matches!(response, crate::Response::Error(_)),
+                "{response:?}"
+            );
         }
     }
 

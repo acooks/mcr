@@ -262,20 +262,21 @@ impl UnifiedDataPlane {
         // given a synthetic IPv4 Ethernet header first, so a relay rule on
         // that interface forwards the unwrapped frame as if it had arrived on
         // the wire.
-        if self.l2_header_len == 0 {
-            self.process_received_packet(inner)?;
+        let relayed = if self.l2_header_len == 0 {
+            self.process_received_packet(inner)?
         } else {
             let mut frame = vec![0u8; self.l2_header_len];
             frame[self.l2_header_len - 2..].copy_from_slice(&0x0800u16.to_be_bytes());
             frame.extend_from_slice(inner);
-            self.process_received_packet(&frame)?;
-            if !self.targets.is_empty() {
+            let relayed = self.process_received_packet(&frame)?;
+            if relayed {
                 self.send_targets(&frame);
                 self.push_stats_by_count();
                 return Ok(());
             }
-        }
-        if self.targets.is_empty() {
+            false
+        };
+        if !relayed {
             // No matching rule (or Ethernet-framed worker): plain re-emission
             // on the decap rule's outputs so local delivery still happens.
             let inner_dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
@@ -290,7 +291,7 @@ impl UnifiedDataPlane {
                         shim: None,
                         dest_addr: SocketAddr::new(inner_dst.into(), 0),
                         iface,
-                        multicast_ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
+                        ttl: output.ttl.unwrap_or(self.config.multicast_ttl),
                         source_ip: None,
                         protocol: inner[9],
                         egress: crate::EgressMode::Forward,
@@ -656,6 +657,33 @@ mod tests {
             &inner[..],
             "re-wrap carries the inner frame behind a fresh shim"
         );
+    }
+
+    /// A copy that went through the maximum number of relays matches a rule.
+    /// It must not take the way of a packet without a rule, out of the outputs
+    /// of the Decap rule.
+    #[test]
+    fn the_last_copy_does_not_leave_through_the_decap_rule() {
+        for l2_header_len in [0, 14] {
+            let (mut dp, _sup) = create_test_data_plane();
+            dp.l2_header_len = l2_header_len;
+            give_decap_listener(&mut dp, 25993);
+            dp.add_rule(create_decap_rule("dec", 25993)).unwrap();
+            let mut relay = create_test_rule("relay", "239.0.0.42", 0);
+            relay.input_protocol = 50;
+            dp.add_rule(relay).unwrap();
+            for (ttl, want) in [(crate::LAST_COPY_TTL, 0), (crate::NO_COPY_TTL, 1)] {
+                let mut dgram = crate::ENCAP_SHIM_MAGIC.to_be_bytes().to_vec();
+                dgram.extend([crate::ENCAP_SHIM_VERSION, 0, 0, 0, 0, 42]);
+                let inner = dgram.len();
+                dgram.extend(&make_esp_packet([239, 0, 0, 42], [10, 0, 0, 1])[14..]);
+                dgram[inner + 8] = ttl;
+                dp.sent.clear();
+                dp.handle_decap_datagram(&dgram).unwrap();
+                assert_eq!(dp.sent.len(), want, "TTL {ttl}");
+            }
+            assert_eq!(dp.stats.ttl_expired_dropped, 1);
+        }
     }
 
     #[test]

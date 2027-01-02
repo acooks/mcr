@@ -42,7 +42,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `malformed_ipv4` | A wrong IPv4 total length does not stop the worker. |
 | `decap_paths` | Which wrapped datagrams a decap rule unwraps. A rule that gets a new port leaves the old one. |
 | `sync_ack` | The supervisor reads each `SyncRules` reply, so the reply socket of the worker does not fill. |
-| `on_the_wire` | What a neighbour of a running `mcrd` sees: a removed rule stops, a rule for one sender stays so after save and load, the marking and the TTL of a copy, each of 50 outputs gets each packet, MSDP keepalives, the expiry of a PIM neighbour. |
+| `on_the_wire` | What a neighbour of a running `mcrd` sees: a removed rule stops, a rule for one sender stays so after save and load, the marking and the TTL of a copy, each of 50 outputs gets each packet, MSDP keepalives, the expiry of a PIM neighbour, a host gets each sender of its group from the RP. |
 | `tunnel` | Each packet of a feed crosses a real WireGuard tunnel between two instances, also when the packets are too large for the tunnel. Needs `wg`. |
 | `group_join` | The input group of a rule is joined while a rule needs it, so that a switch with IGMP snooping sends its packets. `join_groups: false` stops this. A source filter, an interface that is made again, and a relay in two directions. |
 | `rule_management` | Rule add and remove from the control socket to the workers. The removal of one rule does not disturb the traffic of another. The largest rule set works, and a larger one is refused. |
@@ -58,6 +58,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `supervisor_death` | The workers exit when the supervisor dies. SIGTERM ends a supervisor that is about to restart a worker. |
 | `control_socket_responsiveness` | The control socket answers during worker restarts, and while a client or a worker does not. A silent client does not hold off a worker restart or the shutdown. |
 | `protocol_interfaces` | PIM and the IGMP querier on an interface that appears late, gets its address late, is made again or gets another address. |
+| `relay_loops` | A copy that comes back is not relayed without end: the TTL of the copies of an RP, of another router and of static rules, two interfaces of the RP in one network, and a second router between the networks of the RP. |
 | `protocol_igmp` | IGMP reports, leaves and the querier. |
 | `protocol_pim` | PIM-SM neighbors, static RP and configuration through the control socket. |
 | `protocol_msdp` | MSDP peers, SA cache and configuration through the control socket. |

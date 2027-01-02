@@ -109,6 +109,22 @@ impl TtlPolicy {
     }
 }
 
+/// The TTL of a copy for PIM marks it and counts its relays, because a
+/// Republish copy has nothing else of the packet that it came from. See ADR 006.
+///
+/// An output with this TTL sends the packet of a sender, but no copy. The RP
+/// uses it: copies go away from the RP, so one that arrives there came back.
+pub const NO_COPY_TTL: u8 = 208;
+/// An output with this TTL sends the packet of a sender with it, and a copy
+/// with one less than what arrived.
+pub const FIRST_COPY_TTL: u8 = 207;
+/// A copy with this TTL is not relayed. Eight routers before it can relay.
+pub const LAST_COPY_TTL: u8 = 200;
+
+/// A packet with one of these TTLs is a copy. The range goes below
+/// `LAST_COPY_TTL`, because a router between two relays also decreases the TTL.
+pub const COPY_TTLS: std::ops::RangeInclusive<u8> = 193..=NO_COPY_TTL;
+
 /// PIM tree type for (S,G) vs (*,G) routing
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PimTreeType {

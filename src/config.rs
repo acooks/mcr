@@ -50,6 +50,7 @@ pub struct Config {
     /// Controls the IP_MULTICAST_TTL socket option on egress UDP sockets.
     /// TTL=1 restricts packets to the local link (safe default).
     /// Increase for relaying across routed subnets.
+    /// Copies for PIM have their own TTL: see ADR 006.
     #[serde(default)]
     pub multicast_ttl: Option<u8>,
 
@@ -356,6 +357,11 @@ impl Config {
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(ttl) = self.multicast_ttl {
+            validation::validate_ttl(ttl, "multicast_ttl")
+                .map_err(|reason| ConfigError::InvalidTtl { reason })?;
+        }
+
         // Check for duplicate rules (same input tuple including protocol and source)
         type Input = (String, Ipv4Addr, u16, u8, Option<Ipv4Addr>);
         let mut seen_inputs: HashMap<Input, usize> = HashMap::new();
@@ -385,6 +391,15 @@ impl Config {
             validate_interface_name(&rule.input.interface)?;
             for output in &rule.outputs {
                 validate_interface_name(&output.interface)?;
+            }
+
+            let ttls = rule.outputs.iter().filter_map(|output| output.ttl);
+            for ttl in ttls.chain(match rule.ttl_policy {
+                crate::TtlPolicy::Reset(ttl) => Some(ttl),
+                _ => None,
+            }) {
+                validation::validate_ttl(ttl, &format!("rule {idx}"))
+                    .map_err(|reason| ConfigError::InvalidTtl { reason })?;
             }
 
             let is_esp = protocol == 50;
@@ -851,6 +866,9 @@ pub enum ConfigError {
         port: u16,
         context: String,
     },
+    InvalidTtl {
+        reason: String,
+    },
     EmptyPinning {
         interface: String,
     },
@@ -913,7 +931,9 @@ impl std::fmt::Display for ConfigError {
             ConfigError::EmptyPinning { interface } => {
                 write!(f, "empty core list for pinned interface '{}'", interface)
             }
-            ConfigError::RuleSetTooLarge { reason } => write!(f, "{}", reason),
+            ConfigError::RuleSetTooLarge { reason } | ConfigError::InvalidTtl { reason } => {
+                write!(f, "{}", reason)
+            }
             ConfigError::InvalidPimConfig { reason } => {
                 write!(f, "invalid PIM configuration: {}", reason)
             }
@@ -1381,6 +1401,44 @@ mod tests {
 
         let result = config.validate();
         assert!(matches!(result, Err(ConfigError::InvalidPort { .. })));
+    }
+
+    /// The next MCR would not relay these packets, see ADR 006.
+    #[test]
+    fn the_ttls_of_pim_copies_are_refused() {
+        let setting = |ttl: u8| format!("{{ rules: [], multicast_ttl: {ttl} }}");
+        let rule = |egress: &str, output: &str| {
+            format!(
+                r#"{{ rules: [{{
+                    input: {{ interface: "eth0", group: "239.1.1.1", port: 5000 }},
+                    outputs: [{{ interface: "eth1", group: "239.1.1.1", port: 5000 {output} }}]
+                    {egress}
+                }}] }}"#
+            )
+        };
+        let output = |ttl: u8| rule("", &format!(", ttl: {ttl}"));
+        let reset = |ttl: u8| {
+            let egress = format!(r#", egress: "forward", ttl_policy: {{ reset: {ttl} }}"#);
+            rule(&egress, "")
+        };
+        let validate = |text: String| Config::parse(&text).unwrap().validate();
+        for (ttl, allowed) in [
+            (0, true),
+            (192, true),
+            (193, false),
+            (208, false),
+            (209, true),
+        ] {
+            for text in [setting(ttl), output(ttl), reset(ttl)] {
+                match validate(text.clone()) {
+                    Ok(()) => assert!(allowed, "{text}"),
+                    Err(e) => assert!(
+                        !allowed && matches!(e, ConfigError::InvalidTtl { .. }),
+                        "{e}"
+                    ),
+                }
+            }
+        }
     }
 
     #[test]
