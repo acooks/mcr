@@ -278,7 +278,7 @@ A flow has a row only after one of its packets matches a rule with outputs. Thus
 | `rules_not_matched` | UDP and ESP packets that matched no rule. |
 | `packets_filtered` | Frames that are not IPv4 UDP or ESP packets. |
 | `fragments_dropped` | IPv4 fragments that the worker dropped: no rule names their addresses, or the packet stayed incomplete. |
-| `rules_default_dropped` | Packets that matched a rule without outputs. |
+| `rules_default_dropped` | Packets that matched a rule without outputs, and [copies that came back to the RP](./PROTOCOL_CAPABILITIES.md#copies-that-come-back-to-the-rp). |
 | `ttl_expired_dropped` | Forward copies that the `decrement` TTL policy dropped. |
 | `capture_dropped` | Frames that the kernel dropped because the queue of the capture socket was full. |
 | `oversize_dropped` | Frames longer than the receive buffer. |

@@ -83,16 +83,18 @@ enum Step {
     },
 }
 
+fn ipv4_addresses(interface: &NetworkInterface) -> impl Iterator<Item = Ipv4Addr> + '_ {
+    interface.ips.iter().filter_map(|net| match net.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    })
+}
+
 /// What to bind to on the interface as it is `now`. The address in use stays
 /// for as long as the interface has it, so that another address changes nothing.
 fn binding(bound: Option<Binding>, now: Option<&NetworkInterface>) -> Option<Binding> {
     let now = now?;
-    let addresses = || {
-        now.ips.iter().filter_map(|net| match net.ip() {
-            IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
-            _ => None,
-        })
-    };
+    let addresses = || ipv4_addresses(now);
     let kept = bound.filter(|b| b.ifindex == now.index && addresses().any(|a| a == b.address));
     kept.or_else(|| {
         Some(Binding {
@@ -106,6 +108,8 @@ fn binding(bound: Option<Binding>, now: Option<&NetworkInterface>) -> Option<Bin
 pub struct ProtocolInterfaces {
     pim: BTreeMap<String, Wanted<PimInterfaceConfig>>,
     igmp: BTreeMap<String, Wanted<IgmpConfig>>,
+    /// The IPv4 addresses of each interface at the last update.
+    addresses: BTreeMap<String, Vec<Ipv4Addr>>,
 }
 
 impl ProtocolInterfaces {
@@ -119,6 +123,16 @@ impl ProtocolInterfaces {
         self.igmp
             .values_mut()
             .for_each(|w| w.interface_removed(ifindex));
+    }
+
+    pub fn addresses_of(&self, interface: &str) -> &[Ipv4Addr] {
+        self.addresses.get(interface).map_or(&[], Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub fn set_addresses(&mut self, interface: &str, addresses: &[Ipv4Addr]) {
+        self.addresses
+            .insert(interface.to_string(), addresses.to_vec());
     }
 
     /// Whether the protocol must run on the interface, but cannot now. A
@@ -185,6 +199,10 @@ impl ProtocolState {
         }
         let present = socket_helpers::get_interfaces();
         let find = |name: &String| present.iter().find(|i| i.name == *name);
+        self.protocol_interfaces.addresses = present
+            .iter()
+            .map(|i| (i.name.clone(), ipv4_addresses(i).collect()))
+            .collect();
 
         let mut steps = Vec::new();
         for (name, wanted) in &mut self.protocol_interfaces.pim {

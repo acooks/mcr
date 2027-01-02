@@ -79,7 +79,7 @@ has no row.
 | `rx_err` | `recv_errors` | Reads from the capture socket that failed. |
 | `tx_err` | `send_errors` | Copies that failed for a reason other than a full egress socket. This includes an egress socket that the worker cannot set up. |
 | `oversize` | `oversize_dropped` | Frames too long for a receive slot (longer than 1972 bytes). MCR drops them. |
-| `default_dropped` | `rules_default_dropped` | Packets that matched a rule with no outputs. They also count in `matched`. |
+| `default_dropped` | `rules_default_dropped` | Packets that matched a rule with no outputs, and copies that came back to the RP. They also count in `matched`. |
 
 The capture socket has a kernel filter. The filter passes only IPv4 frames
 that the host did not send. It passes all multicast destinations, and a

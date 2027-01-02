@@ -221,6 +221,7 @@ occur on an input link with an MTU above 1500. MCR drops these frames.
 | `tx_err` increases | Sends fail. | See [`tx_err` increases](#tx_err-increases). |
 | `egress_full` increases | The output is too slow. | See [`egress_full` increases](#egress_full-increases). |
 | `default_dropped` increases | The rule has no outputs. | Add outputs to the rule. |
+| `default_dropped` increases, and MCR is the RP of the group | The packets are copies that came back to the RP, or come from a PIM neighbor that looks like a relay of such copies. | See [Copies That Come Back to the RP](./PROTOCOL_CAPABILITIES.md#copies-that-come-back-to-the-rp). |
 | `ttl_expired_dropped` increases in `mcrctl worker-stats` | A Forward rule with the `decrement` policy drops a packet that arrives with TTL 1. | Increase the TTL at the sender, or use `--ttl-policy preserve` or `reset:N`. |
 | `tx` increases, the output goes into a tunnel, and `fragments` increases at the far end | The packets are too large for the tunnel, and some of their parts are lost. | Send smaller packets. See [Tunnels and VPNs](./GUIDE.md#tunnels-and-vpns). |
 | `tx` increases, and receivers are behind a router | Republish sends with TTL 1 by default. | Set `multicast_ttl` in the configuration file, or `ttl` on the output. See [REFERENCE.md](./REFERENCE.md). |

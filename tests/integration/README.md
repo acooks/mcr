@@ -58,6 +58,7 @@ The list agrees with the `mod` lines in `tests/integration.rs`.
 | `supervisor_death` | The workers exit when the supervisor dies. SIGTERM ends a supervisor that is about to restart a worker. |
 | `control_socket_responsiveness` | The control socket answers during worker restarts, and while a client or a worker does not. A silent client does not hold off a worker restart or the shutdown. |
 | `protocol_interfaces` | PIM and the IGMP querier on an interface that appears late, gets its address late, is made again or gets another address. |
+| `relay_loops` | A copy that comes back to the RP is not relayed again: through two interfaces of the RP in one network, and through a PIM neighbour that serves the same hosts. |
 | `protocol_igmp` | IGMP reports, leaves and the querier. |
 | `protocol_pim` | PIM-SM neighbors, static RP and configuration through the control socket. |
 | `protocol_msdp` | MSDP peers, SA cache and configuration through the control socket. |

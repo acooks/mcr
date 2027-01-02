@@ -10,6 +10,7 @@ mod netlink_monitor;
 mod pim_upstream;
 mod protocol_interfaces;
 mod protocol_state;
+mod relay_loops;
 mod running_config;
 pub mod socket_helpers;
 mod timer_manager;
@@ -3006,6 +3007,8 @@ pub async fn run(
                 let processed = protocol_coordinator.lock().unwrap().as_mut().map(|c| {
                     if interfaces_changed {
                         c.state.update_protocol_interfaces();
+                        // The rules of an RP name the addresses of MCR.
+                        c.rules_dirty = true;
                     }
                     let (mrib_modified, timers) = c.process_pending_events();
                     (mrib_modified, timers, c.timer_tx.clone(), c.rules_dirty())

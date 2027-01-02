@@ -141,6 +141,14 @@ pub enum RuleSource {
         /// Unix timestamp when the route was created
         created_at: u64,
     },
+    /// The (*,G) rule of the RP of a group, for one of its input interfaces
+    PimRp {
+        /// Unix timestamp when the route was created
+        created_at: u64,
+        /// Senders that are relays. Their packets are copies of packets that
+        /// the RP relayed before, and the worker drops them.
+        copy_senders: Vec<Ipv4Addr>,
+    },
     /// Rule created by IGMP membership
     Igmp {
         /// Unix timestamp when the membership was learned
@@ -154,6 +162,7 @@ impl std::fmt::Display for RuleSource {
             RuleSource::Static => write!(f, "static"),
             RuleSource::Dynamic => write!(f, "dynamic"),
             RuleSource::Pim { tree_type, .. } => write!(f, "pim-{}", tree_type),
+            RuleSource::PimRp { .. } => write!(f, "pim-{}", PimTreeType::StarG),
             RuleSource::Igmp { .. } => write!(f, "igmp"),
         }
     }

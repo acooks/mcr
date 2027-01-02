@@ -522,6 +522,13 @@ pub struct UnifiedDataPlane {
     sent: Vec<SentCopy>,
 }
 
+/// Whether `rule` is for the RP of its group, and `sender` is a relay that
+/// sends copies of packets that the RP relayed before.
+fn is_copy(rule: &ForwardingRule, sender: Ipv4Addr) -> bool {
+    matches!(&rule.source, crate::RuleSource::PimRp { copy_senders, .. }
+        if copy_senders.contains(&sender))
+}
+
 /// Rule storage key: (input_source, input_group, input_protocol, input_port).
 /// `input_source` is None for source-agnostic rules, Some(ip) for per-source rules.
 type RuleKey = (Option<Ipv4Addr>, Ipv4Addr, u8, u16);
@@ -1721,8 +1728,8 @@ impl UnifiedDataPlane {
                 // host that unwraps it, and the listener receives exactly
                 // those, past the kernel's own checks; one seen here in
                 // transit is another host's to unwrap.
-            } else if rule.outputs.is_empty() {
-                // Check if rule has any outputs — empty means intentional drop
+            } else if rule.outputs.is_empty() || is_copy(rule, src_ip) {
+                // No outputs means intentional drop
                 if self.config.track_stats {
                     self.stats.rules_matched += 1;
                     self.stats.rules_default_dropped += 1;
@@ -3330,6 +3337,25 @@ mod tests {
 
         assert_eq!(dp.stats.rules_matched, 1, "Exactly one match for drop rule");
         assert_eq!(dp.stats.rules_default_dropped, 1);
+    }
+
+    #[test]
+    fn a_rule_of_the_rp_drops_the_packets_of_copy_senders() {
+        let (mut dp, _sup) = create_test_data_plane();
+        let mut rule = create_test_rule("rp", "239.0.0.1", 5000);
+        rule.source = crate::RuleSource::PimRp {
+            created_at: 0,
+            copy_senders: vec!["10.0.0.1".parse().unwrap()],
+        };
+        dp.add_rule(rule).unwrap();
+
+        for (sender, copies, dropped) in [(1, 0, 1), (2, 1, 1)] {
+            let packet = make_udp_packet([239, 0, 0, 1], 5000, [10, 0, 0, sender]);
+            recv_frame(&mut dp, &packet).unwrap();
+            assert_eq!(dp.sent.len(), copies, "sender {sender}");
+            assert_eq!(dp.stats.rules_default_dropped, dropped, "sender {sender}");
+        }
+        assert_eq!(dp.stats.rules_matched, 2);
     }
 
     // === Component Tests: Rule Management ===

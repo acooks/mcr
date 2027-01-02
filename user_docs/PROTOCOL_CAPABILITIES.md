@@ -213,7 +213,7 @@ IGMP membership has an effect on rules only together with PIM or a static rule:
 | Receive Register at the RP | Partial. MCR makes (S,G) state and tells MSDP. It does not relay the packet in the Register and does not send Register-Stop. | §4.4.2 |
 | SPT switchover | No | §4.2.1 |
 | Assert | No. MCR ignores Assert messages. | §4.6 |
-| RPF check on data packets | No | §4.2 |
+| RPF check on data packets | No. See [Copies That Come Back to the RP](#copies-that-come-back-to-the-rp). | §4.2 |
 | SSM | No | §4.8 |
 | Checksum check on received messages | Yes. For a Register, MCR accepts a checksum over the first 8 bytes or over the whole message. | §4.9, §4.9.3 |
 
@@ -326,10 +326,28 @@ The RP makes (S,G) state for a source when all of these conditions are true:
 
 The (S,G) route gets the downstream interfaces that the (\*,G) route has at that time. It is removed after 210 s. The (\*,G) rules relay the group, before and after that.
 
+### Copies That Come Back to the RP
+
+An RP takes a group from each of its PIM interfaces. When two of its interfaces are in one network, or when a different router connects two of its networks, a copy can come back to it. The copy has the address of the relay and a new TTL. Thus the RP must not relay it as the packet of one more sender, or it goes round without end.
+
+The RP drops the packets for a group from these addresses:
+
+- The addresses of MCR on the interfaces where it sends the group.
+- The PIM neighbors on an interface, when all of these conditions are true:
+  - The RP has IGMP members of the group on that interface.
+  - A (\*,G) Join came from a different interface, and none came from this one.
+  - The RP address is not on that interface.
+
+`default_dropped` in the worker statistics counts these packets. [ADR 006](../developer_docs/decisions/006_copies_that_come_back.md) has the reasons.
+
 ### PIM Limits
 
 - Receivers must be on the RP or on a chain of MCR routers to the RP. The routers in the chain must use point-to-point links, or links with one PIM router on each side, because MCR does no Join suppression or Prune override.
-- A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP.
+- If two routers that run MCR send a group to the same network, its hosts get each packet two times, because MCR does no Assert.
+- Packets can still go round without end in these cases:
+  - The router that sends the copies back does not run PIM on the network that it shares with the RP. Run PIM there on both routers.
+  - Three PIM routers are in one network, and one of them joins through a router that is not the RP, although the RP is in that network.
+- A source must send to a PIM interface of the RP. For other sources, use a static rule to relay the group to the RP. If that relay is a PIM neighbor, make sure that the conditions above are not true for it. The simplest way is to use the RP address on the link to the relay.
 - A downstream router sees the address of MCR as the source address, because protocol-learned rules use Republish.
 - The RPF provider (`control_plane.rpf_provider`, `mcrctl pim set-rpf`) and the static RPF routes (`mcrctl pim add-rpf-route`) are stored. `mcrctl pim query-rpf` shows them. MCR does not use them to make routes or to examine packets. The provider is `disabled` or `static`. MCR has no external RPF provider, and it rejects a socket path.
 

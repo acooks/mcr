@@ -1059,7 +1059,8 @@ impl ProtocolState {
                     )
                 );
 
-                if is_rp_for_group && is_dr && !already_has_sg {
+                let is_new_source = is_rp_for_group && is_dr && !already_has_sg;
+                if is_new_source && !self.sends_copies(source, group, &interface) {
                     log_info!(
                         self.logger,
                         Facility::Supervisor,
@@ -2088,8 +2089,11 @@ impl ProtocolState {
             )
         );
 
-        self.mrib
-            .compile_forwarding_rules_with_pim_interfaces(&pim_interfaces, local_rp_address)
+        let mut rules = self
+            .mrib
+            .compile_forwarding_rules_with_pim_interfaces(&pim_interfaces, local_rp_address);
+        self.name_copy_senders(&mut rules);
+        rules
     }
 
     /// Get PIM neighbor information for CLI queries
